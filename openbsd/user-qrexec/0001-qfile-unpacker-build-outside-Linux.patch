@@ -1,0 +1,115 @@
+--- a/qubes-rpc/gui-fatal.h
++++ b/qubes-rpc/gui-fatal.h
+@@ -1,3 +1,5 @@
++#include <stdarg.h> /* va_list: not every stdio.h provides it (e.g. OpenBSD) */
++
+ void gui_fatal(const char *fmt, ...) __attribute__((noreturn));
+ void gui_nonfatal(const char *fmt, ...);
+ void qfile_gui_fatal(const char *fmt, va_list args) __attribute__((noreturn));
+--- a/qubes-rpc/qfile-unpacker.c
++++ b/qubes-rpc/qfile-unpacker.c
+@@ -10,7 +10,11 @@
+ #include <fcntl.h>
+ #include <string.h>
+ #include <unistd.h>
++#ifdef __linux__
+ #include <sys/fsuid.h>
++#else
++#include <sys/param.h>
++#endif
+ #include <errno.h>
+ #include <assert.h>
+ #include <limits.h>
+@@ -40,9 +44,19 @@
+         gui_fatal("Error setting group permissions");
+     if (initgroups(pwd->pw_name, pwd->pw_gid) < 0)
+         gui_fatal("Error initializing groups");
++#ifdef __linux__
+     setfsuid(pwd->pw_uid);
+     if ((uid_t)setfsuid(-1) != uid)
+         gui_fatal("Error setting filesystem level permissions");
++#else
++    /*
++     * No setfsuid(2): act as the user with the effective uid instead.  The
++     * saved uid stays 0 (setuid root binary), so main() can take root back
++     * for chroot(2).
++     */
++    if (seteuid(pwd->pw_uid) < 0 || geteuid() != uid)
++        gui_fatal("Error setting effective user ID");
++#endif
+     return pwd->pw_dir;
+ }
+ 
+@@ -103,8 +117,10 @@
+     uid_t caller_uid = getuid(), uid = caller_uid;
+     pid_t pid;
+     const char *remote_domain;
++#ifdef __linux__
+     char *procdir_path;
+     int procfs_fd;
++#endif
+     int i, ret;
+     int flags = COPY_ALLOW_SYMLINKS | COPY_ALLOW_DIRECTORIES | COPY_ALLOW_NON_CANONICAL_SYMLINKS;
+     if (argc < 1)
+@@ -203,8 +219,34 @@
+     if (chdir(incoming_dir))
+         gui_fatal("Error chdir to %s", incoming_dir);
+ 
++#ifdef __linux__
+     if (mount(".", ".", NULL, MS_BIND | MS_NODEV | MS_NOEXEC | MS_NOSUID, NULL) < 0)
+         gui_fatal("Failed to mount a directory %s", incoming_dir);
++#else
++    /*
++     * No bind mounts: nosuid (and nodev where the system has it) must come
++     * from the file system holding the home directory (/rw on OpenBSD Qubes
++     * guests).  Without them a received setuid file or device node would be
++     * honoured, so refuse to receive.  noexec is not enforced.
++     */
++    {
++        struct statfs sfs;
++
++        if (statfs(".", &sfs) < 0)
++            gui_fatal("Error checking the file system of %s", incoming_dir);
++        if (!(sfs.f_flags & MNT_NOSUID))
++            gui_fatal("Refusing to receive files: %s is not on a nosuid file system",
++                      incoming_dir);
++#ifdef MNT_NODEV
++        if (!(sfs.f_flags & MNT_NODEV))
++            gui_fatal("Refusing to receive files: %s is not on a nodev file system",
++                      incoming_dir);
++#endif
++    }
++    /* Take root back for chroot(2) in the child. */
++    if (seteuid(0) < 0)
++        gui_fatal("Error restoring root for chroot");
++#endif
+ 
+     /* parse the input in unprivileged child process, parent will hold root
+      * access to unmount incoming dir */
+@@ -212,6 +254,7 @@
+         case -1:
+             gui_fatal("Failed to create new process");
+         case 0:
++#ifdef __linux__
+             if (asprintf(&procdir_path, "/proc/%d/fd", getpid()) < 0) {
+                 gui_fatal("Error allocating memory");
+             }
+@@ -221,6 +264,7 @@
+             else
+                 set_procfs_fd(procfs_fd);
+             free(procdir_path);
++#endif
+ 
+             if (chroot("."))
+                 gui_fatal("Error chroot to %s", incoming_dir);
+@@ -234,8 +278,10 @@
+     if (waitpid(pid, &ret, 0) < 0) {
+         gui_fatal("Failed to wait for child process");
+     }
++#ifdef __linux__
+     if (umount2(".", MNT_DETACH) < 0)
+         gui_fatal("Cannot umount incoming directory");
++#endif
+     if (!WIFEXITED(ret)) {
+         gui_fatal("Child process exited abnormally");
+     }

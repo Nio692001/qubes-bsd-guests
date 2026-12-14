@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 02:14:42 -0800
+Subject: [PATCH 7/7] agent: compute the sockaddr_un length portably
+
+qrexec-agent.c (connecting to the fork server) and qrexec-client-vm.c
+passed strlen(sun_path) + sizeof(sun_family) as the address length.
+That equals the offset of sun_path only where sun_family is the only
+field before it, as on Linux. On the BSDs a one-byte sun_len comes
+first and sun_family is one byte, so the length is one short and the
+connection goes to the path without its last character.
+
+Use offsetof(struct sockaddr_un, sun_path) + strlen(sun_path), as
+libqrexec and the daemon already do; on Linux the value is the same.
+
+Assisted-by: Claude (Anthropic)
+---
+ agent/qrexec-agent.c     | 2 +-
+ agent/qrexec-client-vm.c | 3 ++-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
+index ae91f4e..ae3aa0c 100644
+--- a/agent/qrexec-agent.c
++++ b/agent/qrexec-agent.c
+@@ -495,7 +495,7 @@ static int try_fork_server(int type, int connect_domain, int connect_port,
+         PERROR("socket");
+         goto fail;
+     }
+-    size_t len = strlen(remote.sun_path) + sizeof(remote.sun_family);
++    size_t len = offsetof(struct sockaddr_un, sun_path) + strlen(remote.sun_path);
+     if (connect(s, (struct sockaddr *) &remote, (socklen_t)len) == -1) {
+         if (errno != ECONNREFUSED && errno != ENOENT)
+             PERROR("connect");
+diff --git a/agent/qrexec-client-vm.c b/agent/qrexec-client-vm.c
+index 7edc4c3..db9ce15 100644
+--- a/agent/qrexec-client-vm.c
++++ b/agent/qrexec-client-vm.c
+@@ -23,6 +23,7 @@
+ #include <sys/wait.h>
+ #include <sys/un.h>
+ #include <stdio.h>
++#include <stddef.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+@@ -62,7 +63,7 @@ static int connect_unix_socket(const char *path)
+     remote.sun_family = AF_UNIX;
+     strncpy(remote.sun_path, path,
+             sizeof(remote.sun_path) - 1);
+-    len = strlen(remote.sun_path) + sizeof(remote.sun_family);
++    len = offsetof(struct sockaddr_un, sun_path) + strlen(remote.sun_path);
+     if (connect(s, (struct sockaddr *) &remote, (socklen_t)len) == -1) {
+         PERROR("connect");
+         exit(1);
+-- 
+2.43.0
+

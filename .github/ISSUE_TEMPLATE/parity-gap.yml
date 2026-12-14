@@ -1,0 +1,20 @@
+name: Missing feature (parity gap)
+description: Something a Linux qube can do that this guest can't do at all.
+labels: ["type:parity-gap"]
+body:
+  - type: dropdown
+    id: guest
+    attributes:
+      label: Guest
+      multiple: true
+      options: [OpenBSD]
+    validations: {required: true}
+  - type: textarea
+    id: linux
+    attributes:
+      label: What a Linux qube does
+    validations: {required: true}
+  - type: textarea
+    id: need
+    attributes:
+      label: Why you need it

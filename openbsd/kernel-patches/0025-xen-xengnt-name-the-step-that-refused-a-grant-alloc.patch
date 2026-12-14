@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:29:46 -0800
+Subject: [PATCH 25/33] xen, xengnt: name the step that refused a grant alloc
+ (t17d diagnostics)
+
+Upstream-Status: Pending [lab]
+
+A rate-limited (once a second) printf when a grant alloc is refused, naming the step (pool, pages, grant table, copyout) with the pool counts, and one when xen(4) can't get a grant table page. Diagnostics only, no behaviour change (2026-12-04).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xen.c    |  5 ++++-
+ sys/dev/pv/xengnt.c | 29 ++++++++++++++++++++++++++++-
+ 2 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
+index 3c3f02b..112b20b 100644
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -1047,8 +1047,11 @@ xen_grant_table_grow(struct xen_softc *sc)
+ 	}
+ 
+ 	va = km_alloc(PAGE_SIZE, &kv_any, &kp_zero, &kd_nowait);
+-	if (va == NULL)
++	if (va == NULL) {
++		printf("%s: grant table page allocation failed (t17d)\n",
++		    sc->sc_dev.dv_xname);
+ 		return (NULL);
++	}
+ 	if (!pmap_extract(pmap_kernel(), (vaddr_t)va, &pa)) {
+ 		printf("%s: grant table page PA extraction failed\n",
+ 		    sc->sc_dev.dv_xname);
+diff --git a/sys/dev/pv/xengnt.c b/sys/dev/pv/xengnt.c
+index 695226f..f29ba32 100644
+--- a/sys/dev/pv/xengnt.c
++++ b/sys/dev/pv/xengnt.c
+@@ -49,6 +49,7 @@
+ #include <sys/queue.h>
+ #include <sys/task.h>
+ #include <sys/timeout.h>
++#include <sys/time.h>
+ 
+ #include <uvm/uvm.h>
+ 
+@@ -631,6 +632,28 @@ xengnt_map(struct xengnt_map *gm, struct proc *p)
+ 	return (xengnt_install(go, p, &gm->gm_addr));
+ }
+ 
++/* Diagnostic (2026-12-04): say which step refused an alloc, with the pool counts. */
++void
++xengnt_diag(const char *why, u_int n)
++{
++	static struct timeval last;
++	static const struct timeval iv = { 1, 0 };
++	struct xengnt_obj *go;
++	u_int held = 0, nheld = 0;
++
++	if (!ratecheck(&last, &iv))
++		return;
++	mtx_enter(&xengnt_mtx);
++	TAILQ_FOREACH(go, &xengnt_held, go_entry) {
++		nheld++;
++		held += go->go_count;
++	}
++	mtx_leave(&xengnt_mtx);
++	printf("xengnt: alloc of %u pages refused (%s): nalloc %u nmap %u "
++	    "held %u pages in %u objects, lost %u\n", n, why, xengnt_nalloc,
++	    xengnt_nmap, held, nheld, xengnt_nlost);
++}
++
+ int
+ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
+ {
+@@ -641,8 +664,10 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
+ 	if (n == 0 || n > XENGNT_MAXPAGES ||
+ 	    (ga->ga_flags & ~XENGNT_F_RO) != 0 || ga->ga_domid >= DOMID_SELF)
+ 		return (EINVAL);
+-	if ((error = xengnt_reserve(&xengnt_nalloc, n)) != 0)
++	if ((error = xengnt_reserve(&xengnt_nalloc, n)) != 0) {
++		xengnt_diag("pool", n);
+ 		return (error);
++	}
+ 	go = xengnt_obj_alloc(XENGNT_KIND_ALLOC, n, ga->ga_domid,
+ 	    ga->ga_flags, ga->ga_notify_off, ga->ga_notify_port);
+ 	if ((error = xengnt_check_notify(go)) != 0) {
+@@ -651,6 +676,7 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
+ 		return (error);
+ 	}
+ 	if ((error = xengnt_pages_alloc(go, 1)) != 0) {
++		xengnt_diag("pages", n);
+ 		xengnt_unreserve(&xengnt_nalloc, n);
+ 		xengnt_obj_free(go);
+ 		return (error);
+@@ -658,6 +684,7 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
+ 	if ((error = xengnt_do_grant(go)) != 0 ||
+ 	    (error = copyout(go->go_refs, ga->ga_refs,
+ 	    n * sizeof(*go->go_refs))) != 0) {
++		xengnt_diag(error == ENOMEM ? "grant table" : "copyout", n);
+ 		xengnt_teardown(go);
+ 		return (error);
+ 	}

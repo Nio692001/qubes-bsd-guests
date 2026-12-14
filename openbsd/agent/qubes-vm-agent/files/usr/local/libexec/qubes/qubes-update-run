@@ -1,0 +1,114 @@
+#!/bin/sh
+# qubes-update-run: install updates in an OpenBSD template (LAB, 2026-12-11). Guest side of Qubes 4.3's
+# qubes-vm-update and of qubes.InstallUpdatesGUI. Takes the options of dom0's update agent entrypoint
+# (qubes-core-admin-linux v4.3.26 vmupdate/agent/source/args.py) and answers with its exit codes:
+#   0 updated, 100 nothing to update, 23 check failed, 24 upgrade failed, 25 cleanup failed, 64 usage.
+# Steps: syspatch (base errata; a kernel patch goes to /bsd, which our qubes do not boot: they boot /bsd.xen;
+# qubes-kernel-errata records such a patch and keeps dom0's update flag on until a rebuilt bsd.xen is in place,
+# so kernel errata need our kernel rebuilt), pkg_add -u -I (packages; with /etc/qubes/pkg-repo.conf set, also from
+# our signed repo), then while kernel errata wait for bsd.xen: pkg_add qubes-vm-kernel-xen (our kernel rebuilt with
+# them, from that repo; it replaces /bsd.xen, used from the next start), pkg_delete -a (unused dependencies; skipped
+# with --leave-obsolete), then tell dom0 (upgrades-status-notify). --no-refresh and --no-cleanup change nothing.
+# Log: /var/log/qubes/qubes-update/update-agent.log (dom0's qubes-vm-update reads that file back).
+P=/usr/local/libexec/qubes
+LOGDIR=/var/log/qubes/qubes-update; LOG=$LOGDIR/update-agent.log
+force=0; obsolete=1; show=0; quiet=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--log) shift ;;
+	--log=*|--no-refresh|--no-cleanup|--no-progress|--just-print-progress) ;;
+	--force-upgrade|-f) force=1 ;;
+	--leave-obsolete) obsolete=0 ;;
+	--show-output|--verbose|-v) show=1 ;;
+	--quiet|-q) quiet=1 ;;
+	*) echo "qubes-update-run: unknown option $1" >&2; exit 64 ;;
+	esac
+	shift
+done
+mkdir -p $LOGDIR && : > $LOG
+log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >> $LOG; [ $quiet = 1 ] || echo "$*"; }
+run() {
+	log "run: $*"
+	if [ $show = 1 ] && [ $quiet = 0 ]; then
+		{ "$@" 2>&1; echo "$?" > $LOGDIR/.rc; } | tee -a $LOG
+	else
+		{ "$@" >> $LOG 2>&1; echo "$?" > $LOGDIR/.rc; }
+	fi
+	r=$(cat $LOGDIR/.rc); rm -f $LOGDIR/.rc
+	return $r
+}
+. $P/qubes-update-env
+log "qubes-update-run: OpenBSD $(uname -r), proxy ${QUBES_UPDATES_PROXY:-none}"
+state() { { syspatch -l 2>/dev/null; pkg_info -q 2>/dev/null; } | sort | sha256; }
+before=$(state)
+log "our repository: ${QUBES_PKG_REPO:-off}"
+$P/qubes-kernel-errata snapshot
+s0=$(wc -l < $LOG)
+run syspatch; sr=$?
+# 0.1.6.11: syspatch exits 2 when there is no patch to install: nothing to do, not a failure.
+# A failed KARL relink ("Relinking to create unique kernel... failed!", exit 1 after the patches are installed) only
+# concerns /bsd, which our qubes do not boot (they boot /bsd.xen; kernel errata come as qubes-vm-kernel-xen): logged,
+# not fatal. Any other failure (a "syspatch: ..." error, a fetch or signature failure) stays fatal (24) without -f.
+if [ $sr = 2 ]; then
+	log "syspatch: no patch to install"
+elif [ $sr != 0 ]; then
+	so=$(sed "1,${s0}d" $LOG)
+	if [ $sr = 1 ] && echo "$so" | grep -q 'Relinking to create unique kernel\.\.\. failed!' && ! echo "$so" | grep -q '^syspatch: '; then
+		log "syspatch: patches installed; the /bsd relink (KARL) failed: not fatal here, this qube boots /bsd.xen, not /bsd"
+	else
+		log "syspatch failed (rc $sr)"
+		[ $force = 1 ] || exit 24
+	fi
+fi
+# right after syspatch: the mark must record the bsd.xen this qube had before any kernel package below
+kmsg=$($P/qubes-kernel-errata check); [ -n "$kmsg" ] && log "$kmsg"
+th=$(qubes_theirs)
+if [ -n "$th" ]; then
+	m0=$(wc -l < $LOG)
+	run pkg_add -u -I $th || { log "pkg_add -u failed"; exit 24; }
+	# 0.1.6.9 (r18 L3): pkg_add skips a mirror package that fails its signature and still exits 0: a failure, not "no updates"
+	if sed "1,${m0}d" $LOG | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt'; then
+		log "a package from the mirror failed its signature check: refused"; exit 24
+	fi
+fi
+if [ -n "$QUBES_PKG_REPO" ]; then
+	# 0.1.6.9: pre-adopt (qubes-preadopt): every file a newer package of ours ships that is on disk and owned by no
+	# package (Salt's and the image's copies) is moved aside to /var/backups/qubes-adopt/<time>/ first, same or
+	# different checksum alike, as qubes-adopt does; pkg_add refuses to install over them ("Collision"). Put back if
+	# the repository pass fails. (Until 0.1.6.8: only an identical /usr/local/sbin/qubes-rw-setup.)
+	if ! pa=$($P/qubes-preadopt move 2>>$LOG); then log "pre-adopt failed (files put back)"; exit 24; fi
+	[ -n "$pa" ] && log "pre-adopt: moved to $pa: $(tr '\n' ' ' < $pa/MANIFEST)"
+	unadopt() { [ -n "$pa" ] && $P/qubes-preadopt restore $pa >> $LOG 2>&1 && log "pre-adopt: files put back from $pa"; }
+	n0=$(wc -l < $LOG)
+	# every qubes-vm-* must be in our repository: a miss for any of them is exit 24
+	rn=$(qubes_repo_names); miss=; for p in $(qubes_ours); do echo "$rn" | grep -qx "$p" || miss="$miss $p"; done
+	[ -z "$miss" ] || { log "not in our repository:$miss"; unadopt; exit 24; }
+	if ! run env PKG_PATH=$QUBES_PKG_PATH pkg_add -u -I $(qubes_ours); then
+		# 0.1.6.4: our repository alone cannot answer for the dependencies (the mirror pass does)
+		if sed "1,${n0}d" $LOG | qubes_dep_miss_only; then log "our packages updated; their dependencies are the mirror pass's"
+		else log "pkg_add -u from our repository failed"; unadopt; exit 24; fi
+	fi
+	# pkg_add skips a candidate that fails its signature (unsigned, unknown key, mismatch) and still exits 0
+	if sed "1,${n0}d" $LOG | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt'; then
+		log "a package from our repository failed its signature check: refused"; exit 24
+	fi
+fi
+# kernel errata waiting for bsd.xen: our rebuilt kernel comes as qubes-vm-kernel-xen from the signed repo
+if ke=$($P/qubes-kernel-errata pending); then
+	if [ -n "$QUBES_PKG_REPO" ] && run env PKG_PATH=$QUBES_PKG_PATH pkg_add -I qubes-vm-kernel-xen; then
+		if ke=$($P/qubes-kernel-errata pending); then log "KERNEL ERRATA STILL NEED bsd.xen: $ke (no qubes-vm-kernel-xen with them yet)"
+		else log "bsd.xen replaced by $(pkg_info -q | grep '^qubes-vm-kernel-xen-'): takes effect after the qube restarts"; fi
+	else
+		log "KERNEL ERRATA STILL NEED bsd.xen: $ke (no qubes-vm-kernel-xen found; our repository: ${QUBES_PKG_REPO:-off})"
+	fi
+fi
+after=$(state)
+rc=0
+if [ $obsolete = 1 ]; then
+	run pkg_delete -a -I || { log "pkg_delete -a failed"; rc=25; }
+fi
+$P/upgrades-status-notify skip-refresh >> $LOG 2>&1
+[ $rc = 0 ] || exit $rc
+if [ "$before" = "$after" ]; then log "no updates"; exit 100; fi
+log "updated"
+exit 0

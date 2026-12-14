@@ -1,0 +1,62 @@
+name: Bug
+description: Something doesn't work the way it does in a Linux qube.
+labels: ["type:bug", "status:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing. Leave out anything private: your qube names, IP addresses,
+        Wi-Fi names and hardware serial numbers aren't needed.
+        Security problems go through the Security tab, not here.
+  - type: dropdown
+    id: guest
+    attributes:
+      label: Guest
+      options: [OpenBSD]
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes:
+      label: Guest release or template version
+      description: "From `qvm-template info` in dom0, or the agent package version in the guest."
+    validations: {required: true}
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Boot / virt mode, qrexec / qvm-run, GUI windows, Clipboard, Audio, Networking, IPv6, Firewall, Updates, USB, Device passthrough, Storage / disk resize, Memory balancing, Time sync, Salt, Install / template, Other]
+    validations: {required: true}
+  - type: dropdown
+    id: role
+    attributes:
+      label: Kind of qube
+      options: [Template, App qube, Disposable, Standalone, Other (net, firewall or USB qube: not part of drop 1)]
+    validations: {required: true}
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Virt mode
+      options: [PVH, HVM, Not sure]
+  - type: input
+    id: qubes
+    attributes:
+      label: Qubes OS version
+      placeholder: "4.3.0, current updates"
+    validations: {required: true}
+  - type: input
+    id: hw
+    attributes:
+      label: Hardware
+      placeholder: "Laptop model, CPU"
+  - type: textarea
+    id: what
+    attributes:
+      label: What you did and what happened
+      description: Steps, what you expected (what a Linux qube does), and what you saw.
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or check output
+      description: "Guest check summary, `/var/log/xen/console/guest-<qube>.log` lines, or the guest's own log. Remove private names first."
+      render: text

@@ -1,0 +1,63 @@
+#!/bin/ksh
+# qubes-adopt PKG [pkg_add options]: install the qubes-vm-agent package (0.1.6.5: or another of ours) on a qube or template made from an image
+# that already carries the Qubes agents as files no package owns (every OpenBSD qube built before the package:
+# mkimg5 and older put qrexec-agent, qrexec-fork-server, qubes-supervise, qubes-sync-time, qubesdb-daemon and the
+# RPC files in place by hand). pkg_add refuses to install over such files ("Couldn't install"), and -D repair only
+# takes over files with the package's own checksum. (LAB, 2026-12-11.)
+#   1. reads the package's packing list; every path in it that exists and no package owns is moved (not copied) to
+#      /var/backups/qubes-adopt-<UTC time>-<pid>/root/<path>, with MANIFEST: "same" or "differs" against the package's
+#      checksum (running agents keep running: their files stay open);
+#   2. pkg_add [options] PKG;
+#   3. if pkg_add fails, every moved file is put back and qubes-adopt exits 1: the qube is as before.
+#   Already registered (qubes-vm-agent-* installed): nothing to adopt, runs pkg_add -r [options] PKG (an update).
+# The backup is kept; nothing in it is used again. Restore by hand only after pkg_delete qubes-vm-agent:
+#   cd /var/backups/qubes-adopt-<time>/root && tar cf - . | (cd / && tar xpf -)
+# Exit: 0 installed, 1 pkg_add failed (files put back), 2 usage or not root.
+set -u
+PKG=${1:-}; [ -n "$PKG" ] && [ -f "$PKG" ] || { echo "usage: qubes-adopt PKG.tgz [pkg_add options, e.g. -D unsigned]" >&2; exit 2; }
+shift; [ "$(id -u)" = 0 ] || { echo "qubes-adopt: run as root" >&2; exit 2; }
+# 0.1.6.5: the package being added decides (its stem from the file name: qubes-vm-gui-agent-0.1.tgz ->
+# qubes-vm-gui-agent), so another package of ours (the GUI agent over a GUI image's unowned overlay files) is
+# adopted too, not only qubes-vm-agent
+stem=$(basename "$PKG" .tgz | sed 's/-[0-9][^-]*\(-[a-z][^-]*\)*$//')
+if pkg_info -q 2>/dev/null | grep -q "^$stem-[0-9]"; then
+	echo "qubes-adopt: $(pkg_info -q | grep "^$stem-[0-9]" | head -1) is registered: updating with pkg_add -r"
+	B=/var/backups/qubes-adopt-$(date -u +%Y%m%d%H%M%S)-$$; export QUBES_ADOPT_BACKUP=$B
+	exec pkg_add -r "$@" "$PKG"
+fi
+B=/var/backups/qubes-adopt-$(date -u +%Y%m%d%H%M%S)-$$; mkdir -p -m 700 $B/root || exit 2
+# packing list -> "path base64-sha256" (sha empty for links)
+case "$PKG" in /*) ;; *) PKG=$PWD/$PKG ;; esac
+mkdir -p $B/pl && (cd $B/pl && tar xzf "$PKG" +CONTENTS 2>/dev/null)
+[ -f $B/pl/+CONTENTS ] && awk '
+	BEGIN { cwd = "/" }
+	/^@cwd / { cwd = $2; next }
+	/^@sha / { if (last != "") sha[last] = $2; next }
+	/^@/ { next }
+	{ p = cwd "/" $0; gsub("/+", "/", p); last = p; order[++n] = p }
+	END { for (i = 1; i <= n; i++) print order[i], sha[order[i]] }' $B/pl/+CONTENTS > $B/list
+[ -s $B/list ] || { echo "qubes-adopt: no packing list in $PKG" >&2; rm -rf $B; exit 2; }
+: > $B/MANIFEST; moved=0; same=0; differs=0
+while read -r f want; do
+	[ -e "$f" ] || [ -L "$f" ] || continue
+	pkg_info -q -E "$f" >/dev/null 2>&1 && continue          # owned by some package: pkg_add's business
+	if [ -L "$f" ]; then st=link; elif [ "$(sha256 -b -q "$f")" = "$want" ]; then st=same; same=$((same+1)); else st=differs; differs=$((differs+1)); fi
+	mkdir -p "$B/root${f%/*}" && mv "$f" "$B/root$f" || { echo "qubes-adopt: cannot move $f" >&2; st=FAILED; }
+	echo "$st $f" >> $B/MANIFEST; [ $st = FAILED ] && break; moved=$((moved+1))
+done < $B/list
+restore() {
+	while read -r st f; do [ $st = FAILED ] && continue; mkdir -p "${f%/*}"; mv "$B/root$f" "$f" || echo "qubes-adopt: could not put back $f (it is in $B/root)" >&2; done < $B/MANIFEST
+}
+grep -q '^FAILED ' $B/MANIFEST && { restore; echo "qubes-adopt: stopped, files put back" >&2; exit 1; }
+echo "qubes-adopt: moved $moved unowned files ($same same as the package, $differs differ) to $B/root"
+grep '^differs ' $B/MANIFEST | sed 's/^/  /'
+export QUBES_ADOPT_BACKUP=$B   # the package's setup keeps its own backups (rc.local) here too (0.1.6.1)
+if pkg_add "$@" "$PKG" > $B/pkg_add.log 2>&1; then
+	cat $B/pkg_add.log
+	echo "qubes-adopt: installed $(pkg_info -q | grep "^$stem-[0-9]" | head -1); old files kept in $B"
+	exit 0
+fi
+cat $B/pkg_add.log >&2
+restore
+echo "qubes-adopt: pkg_add failed; the $moved files were put back, nothing changed (log $B/pkg_add.log)" >&2
+exit 1

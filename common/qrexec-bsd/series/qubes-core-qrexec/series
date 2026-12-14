@@ -1,0 +1,11 @@
+# Apply in order with git am on the pinned commit (pins/qubes-core-qrexec.pin).
+# 0001-0007: portability for the BSD guests; 0008: OpenBSD (run services as the target user without PAM).
+# Upstream-Status per patch: Pending (not yet submitted upstream).
+0001-libqrexec-use-faccessat-AT_EACCESS-instead-of-euidac.patch
+0002-libqrexec-include-netinet-in.h-for-IPPROTO_TCP.patch
+0003-libqrexec-accept-both-strerror_r-variants-in-qrexec_.patch
+0004-agent-declare-environ-in-qrexec-agent.c.patch
+0005-agent-cast-the-sd_notify-address-to-struct-sockaddr.patch
+0006-agent-take-the-shell-s-name-without-basename.patch
+0007-agent-compute-the-sockaddr_un-length-portably.patch
+0008-agent-run-services-as-the-target-user-without-PAM-fi.patch

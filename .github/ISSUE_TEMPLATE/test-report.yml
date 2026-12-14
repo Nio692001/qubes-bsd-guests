@@ -1,0 +1,52 @@
+name: Test report
+description: Tell us what you tried and how it went, good or bad.
+labels: ["type:test-report"]
+body:
+  - type: markdown
+    attributes:
+      value: "Passing results are as useful as failures. Leave out private names and addresses."
+  - type: dropdown
+    id: guest
+    attributes:
+      label: Guest
+      multiple: true
+      options: [OpenBSD]
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes:
+      label: Guest release or template version
+    validations: {required: true}
+  - type: input
+    id: qubes
+    attributes:
+      label: Qubes OS version
+    validations: {required: true}
+  - type: input
+    id: hw
+    attributes:
+      label: Hardware
+    validations: {required: true}
+  - type: checkboxes
+    id: tried
+    attributes:
+      label: What you tried
+      options:
+        - label: Installed the template
+        - label: Started an app qube and opened a window
+        - label: Copied text both ways with a Linux qube
+        - label: Played audio
+        - label: Used it as a net qube or firewall qube
+        - label: Updated it through Qubes Update
+        - label: Attached a USB device
+        - label: Ran it for a day or more
+  - type: textarea
+    id: check
+    attributes:
+      label: Guest check summary
+      description: Paste the last lines of the guest check script.
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else

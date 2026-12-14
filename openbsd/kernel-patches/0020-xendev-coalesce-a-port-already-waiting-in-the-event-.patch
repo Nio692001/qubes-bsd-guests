@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:54:43 -0800
+Subject: [PATCH 20/33] xendev: coalesce a port already waiting in the event
+ ring
+
+Upstream-Status: Pending [lab]
+
+Under a busy vchan every notification queued a new ring entry and the ring overflowed (EFBIG, 'Error while vchan wait'); a port already unread in the ring is no longer queued again. The test bench's large-transfer test failed 5/5 before and passed 5/5 after.
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xendev.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
+index 9384360..de7ac93 100644
+--- a/sys/dev/pv/xendev.c
++++ b/sys/dev/pv/xendev.c
+@@ -257,9 +257,23 @@ xenevt_intr(void *arg)
+ {
+ 	struct xenevt_port *xp = arg;
+ 	struct xenevt_user *xu = xp->xp_user;
++	u_int i;
+ 
+ 	mtx_enter(&xu->xu_mtx);
+-	if (xu->xu_prod - xu->xu_cons < XENEVT_RING) {
++	/*
++	 * Coalesce: if the port is already in the ring and not yet read, the
++	 * reader will see it anyway. Linux gets the same effect by keeping the
++	 * port masked until user space unmasks it. Without this a busy vchan
++	 * (one event per write) fills the ring and read(2) fails with EFBIG,
++	 * which ends a large qrexec transfer after a few seconds.
++	 * With at most XENEVT_MAXPORTS ports pending the ring cannot overflow.
++	 */
++	for (i = xu->xu_cons; i != xu->xu_prod; i++)
++		if (xu->xu_ring[i % XENEVT_RING] == xp->xp_port)
++			break;
++	if (i != xu->xu_prod)
++		;
++	else if (xu->xu_prod - xu->xu_cons < XENEVT_RING) {
+ 		xu->xu_ring[xu->xu_prod % XENEVT_RING] = xp->xp_port;
+ 		if (xu->xu_prod++ == xu->xu_cons)
+ 			wakeup(xu);

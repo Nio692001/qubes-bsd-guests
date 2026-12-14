@@ -1,0 +1,5 @@
+kind: git (signed tags, names as recorded in openbsd/agent-build/qubes-agents/VERSIONS)
+qubes-core-qrexec  662cbf08f7433633470d34b5cd05676b035c609f  mm_662cbf08 (signed tag, Good signature verified 2026-11-21; see common/qrexec-bsd/pins)
+qubes-core-qubesdb 54ce9b261b96270d4b68970deff36c32b77d72c4  mm_54ce9b26 (README-only change from e502478c; the base of common/qrexec-bsd series/qubes-core-qubesdb)
+qubes-core-vchan-xen 462339ee7b81cab34255c3ea73f4de16c45c9892 mm_462339ee (unchanged in the OpenBSD build)
+checked 2026-11-21: fresh GitHub clones at these commits equal the build tree except the files changed by common/qrexec-bsd/series. Signatures of the qubesdb and vchan tags not re-verified for this repo.

@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:54:43 -0800
+Subject: [PATCH 19/33] xen: set the system clock from Xen's wall clock (todr)
+
+Upstream-Status: Pending [lab]
+
+xen(4) registers a todr that reads the shared-info wall clock plus the vCPU's system time, so a PVH guest without an RTC boots with the right time.
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xen.c    | 88 +++++++++++++++++++++++++++++++++++++++++++++
+ sys/dev/pv/xenreg.h |  3 ++
+ 2 files changed, 91 insertions(+)
+
+diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
+index 9481690..3c3f02b 100644
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -43,6 +43,8 @@
+ 
+ #include <uvm/uvm_extern.h>
+ 
++#include <dev/clock_subr.h>
++
+ #include <machine/i82489var.h>
+ 
+ #include <dev/pv/pvvar.h>
+@@ -65,6 +67,9 @@ struct xen_softc *xen_sc;
+ int	xen_init_hypercall(struct xen_softc *);
+ int	xen_getfeatures(struct xen_softc *);
+ int	xen_init_info_page(struct xen_softc *);
++void	xen_todr_attach(struct xen_softc *);
++int	xen_todr_gettime(struct todr_chip_handle *, struct timeval *);
++int	xen_todr_settime(struct todr_chip_handle *, struct timeval *);
+ int	xen_init_cbvec(struct xen_softc *);
+ int	xen_init_interrupts(struct xen_softc *);
+ void	xen_intr_dispatch(void *);
+@@ -164,6 +169,8 @@ xen_attach(struct device *parent, struct device *self, void *aux)
+ 	if (xen_init_info_page(sc))
+ 		return;
+ 
++	xen_todr_attach(sc);
++
+ 	xen_init_cbvec(sc);
+ 
+ 	if (xen_init_interrupts(sc))
+@@ -1617,3 +1624,84 @@ xen_unplug_emulated(void *xsc, int what)
+ 
+ 	sc->sc_unplug |= what;
+ }
++
++struct todr_chip_handle xen_todr;
++
++/*
++ * Time of day from the hypervisor.  Xen keeps, in the shared info page,
++ * the wall clock time at which the domain's system time was zero, and in
++ * each vCPU's vcpu_time_info the system time in nanoseconds with the TSC
++ * value it was taken at.  Both are read under their version counters.
++ * A PVH guest has no RTC: without this it takes its time from the file
++ * system at boot.
++ */
++void
++xen_todr_attach(struct xen_softc *sc)
++{
++	xen_todr.cookie = sc;
++	xen_todr.todr_gettime = xen_todr_gettime;
++	xen_todr.todr_settime = xen_todr_settime;
++	xen_todr.todr_quality = 1000;
++	todr_attach(&xen_todr);
++}
++
++int
++xen_todr_gettime(struct todr_chip_handle *handle, struct timeval *tv)
++{
++	struct xen_softc *sc = handle->cookie;
++	volatile struct shared_info *s = sc->sc_ipg;
++	volatile struct vcpu_time_info *ti = &s->vcpu_info[0].time;
++	uint64_t sec, nsec, st, tsc, now, delta, ns;
++	uint32_t ver, mul;
++	int shift, i;
++
++	for (i = 0; i < 100; i++) {
++		ver = s->wc_version;
++		membar_consumer();
++		sec = s->wc_sec;
++#ifdef __amd64__
++		sec |= (uint64_t)s->wc_sec_hi << 32;
++#endif
++		nsec = s->wc_nsec;
++		membar_consumer();
++		if ((ver & 1) == 0 && ver == s->wc_version)
++			break;
++	}
++	if (i == 100 || (sec == 0 && nsec == 0))
++		return (EINVAL);
++
++	for (i = 0; i < 100; i++) {
++		ver = ti->version;
++		membar_consumer();
++		st = ti->system_time;
++		tsc = ti->tsc_timestamp;
++		mul = ti->tsc_to_system_mul;
++		shift = ti->tsc_shift;
++		now = rdtsc();
++		membar_consumer();
++		if ((ver & 1) == 0 && ver == ti->version)
++			break;
++	}
++	if (i == 100)
++		return (EINVAL);
++
++	/* Nanoseconds since the last update, as in the pvclock ABI. */
++	delta = now > tsc ? now - tsc : 0;
++	if (shift < 0)
++		delta >>= -shift;
++	else
++		delta <<= shift;
++	st += (delta >> 32) * mul + (((delta & 0xffffffff) * mul) >> 32);
++
++	ns = nsec + st;
++	tv->tv_sec = sec + ns / 1000000000;
++	tv->tv_usec = (ns % 1000000000) / 1000;
++	return (0);
++}
++
++/* The hypervisor keeps the wall clock: a guest has nothing to set. */
++int
++xen_todr_settime(struct todr_chip_handle *handle, struct timeval *tv)
++{
++	return (0);
++}
+diff --git a/sys/dev/pv/xenreg.h b/sys/dev/pv/xenreg.h
+index e9bebc2..df742b2 100644
+--- a/sys/dev/pv/xenreg.h
++++ b/sys/dev/pv/xenreg.h
+@@ -247,6 +247,9 @@ struct shared_info {
+ 	uint32_t wc_version;	/* Version counter: see vcpu_time_info_t. */
+ 	uint32_t wc_sec;	/* Secs  00:00:00 UTC, Jan 1, 1970.  */
+ 	uint32_t wc_nsec;	/* Nsecs 00:00:00 UTC, Jan 1, 1970.  */
++#ifdef __amd64__
++	uint32_t wc_sec_hi;	/* High 32 bits of wc_sec (64-bit guests). */
++#endif
+ 
+ 	struct arch_shared_info arch;
+ } __packed;

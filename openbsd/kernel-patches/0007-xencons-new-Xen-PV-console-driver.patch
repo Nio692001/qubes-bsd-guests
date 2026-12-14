@@ -1,0 +1,529 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 07/33] xencons: new Xen PV console driver
+
+Upstream-Status: Inappropriate [lab; new code at a trust boundary]
+
+PVH has no UART and no display, so init never had a console. The PV console ring (HVM_PARAM_CONSOLE_PFN/EVTCHN), cnputc/cngetc and a tty, modelled on viocon(4); takes over only when the console is a wsdisplay with no display. Major 102.
+
+PVH step 6 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/arch/amd64/amd64/conf.c |   3 +
+ sys/arch/amd64/conf/GENERIC |   1 +
+ sys/dev/pv/files.pv         |   5 +
+ sys/dev/pv/xen.c            |  14 ++
+ sys/dev/pv/xencons.c        | 416 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 439 insertions(+)
+ create mode 100644 sys/dev/pv/xencons.c
+
+diff --git a/sys/arch/amd64/amd64/conf.c b/sys/arch/amd64/amd64/conf.c
+index b955775..90e9350 100644
+--- a/sys/arch/amd64/amd64/conf.c
++++ b/sys/arch/amd64/amd64/conf.c
+@@ -169,6 +169,8 @@ cdev_decl(pci);
+ #include "pppx.h"
+ #include "fuse.h"
+ #include "pvbus.h"
++#include "xencons.h"
++cdev_decl(xencons);
+ #include "ipmi.h"
+ #include "efi.h"
+ 
+@@ -284,6 +286,7 @@ struct cdevsw	cdevsw[] =
+ 	cdev_pppx_init(NPPPX,pppac),	/* 99: PPP Access Concentrator */
+ 	cdev_ujoy_init(NUJOY,ujoy),	/* 100: USB joystick/gamecontroller */
+ 	cdev_psp_init(NPSP,psp),	/* 101: PSP */
++	cdev_tty_init(NXENCONS,xencons),	/* 102: Xen PV console (lab) */
+ };
+ int	nchrdev = nitems(cdevsw);
+ 
+diff --git a/sys/arch/amd64/conf/GENERIC b/sys/arch/amd64/conf/GENERIC
+index 24dcce2..893d33b 100644
+--- a/sys/arch/amd64/conf/GENERIC
++++ b/sys/arch/amd64/conf/GENERIC
+@@ -102,6 +102,7 @@ pvclock0 at pvbus?		# KVM pvclock
+ xen0	at pvbus?		# Xen HVM domU
+ xnf*	at xen?			# Xen Netfront
+ xbf*	at xen?			# Xen Blkfront
++xencons0 at xen?		# Xen PV console (lab)
+ 
+ hyperv0	at pvbus?		# Hyper-V guest
+ hvn*	at hyperv?		# Hyper-V NetVSC
+diff --git a/sys/dev/pv/files.pv b/sys/dev/pv/files.pv
+index acd7f05..bf84f4b 100644
+--- a/sys/dev/pv/files.pv
++++ b/sys/dev/pv/files.pv
+@@ -84,3 +84,8 @@ file	dev/pv/vmmci.c			vmmci
+ device	viogpu: drmbase, wsemuldisplaydev, rasops32
+ attach	viogpu at virtio
+ file	dev/pv/viogpu.c			viogpu
++
++# Xen PV console (lab diagnostic driver)
++device	xencons: tty
++attach	xencons at xen
++file	dev/pv/xencons.c		xencons		needs-flag
+diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
+index b107b93..2c47983 100644
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -50,6 +50,8 @@
+ #include <dev/pv/xenreg.h>
+ #include <dev/pv/xenvar.h>
+ 
++#include "xencons.h"
++
+ /* #define XEN_DEBUG */
+ 
+ #ifdef XEN_DEBUG
+@@ -86,6 +88,7 @@ int	xen_activate(struct device *, int);
+ int	xen_attach_device(struct xen_softc *, struct xen_devlist *,
+ 	    const char *, const char *);
+ int	xen_probe_devices(struct xen_softc *);
++static int	xen_attach_print(void *, const char *);
+ 
+ int	xen_bus_dmamap_create(bus_dma_tag_t, bus_size_t, int, bus_size_t,
+ 	    bus_size_t, int, bus_dmamap_t *);
+@@ -173,6 +176,17 @@ xen_attach(struct device *parent, struct device *self, void *aux)
+ 
+ 	xen_probe_devices(sc);
+ 
++#if NXENCONS > 0
++	{
++		struct xen_attach_args xa;
++
++		memset(&xa, 0, sizeof(xa));
++		strlcpy(xa.xa_name, "xencons", sizeof(xa.xa_name));
++		xa.xa_dmat = &xen_bus_dma_tag;
++		config_found((struct device *)sc, &xa, xen_attach_print);
++	}
++#endif
++
+ 	/* pvbus(4) key/value interface */
+ 	hv->hv_kvop = xs_kvop;
+ 	hv->hv_arg = sc;
+diff --git a/sys/dev/pv/xencons.c b/sys/dev/pv/xencons.c
+new file mode 100644
+index 0000000..bf2fee5
+--- /dev/null
++++ b/sys/dev/pv/xencons.c
+@@ -0,0 +1,416 @@
++/*	$OpenBSD$	*/
++
++/*
++ * Copyright (c) 2026 UberFubar
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++/*
++ * Xen PV console.  LAB DIAGNOSTIC DRIVER: written with an AI assistant
++ * (Claude) on 2026-11-20 so that OpenBSD can run as a Xen PVH guest,
++ * which has no emulated UART and no display.  Unreviewed; not meant
++ * for upstream as is.
++ *
++ * The console ring is the page named by HVM_PARAM_CONSOLE_PFN, with the
++ * event channel HVM_PARAM_CONSOLE_EVTCHN (xen/include/public/io/console.h).
++ * It becomes the system console only when the current console is a
++ * wsdisplay with no display attached.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/device.h>
++#include <sys/conf.h>
++#include <sys/tty.h>
++#include <sys/proc.h>
++#include <sys/atomic.h>
++#include <sys/task.h>
++
++#include <uvm/uvm_extern.h>
++
++#include <machine/bus.h>
++
++#include <dev/cons.h>
++
++#include <dev/pv/xenreg.h>
++#include <dev/pv/xenvar.h>
++
++#include "wsdisplay.h"
++
++struct xencons_ring {
++	char		in[1024];
++	char		out[2048];
++	uint32_t	in_cons, in_prod;
++	uint32_t	out_cons, out_prod;
++};
++#define XC_IDX(i, sz)	((i) & ((sz) - 1))
++
++struct xencons_softc {
++	struct device		 sc_dev;
++	volatile struct xencons_ring *sc_ring;
++	evtchn_port_t		 sc_port;
++	xen_intr_handle_t	 sc_xih;
++	struct tty		*sc_tty;
++	int			 sc_polling;
++};
++
++int	xencons_match(struct device *, void *, void *);
++void	xencons_attach(struct device *, struct device *, void *);
++void	xencons_intr(void *);
++void	xencons_start(struct tty *);
++int	xencons_param(struct tty *, struct termios *);
++int	xencons_cngetc(dev_t);
++void	xencons_cnputc(dev_t, int);
++void	xencons_cnpollc(dev_t, int);
++
++cdev_decl(xencons);
++#if NWSDISPLAY > 0
++int	wsdisplayopen(dev_t, int, int, struct proc *);
++extern struct cfdriver wsdisplay_cd;
++#endif
++
++const struct cfattach xencons_ca = {
++	sizeof(struct xencons_softc), xencons_match, xencons_attach
++};
++
++struct cfdriver xencons_cd = {
++	NULL, "xencons", DV_TTY
++};
++
++struct xencons_softc *xencons_sc;
++
++struct consdev xencons_consdev = {
++	NULL, NULL, xencons_cngetc, xencons_cnputc, xencons_cnpollc, NULL,
++	NODEV, CN_HIGHPRI
++};
++
++static int
++cdev_major(int (*open)(dev_t, int, int, struct proc *))
++{
++	int maj;
++
++	for (maj = 0; maj < nchrdev; maj++)
++		if (cdevsw[maj].d_open == open)
++			return (maj);
++	return (-1);
++}
++
++/* Is the current console a wsdisplay that has no display behind it? */
++static int
++xencons_glass_missing(void)
++{
++	if (cn_tab == NULL)
++		return (1);
++#if NWSDISPLAY > 0
++	if (major(cn_tab->cn_dev) == cdev_major(wsdisplayopen) &&
++	    wsdisplay_cd.cd_ndevs == 0)
++		return (1);
++#endif
++	return (0);
++}
++
++int
++xencons_match(struct device *parent, void *match, void *aux)
++{
++	struct xen_attach_args *xa = aux;
++
++	return (strcmp(xa->xa_name, "xencons") == 0);
++}
++
++void
++xencons_attach(struct device *parent, struct device *self, void *aux)
++{
++	struct xencons_softc *sc = (struct xencons_softc *)self;
++	struct xen_softc *xsc = (struct xen_softc *)parent;
++	struct xen_hvm_param xhp;
++	paddr_t pa;
++	int maj;
++
++	memset(&xhp, 0, sizeof(xhp));
++	xhp.domid = DOMID_SELF;
++	xhp.index = HVM_PARAM_CONSOLE_PFN;
++	if (xen_hypercall(xsc, XC_HVM, 2, HVMOP_get_param, &xhp) ||
++	    xhp.value == 0) {
++		printf(": no console page\n");
++		return;
++	}
++	pa = ptoa(xhp.value);
++
++	xhp.index = HVM_PARAM_CONSOLE_EVTCHN;
++	if (xen_hypercall(xsc, XC_HVM, 2, HVMOP_get_param, &xhp)) {
++		printf(": no console event channel\n");
++		return;
++	}
++	sc->sc_port = xhp.value;
++
++	sc->sc_ring = km_alloc(PAGE_SIZE, &kv_any, &kp_none, &kd_nowait);
++	if (sc->sc_ring == NULL) {
++		printf(": no address space for the ring\n");
++		return;
++	}
++	pmap_kenter_pa((vaddr_t)sc->sc_ring, pa, PROT_READ | PROT_WRITE);
++	pmap_update(pmap_kernel());
++
++	if (xen_intr_establish(sc->sc_port, &sc->sc_xih, 0, xencons_intr,
++	    sc, sc->sc_dev.dv_xname)) {
++		printf(": failed to establish the interrupt\n");
++		return;
++	}
++
++	maj = cdev_major(xenconsopen);
++	sc->sc_tty = ttymalloc(1000000);
++	sc->sc_tty->t_oproc = xencons_start;
++	sc->sc_tty->t_param = xencons_param;
++	sc->sc_tty->t_dev = makedev(maj, 0);
++	xencons_sc = sc;
++
++	printf(": event channel %u", sc->sc_port);
++	xen_intr_unmask(sc->sc_xih);
++
++	if (maj >= 0 && xencons_glass_missing()) {
++		xencons_consdev.cn_dev = makedev(maj, 0);
++		cn_tab = &xencons_consdev;
++		printf(", console");
++	}
++	printf("\n");
++}
++
++void
++xencons_intr(void *arg)
++{
++	struct xencons_softc *sc = arg;
++	volatile struct xencons_ring *r = sc->sc_ring;
++	struct tty *tp = sc->sc_tty;
++	uint32_t cons, prod;
++	int s, c;
++
++	if (sc->sc_polling)
++		return;
++
++	s = spltty();
++	cons = r->in_cons;
++	prod = r->in_prod;
++	membar_consumer();
++	while (cons != prod) {
++		c = r->in[XC_IDX(cons, sizeof(r->in))];
++		cons++;
++		if (ISSET(tp->t_state, TS_ISOPEN))
++			(*linesw[tp->t_line].l_rint)(c, tp);
++	}
++	membar_sync();
++	r->in_cons = cons;
++	xen_intr_signal(sc->sc_xih);
++
++	/* The backend may have made room in the output ring. */
++	if (ISSET(tp->t_state, TS_BUSY)) {
++		CLR(tp->t_state, TS_BUSY);
++		(*linesw[tp->t_line].l_start)(tp);
++	}
++	splx(s);
++}
++
++void
++xencons_start(struct tty *tp)
++{
++	struct xencons_softc *sc = xencons_sc;
++	volatile struct xencons_ring *r = sc->sc_ring;
++	uint32_t cons, prod;
++	int s, n = 0;
++
++	s = spltty();
++	if (ISSET(tp->t_state, TS_BUSY | TS_TIMEOUT | TS_TTSTOP))
++		goto out;
++
++	prod = r->out_prod;
++	cons = r->out_cons;
++	membar_consumer();
++	while (tp->t_outq.c_cc > 0 && prod - cons < sizeof(r->out)) {
++		r->out[XC_IDX(prod, sizeof(r->out))] = getc(&tp->t_outq);
++		prod++;
++		n++;
++	}
++	membar_producer();
++	r->out_prod = prod;
++	if (n > 0)
++		xen_intr_signal(sc->sc_xih);
++	if (tp->t_outq.c_cc > 0)
++		SET(tp->t_state, TS_BUSY);	/* until the backend drains */
++	ttwakeupwr(tp);
++out:
++	splx(s);
++}
++
++int
++xencons_param(struct tty *tp, struct termios *t)
++{
++	tp->t_ispeed = t->c_ispeed;
++	tp->t_ospeed = t->c_ospeed;
++	tp->t_cflag = t->c_cflag;
++	return (0);
++}
++
++int
++xencons_cngetc(dev_t dev)
++{
++	struct xencons_softc *sc = xencons_sc;
++	volatile struct xencons_ring *r;
++	uint32_t cons, prod;
++	int c;
++
++	if (sc == NULL)
++		return (0);
++	r = sc->sc_ring;
++	for (;;) {
++		cons = r->in_cons;
++		prod = r->in_prod;
++		membar_consumer();
++		if (cons != prod)
++			break;
++		delay(1000);
++	}
++	c = r->in[XC_IDX(cons, sizeof(r->in))];
++	membar_sync();
++	r->in_cons = cons + 1;
++	xen_intr_signal(sc->sc_xih);
++	return (c);
++}
++
++void
++xencons_cnputc(dev_t dev, int c)
++{
++	struct xencons_softc *sc = xencons_sc;
++	volatile struct xencons_ring *r;
++	uint32_t cons, prod;
++	int i;
++
++	if (sc == NULL)
++		return;
++	r = sc->sc_ring;
++	for (i = 0; i < 100000; i++) {
++		prod = r->out_prod;
++		cons = r->out_cons;
++		membar_consumer();
++		if (prod - cons < sizeof(r->out))
++			break;
++		xen_intr_signal(sc->sc_xih);
++		delay(10);
++	}
++	if (prod - cons >= sizeof(r->out))
++		return;		/* backend gone; drop the character */
++	r->out[XC_IDX(prod, sizeof(r->out))] = c;
++	membar_producer();
++	r->out_prod = prod + 1;
++	xen_intr_signal(sc->sc_xih);
++}
++
++void
++xencons_cnpollc(dev_t dev, int on)
++{
++	if (xencons_sc != NULL)
++		xencons_sc->sc_polling = on;
++}
++
++int
++xenconsopen(dev_t dev, int flag, int mode, struct proc *p)
++{
++	struct xencons_softc *sc = xencons_sc;
++	struct tty *tp;
++	int s;
++
++	if (minor(dev) != 0 || sc == NULL || sc->sc_tty == NULL)
++		return (ENXIO);
++	tp = sc->sc_tty;
++	if (!ISSET(tp->t_state, TS_ISOPEN)) {
++		SET(tp->t_state, TS_WOPEN);
++		ttychars(tp);
++		tp->t_ispeed = 1000000;
++		tp->t_ospeed = 1000000;
++		tp->t_cflag = TTYDEF_CFLAG | CLOCAL;
++		tp->t_iflag = TTYDEF_IFLAG;
++		tp->t_oflag = TTYDEF_OFLAG;
++		tp->t_lflag = TTYDEF_LFLAG;
++		s = spltty();
++		ttsetwater(tp);
++		splx(s);
++	} else if (ISSET(tp->t_state, TS_XCLUDE) && suser(p) != 0)
++		return (EBUSY);
++
++	return ((*linesw[tp->t_line].l_open)(dev, tp, p));
++}
++
++int
++xenconsclose(dev_t dev, int flag, int mode, struct proc *p)
++{
++	struct tty *tp = xencons_sc->sc_tty;
++	int s;
++
++	if (!ISSET(tp->t_state, TS_ISOPEN))
++		return (0);
++	(*linesw[tp->t_line].l_close)(tp, flag, p);
++	s = spltty();
++	CLR(tp->t_state, TS_BUSY | TS_FLUSH);
++	ttyclose(tp);
++	splx(s);
++	return (0);
++}
++
++int
++xenconsread(dev_t dev, struct uio *uio, int flag)
++{
++	struct tty *tp = xencons_sc->sc_tty;
++
++	return ((*linesw[tp->t_line].l_read)(tp, uio, flag));
++}
++
++int
++xenconswrite(dev_t dev, struct uio *uio, int flag)
++{
++	struct tty *tp = xencons_sc->sc_tty;
++
++	return ((*linesw[tp->t_line].l_write)(tp, uio, flag));
++}
++
++struct tty *
++xenconstty(dev_t dev)
++{
++	return (xencons_sc ? xencons_sc->sc_tty : NULL);
++}
++
++int
++xenconsstop(struct tty *tp, int flag)
++{
++	int s;
++
++	s = spltty();
++	if (ISSET(tp->t_state, TS_BUSY))
++		if (!ISSET(tp->t_state, TS_TTSTOP))
++			SET(tp->t_state, TS_FLUSH);
++	splx(s);
++	return (0);
++}
++
++int
++xenconsioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	struct tty *tp = xencons_sc->sc_tty;
++	int error;
++
++	error = (*linesw[tp->t_line].l_ioctl)(tp, cmd, data, flag, p);
++	if (error >= 0)
++		return (error);
++	error = ttioctl(tp, cmd, data, flag, p);
++	if (error >= 0)
++		return (error);
++	return (ENOTTY);
++}

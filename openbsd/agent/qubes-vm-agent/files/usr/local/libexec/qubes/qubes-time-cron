@@ -1,0 +1,24 @@
+#!/bin/sh
+# qubes-time-cron add|remove (LAB, 2026-12-12; qubes-vm-agent 0.1.6.6, r12 clock): root's crontab line that pulls
+# dom0's clock every 6 h (as the Linux timer; the BSD fixes thread's line, proved on a test qube):
+#   17 */6 * * * /usr/local/sbin/qubes-sync-time
+# add (the package's @exec): only when that exact line is missing; written with a marker comment above it, through
+# crontab(1) so cron reloads. The line itself stays exactly the one Salt's openbsd-qube.template checks
+# (grep -qxF), so Salt never adds a second one, and a line Salt or a person added first is left as it is (0.1.6.9:
+# with any spacing, tabs too, as the images' line has it).
+# remove (@unexec): the marker and the line under it, only when the marker is there (a line without our
+# marker is not ours). Other lines are never touched. QUBES_CRONTAB: crontab(1) to use (tests).
+L='17 */6 * * * /usr/local/sbin/qubes-sync-time'
+M='# qubes-vm-agent: dom0 clock pull every 6 h (qubes-sync-time); removed with the package'
+CT=crontab; [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && CT=${QUBES_CRONTAB:-crontab}   # r18 A2: test hook only with the flag
+cur=$($CT -l -u root 2>/dev/null)
+case "${1:-}" in
+add)
+	# 0.1.6.9: the same line with any spacing counts (the images' line is tab-separated; Salt accepts any spacing)
+	printf '%s\n' "$cur" | awk -v l="$L" 'BEGIN { n = split(l, w, " ") } NF == n { for (i = 1; i <= n && $i == w[i]; i++); if (i > n) f = 1 } END { exit !f }' && exit 0
+	{ [ -n "$cur" ] && printf '%s\n' "$cur"; printf '%s\n%s\n' "$M" "$L"; } | $CT -u root - ;;
+remove)
+	printf '%s\n' "$cur" | grep -qxF "$M" || exit 0
+	printf '%s\n' "$cur" | awk -v m="$M" -v l="$L" '$0 == m { s = 1; next } s && $0 == l { s = 0; next } { s = 0; print }' | $CT -u root - ;;
+*) echo "usage: qubes-time-cron add|remove" >&2; exit 64 ;;
+esac

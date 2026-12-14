@@ -1,0 +1,61 @@
+#!/bin/sh
+# qubes-kernel-errata (LAB, 2026-12-11; OpenBSD kernel update path): our OpenBSD qubes boot /bsd.xen (our kernel,
+# built from the signed sources plus our Xen series), while syspatch installs kernel errata into /bsd. So a kernel
+# erratum applied by syspatch does NOT reach the running kernel. This tool keeps that visible:
+#   qubes-kernel-errata snapshot      before syspatch: remember /bsd (and /bsd.mp, /bsd.sp) and syspatch -l
+#   qubes-kernel-errata check         after syspatch: if any of those kernels changed, record the new errata and
+#                                     the /bsd.xen hash in /var/db/qubes/kernel-errata (the mark), print one line
+#                                     "KERNEL ERRATA NEEDS bsd.xen: <errata>" and exit 3; otherwise exit 0
+#   qubes-kernel-errata pending       exit 0 (and print the mark) while a mark exists and /bsd.xen is still the
+#                                     kernel it was recorded against; a changed /bsd.xen (a rebuilt kernel put in
+#                                     the template) clears the mark and exits 1; no mark: exit 1
+#                                     (a bsd.xen from qubes-vm-kernel-xen clears it only if every marked
+#                                     erratum's number is <= that package's level: LEVEL, else its highest ERRATA)
+# upgrades-installed-check reports 'false' (updates pending) while a mark is pending, so dom0's update flag stays
+# on until a fixed bsd.xen is in the template: that is the "kernel update needed" signal through qubes.NotifyUpdates.
+# The fixed bsd.xen itself comes from the builder (our series on the new errata), not from here.
+# R= (env) prefixes every path, for tests on a mounted root.
+R=; [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && R=$QUBES_TEST_ROOT   # r18 A2: was ${R:-} (a root shell with R set redirected every path)
+D=$R/var/db/qubes; S=$D/kernel-errata.snap; M=$D/kernel-errata
+kh() { for k in bsd bsd.mp bsd.sp; do [ -f $R/$k ] && echo "$k $(sha256 -q $R/$k)"; done; }
+xh() { [ -f $R/bsd.xen ] && sha256 -q $R/bsd.xen || echo none; }
+mkdir -p $D
+case "${1:-}" in
+snapshot)
+	{ kh; echo "--"; syspatch -l 2>/dev/null; } > $S ;;
+check)
+	[ -f $S ] || { echo "qubes-kernel-errata: no snapshot" >&2; exit 2; }
+	old=$(sed '/^--$/q' $S | grep -v '^--$'); new=$(kh)
+	[ "$old" = "$new" ] && { rm -f $S; exit 0; }
+	sed '1,/^--$/d' $S > $S.old; echo "#none#" >> $S.old
+	errata=$(syspatch -l 2>/dev/null | grep -vxF -f $S.old | tr '\n' ' '); rm -f $S.old
+	[ -n "$errata" ] || errata=$(syspatch -l 2>/dev/null | tail -1)
+	{ echo "date $(date -u +%FT%TZ)"; echo "errata $errata"; echo "bsd.xen $(xh)"; echo "kernels"; echo "$new"; } > $M
+	rm -f $S
+	echo "KERNEL ERRATA NEEDS bsd.xen: ${errata:-unknown} (installed into /bsd; this qube boots /bsd.xen, which needs a rebuild with them)"
+	exit 3 ;;
+pending)
+	[ -f $M ] || exit 1
+	if [ "$(sed -n 's/^bsd.xen //p' $M)" != "$(xh)" ]; then
+		# bsd.xen changed. If it is the one from qubes-vm-kernel-xen, its ERRATA list must hold every erratum of
+		# the mark; a bsd.xen put in by hand is trusted as before.
+		K=$R/usr/local/share/qubes/kernel
+		if [ -f $K/ERRATA ] && [ -f $K/bsd.xen ] && cmp -s $K/bsd.xen $R/bsd.xen; then
+			# by NUMBER up to the package's level (0.1.5): its ERRATA lists only errata with a sys/ part, so a
+			# userland erratum installed in the same syspatch run must count as covered when its number is <= level.
+			# Level: LEVEL file of the package, else the highest number in its ERRATA.
+			lv=$(sed -n 1p $K/LEVEL 2>/dev/null | tr -cd 0-9)
+			[ -n "$lv" ] || lv=$(sed -n 's/^\([0-9][0-9]*\)_.*/\1/p' $K/ERRATA | sort -n | tail -1)
+			lv=$(expr "${lv:-0}" + 0)
+			miss=; for e in $(sed -n 's/^errata //p' $M); do
+				n=${e%%_*}
+				case $n in ''|*[!0-9]*) grep -qx "$e" $K/ERRATA || miss="$miss$e " ;;
+				*) [ "$(expr $n + 0)" -le "$lv" ] || miss="$miss$e " ;; esac
+			done
+			[ -n "$miss" ] && { echo "$miss(newer than the installed qubes-vm-kernel-xen, level $lv)"; exit 0; }
+		fi
+		mv $M $M.done-$(date -u +%Y%m%d%H%M%S); exit 1
+	fi
+	sed -n 's/^errata //p' $M; exit 0 ;;
+*) echo "usage: qubes-kernel-errata snapshot|check|pending" >&2; exit 64 ;;
+esac

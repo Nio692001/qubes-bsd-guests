@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/Nio692001/qubes-bsd-guests/security/advisories/new
+    about: Report security problems privately, not as a public issue.
+  - name: Forum thread (questions, tester sign-up)
+    url: https://forum.qubes-os.org/
+    about: General questions and discussion. (Replace with the announcement thread's link.)

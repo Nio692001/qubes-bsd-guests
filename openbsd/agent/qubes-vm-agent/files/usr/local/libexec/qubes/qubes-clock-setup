@@ -1,0 +1,19 @@
+#!/bin/sh
+# qubes-clock-setup (LAB, 2026-12-12; qubes-vm-agent 0.1.6.6, r12 clock): run by qubes-late-start at every boot once
+# qubesdb answers, so the choice follows the qube's role and stays right if it later becomes the clock VM:
+#   clock VM (qubesdb /qubes-service/clocksync = 1): ntpd started (it syncs from the network for everyone);
+#   any other qube: ntpd stopped and not enabled, and the clock taken from dom0 now (qubes-sync-time; then root's
+#   cron line every 6 h), as Linux does (qubes-sync-time at start, then the timer).
+# Test hooks: QUBES_QDB_READ, QUBES_RCCTL, QUBES_SYNC_TIME (stand-ins).
+QR=/usr/local/bin/qubesdb-read; RC=rcctl; ST=/usr/local/sbin/qubes-sync-time
+# r18 A2 (2026-12-12): test hooks only when QUBES_TEST_ROOT/.qubes-test-hooks exists (builder tests; never shipped)
+if [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ]; then QR=${QUBES_QDB_READ:-$QR}; RC=${QUBES_RCCTL:-$RC}; ST=${QUBES_SYNC_TIME:-$ST}; fi
+if [ "$($QR /qubes-service/clocksync 2>/dev/null)" = 1 ]; then
+	if $RC check ntpd >/dev/null 2>&1; then echo "$(date) clock VM: ntpd running"
+	else echo "$(date) clock VM (clocksync on): starting ntpd"; $RC -f start ntpd; fi
+else
+	$RC check ntpd >/dev/null 2>&1 && { echo "$(date) not the clock VM: stopping ntpd"; $RC stop ntpd; }
+	[ "$($RC get ntpd flags 2>/dev/null)" = NO ] || { echo "$(date) not the clock VM: ntpd disabled"; $RC disable ntpd; }
+	if $ST; then echo "$(date) clock taken from dom0"; else echo "$(date) qubes-sync-time failed"; fi
+fi
+exit 0

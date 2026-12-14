@@ -1,0 +1,968 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:30 -0800
+Subject: [PATCH 11/33] xendev: /dev/xen/gntdev (grant mapping and sharing)
+
+Upstream-Status: Inappropriate [lab]
+
+xendev step 3: gntdev with xengnt.c and xengntio.h (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/files.pv   |   1 +
+ sys/dev/pv/xen.c      |  26 ++
+ sys/dev/pv/xendev.c   |  11 +
+ sys/dev/pv/xengnt.c   | 677 ++++++++++++++++++++++++++++++++++++++++++
+ sys/dev/pv/xengntio.h |  63 ++++
+ sys/dev/pv/xenreg.h   |  48 +++
+ sys/dev/pv/xenvar.h   |   6 +
+ 7 files changed, 832 insertions(+)
+ create mode 100644 sys/dev/pv/xengnt.c
+ create mode 100644 sys/dev/pv/xengntio.h
+
+diff --git a/sys/dev/pv/files.pv b/sys/dev/pv/files.pv
+index 1663dff..81ac5c7 100644
+--- a/sys/dev/pv/files.pv
++++ b/sys/dev/pv/files.pv
+@@ -93,3 +93,4 @@ file	dev/pv/xencons.c		xencons		needs-flag
+ # Xen devices for programs (lab driver)
+ pseudo-device	xendev
+ file	dev/pv/xendev.c			xendev		needs-flag
++file	dev/pv/xengnt.c			xendev
+diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
+index 449a4df..9481690 100644
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -76,6 +76,7 @@ void	xen_grant_table_free(struct xen_softc *, grant_ref_t);
+ void	xen_grant_table_enter(struct xen_softc *, grant_ref_t, paddr_t,
+ 	    int, int);
+ void	xen_grant_table_remove(struct xen_softc *, grant_ref_t);
++int	xen_grant_table_tryremove(struct xen_softc *, grant_ref_t);
+ void	xen_disable_emulated_devices(struct xen_softc *);
+ 
+ int 	xen_match(struct device *, void *, void *);
+@@ -1253,6 +1254,31 @@ xen_grant_table_remove(struct xen_softc *sc, grant_ref_t ref)
+ 	ge->ge_table[ref].frame = 0xffffffff;
+ }
+ 
++/*
++ * Like xen_grant_table_remove(), but fail with EBUSY instead of spinning
++ * and panicking when the remote domain still has the frame mapped.  The
++ * caller keeps the page until a later attempt succeeds.
++ */
++int
++xen_grant_table_tryremove(struct xen_softc *sc, grant_ref_t ref)
++{
++	struct xen_gntent *ge;
++	uint32_t flags, *ptr;
++
++	if (ref >= sc->sc_gntcnt * GNTTAB_NEPG)
++		return (EINVAL);
++	ge = &sc->sc_gnt[ref / GNTTAB_NEPG];
++	ref -= ge->ge_start;
++	virtio_membar_sync();
++	ptr = (uint32_t *)&ge->ge_table[ref];
++	flags = (ge->ge_table[ref].flags & ~(GTF_reading|GTF_writing)) |
++	    (ge->ge_table[ref].domid << 16);
++	if (atomic_cas_uint(ptr, flags, GTF_invalid) != flags)
++		return (EBUSY);
++	ge->ge_table[ref].frame = 0xffffffff;
++	return (0);
++}
++
+ int
+ xen_bus_dmamap_create(bus_dma_tag_t t, bus_size_t size, int nsegments,
+     bus_size_t maxsegsz, bus_size_t boundary, int flags, bus_dmamap_t *dmamp)
+diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
+index fd6c48c..97f9b9b 100644
+--- a/sys/dev/pv/xendev.c
++++ b/sys/dev/pv/xendev.c
+@@ -55,6 +55,7 @@
+ 
+ #define XENDEV_EVTCHN		0
+ #define XENDEV_XENSTORE		1
++#define XENDEV_GNTDEV		2
+ #define XENDEV_TYPE(dev)	(minor(dev) & ((1 << CLONE_SHIFT) - 1))
+ 
+ /* The libxenevtchn FreeBSD interface. */
+@@ -146,6 +147,9 @@ struct rwlock xendev_lock = RWLOCK_INITIALIZER("xendev");
+ cdev_decl(xendev);
+ void	xendevattach(int);
+ 
++void	xengnt_init(void);			/* xengnt.c */
++int	xengnt_ioctl(u_long, caddr_t, struct proc *);
++
+ void	xenevt_intr(void *);
+ int	xenevt_bind(struct xenevt_user *, evtchn_port_t, int);
+ void	xenevt_unbind(struct xenevt_port *);
+@@ -172,6 +176,7 @@ const struct filterops xenevtread_filtops = {
+ void
+ xendevattach(int n)
+ {
++	xengnt_init();
+ }
+ 
+ struct xenevt_user *
+@@ -405,6 +410,8 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
+ 		return (ENXIO);
+ 	if ((error = suser(p)) != 0)
+ 		return (error);
++	if (XENDEV_TYPE(dev) == XENDEV_GNTDEV)
++		return (0);	/* mappings carry their own state */
+ 	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
+ 		struct xenxs_user *xx;
+ 
+@@ -447,6 +454,8 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
+ 	struct xenevt_user *xu;
+ 	struct xenevt_port *xp;
+ 
++	if (XENDEV_TYPE(dev) == XENDEV_GNTDEV)
++		return (0);
+ 	rw_enter_write(&xendev_lock);
+ 	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
+ 		struct xenxs_user *xx;
+@@ -611,6 +620,8 @@ xendevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ {
+ 	struct xenevt_user *xu;
+ 
++	if (XENDEV_TYPE(dev) == XENDEV_GNTDEV)
++		return (xengnt_ioctl(cmd, data, p));
+ 	if (XENDEV_TYPE(dev) != XENDEV_EVTCHN)
+ 		return (ENOTTY);
+ 	rw_enter_read(&xendev_lock);
+diff --git a/sys/dev/pv/xengnt.c b/sys/dev/pv/xengnt.c
+new file mode 100644
+index 0000000..f05635f
+--- /dev/null
++++ b/sys/dev/pv/xengnt.c
+@@ -0,0 +1,677 @@
++/*	$OpenBSD$	*/
++
++/*
++ * Copyright (c) 2026 UberFubar
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++/*
++ * Grant device for userland (/dev/xen/gntdev, part of xendev).  LAB CODE.
++ *
++ * The ioctl ABI is in xengntio.h.  Each request is backed by a driver
++ * owned uvm_object which the ioctl maps into the caller, the way drm
++ * maps GEM objects.  The object's last reference going away (munmap or
++ * exit) is what tears the grant down, so a grant can never outlive a
++ * mapping of it and a page is never freed while another domain can
++ * still reach it.
++ *
++ * map:   pages are allocated, given back to Xen (decrease_reservation)
++ *        and the foreign grants mapped into the holes.  Teardown unmaps
++ *        the grants and repopulates the holes before the pages are freed.
++ *        A page whose grant cannot be unmapped, or whose hole cannot be
++ *        repopulated, is never freed.
++ * alloc: zeroed pages are granted to the peer.  Teardown ends access
++ *        without spinning; if the peer still has a page mapped the
++ *        object waits on a retry list, keeping its pages, until it lets
++ *        go.  A peer can delay the release, never cause a panic or a
++ *        use after free.
++ *
++ * amd64 only: the notify byte is written through the direct map.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/atomic.h>
++#include <sys/malloc.h>
++#include <sys/mutex.h>
++#include <sys/proc.h>
++#include <sys/queue.h>
++#include <sys/task.h>
++#include <sys/timeout.h>
++
++#include <uvm/uvm.h>
++
++#include <machine/bus.h>
++
++#include <dev/pv/xenreg.h>
++#include <dev/pv/xenvar.h>
++#include <dev/pv/xengntio.h>
++
++#define XENGNT_MAXTOTAL		4096	/* pages, each kind, all users */
++
++#define XENGNT_KIND_MAP		1
++#define XENGNT_KIND_ALLOC	2
++
++/* Page states. */
++#define XENGNT_PG_RAM		0	/* backed by our own memory */
++#define XENGNT_PG_HOLE		1	/* given back to Xen */
++#define XENGNT_PG_MAPPED	2	/* foreign grant mapped here */
++#define XENGNT_PG_GRANTED	3	/* granted to the peer */
++#define XENGNT_PG_LOST		4	/* cannot be reused, never freed */
++
++#define XENGNT_STATUS_NONE	1	/* not a GNTST_* value */
++
++struct xengnt_obj {
++	struct uvm_object	 go_uobj;	/* must be first */
++	TAILQ_ENTRY(xengnt_obj)	 go_entry;	/* retry list */
++	int			 go_kind;
++	int			 go_flags;
++	int			 go_inited;	/* go_uobj initialised */
++	domid_t			 go_domid;
++	u_int			 go_count;
++	u_int			 go_tries;
++	uint32_t		 go_notify_off;
++	uint32_t		 go_notify_port;
++	struct pglist		 go_pgl;
++	struct vm_page		**go_pages;
++	grant_ref_t		*go_refs;
++	uint32_t		*go_handles;
++	uint8_t			*go_state;
++};
++
++TAILQ_HEAD(xengnt_list, xengnt_obj);
++
++void	xengnt_init(void);
++int	xengnt_ioctl(u_long, caddr_t, struct proc *);
++
++int	xengnt_reserve(u_int *, u_int);
++void	xengnt_unreserve(u_int *, u_int);
++struct xengnt_obj *
++	xengnt_obj_alloc(int, u_int, domid_t, int, uint32_t, uint32_t);
++void	xengnt_obj_free(struct xengnt_obj *);
++int	xengnt_pages_alloc(struct xengnt_obj *, int);
++void	xengnt_pages_free(struct xengnt_obj *);
++int	xengnt_check_notify(struct xengnt_obj *);
++int	xengnt_memop(int, xen_pfn_t *, u_int);
++int	xengnt_do_map(struct xengnt_obj *);
++void	xengnt_do_unmap(struct xengnt_obj *);
++int	xengnt_do_grant(struct xengnt_obj *);
++int	xengnt_do_ungrant(struct xengnt_obj *);
++void	xengnt_notify(struct xengnt_obj *);
++void	xengnt_teardown(struct xengnt_obj *);
++void	xengnt_retry(void *);
++int	xengnt_install(struct xengnt_obj *, struct proc *, void **);
++int	xengnt_map(struct xengnt_map *, struct proc *);
++int	xengnt_alloc(struct xengnt_alloc *, struct proc *);
++
++void	xengnt_reference(struct uvm_object *);
++void	xengnt_detach(struct uvm_object *);
++int	xengnt_fault(struct uvm_faultinfo *, vaddr_t, vm_page_t *, int, int,
++	    vm_fault_t, vm_prot_t, int);
++
++const struct uvm_pagerops xengnt_pager = {
++	.pgo_reference = xengnt_reference,
++	.pgo_detach = xengnt_detach,
++	.pgo_fault = xengnt_fault,
++};
++
++struct mutex		xengnt_mtx = MUTEX_INITIALIZER(IPL_NONE);
++struct xengnt_list	xengnt_held = TAILQ_HEAD_INITIALIZER(xengnt_held);
++struct timeout		xengnt_tmo;
++u_int			xengnt_nmap;	/* pages in map objects */
++u_int			xengnt_nalloc;	/* pages in alloc objects */
++u_int			xengnt_nlost;	/* pages never to be freed */
++
++void
++xengnt_init(void)
++{
++	timeout_set_proc(&xengnt_tmo, xengnt_retry, NULL);
++}
++
++int
++xengnt_reserve(u_int *counter, u_int n)
++{
++	int error = 0;
++
++	mtx_enter(&xengnt_mtx);
++	if (*counter + n > XENGNT_MAXTOTAL)
++		error = ENOMEM;
++	else
++		*counter += n;
++	mtx_leave(&xengnt_mtx);
++	return (error);
++}
++
++void
++xengnt_unreserve(u_int *counter, u_int n)
++{
++	mtx_enter(&xengnt_mtx);
++	*counter -= n;
++	mtx_leave(&xengnt_mtx);
++}
++
++struct xengnt_obj *
++xengnt_obj_alloc(int kind, u_int count, domid_t domid, int flags,
++    uint32_t noff, uint32_t nport)
++{
++	struct xengnt_obj *go;
++
++	go = malloc(sizeof(*go), M_DEVBUF, M_WAITOK | M_ZERO);
++	go->go_kind = kind;
++	go->go_count = count;
++	go->go_domid = domid;
++	go->go_flags = flags;
++	go->go_notify_off = noff;
++	go->go_notify_port = nport;
++	TAILQ_INIT(&go->go_pgl);
++	go->go_pages = mallocarray(count, sizeof(*go->go_pages), M_DEVBUF,
++	    M_WAITOK | M_ZERO);
++	go->go_refs = mallocarray(count, sizeof(*go->go_refs), M_DEVBUF,
++	    M_WAITOK | M_ZERO);
++	go->go_handles = mallocarray(count, sizeof(*go->go_handles),
++	    M_DEVBUF, M_WAITOK | M_ZERO);
++	go->go_state = mallocarray(count, sizeof(*go->go_state), M_DEVBUF,
++	    M_WAITOK | M_ZERO);
++	return (go);
++}
++
++void
++xengnt_obj_free(struct xengnt_obj *go)
++{
++	u_int count = go->go_count;
++
++	if (go->go_inited)
++		uvm_obj_destroy(&go->go_uobj);
++	free(go->go_pages, M_DEVBUF, count * sizeof(*go->go_pages));
++	free(go->go_refs, M_DEVBUF, count * sizeof(*go->go_refs));
++	free(go->go_handles, M_DEVBUF, count * sizeof(*go->go_handles));
++	free(go->go_state, M_DEVBUF, count * sizeof(*go->go_state));
++	free(go, M_DEVBUF, sizeof(*go));
++}
++
++int
++xengnt_pages_alloc(struct xengnt_obj *go, int zero)
++{
++	struct vm_page *pg;
++	u_int i = 0;
++	int flags = UVM_PLA_WAITOK;
++
++	if (zero)
++		flags |= UVM_PLA_ZERO;
++	if (uvm_pglistalloc(ptoa(go->go_count), 0, (paddr_t)-1, PAGE_SIZE, 0,
++	    &go->go_pgl, go->go_count, flags) != 0)
++		return (ENOMEM);
++	TAILQ_FOREACH(pg, &go->go_pgl, pageq)
++		go->go_pages[i++] = pg;
++	KASSERT(i == go->go_count);
++	return (0);
++}
++
++/*
++ * Free the pages that are back in our hands.  Lost pages stay off every
++ * list for good; a few leaked pages are better than a page that another
++ * domain can still see going back to the allocator.
++ */
++void
++xengnt_pages_free(struct xengnt_obj *go)
++{
++	struct pglist freel;
++	u_int i, lost = 0;
++
++	TAILQ_INIT(&freel);
++	for (i = 0; i < go->go_count; i++) {
++		if (go->go_pages[i] == NULL)
++			continue;
++		TAILQ_REMOVE(&go->go_pgl, go->go_pages[i], pageq);
++		if (go->go_state[i] == XENGNT_PG_RAM)
++			TAILQ_INSERT_TAIL(&freel, go->go_pages[i], pageq);
++		else
++			lost++;
++	}
++	if (!TAILQ_EMPTY(&freel))
++		uvm_pglistfree(&freel);
++	if (lost > 0) {
++		mtx_enter(&xengnt_mtx);
++		xengnt_nlost += lost;
++		mtx_leave(&xengnt_mtx);
++		printf("xengnt: %u pages lost (domain %u)\n", lost,
++		    go->go_domid);
++	}
++}
++
++/*
++ * The notify port must be a channel to the same peer, connected or still
++ * unbound and reserved for it (vchan shares its ring before the client
++ * connects), so a process cannot use teardown to poke an unrelated
++ * kernel channel.
++ */
++int
++xengnt_check_notify(struct xengnt_obj *go)
++{
++	struct evtchn_status es;
++
++	if (go->go_notify_off != XENGNT_NONOTIFY &&
++	    go->go_notify_off >= ptoa(go->go_count))
++		return (EINVAL);
++	if (go->go_notify_port == XENGNT_NONOTIFY)
++		return (0);
++	memset(&es, 0, sizeof(es));
++	es.dom = DOMID_SELF;
++	es.port = go->go_notify_port;
++	if (xen_hypercall(xen_sc, XC_EVTCHN, 2, EVTCHNOP_status, &es) != 0)
++		return (EINVAL);
++	if (es.status == EVTCHNSTAT_interdomain &&
++	    es.u.interdomain.dom == go->go_domid)
++		return (0);
++	if (es.status == EVTCHNSTAT_unbound &&
++	    es.u.unbound.dom == go->go_domid)
++		return (0);
++	return (EINVAL);
++}
++
++int
++xengnt_memop(int op, xen_pfn_t *gfns, u_int n)
++{
++	struct xen_memory_reservation xmr;
++
++	memset(&xmr, 0, sizeof(xmr));
++	xmr.extent_start = gfns;
++	xmr.nr_extents = n;
++	xmr.extent_order = 0;
++	xmr.domid = DOMID_SELF;
++	return (xen_hypercall(xen_sc, XC_MEMORY, 2, op, &xmr));
++}
++
++int
++xengnt_do_map(struct xengnt_obj *go)
++{
++	struct gnttab_map_grant_ref *gm;
++	xen_pfn_t *gfns;
++	u_int i, n = go->go_count;
++	int rv, error = 0;
++
++	gfns = mallocarray(n, sizeof(*gfns), M_DEVBUF, M_WAITOK);
++	for (i = 0; i < n; i++)
++		gfns[i] = atop(VM_PAGE_TO_PHYS(go->go_pages[i]));
++	rv = xengnt_memop(XENMEM_decrease_reservation, gfns, n);
++	for (i = 0; rv > 0 && i < (u_int)rv && i < n; i++)
++		go->go_state[i] = XENGNT_PG_HOLE;
++	free(gfns, M_DEVBUF, n * sizeof(*gfns));
++	if (rv != (int)n)
++		return (ENOMEM);
++
++	gm = mallocarray(n, sizeof(*gm), M_DEVBUF, M_WAITOK | M_ZERO);
++	for (i = 0; i < n; i++) {
++		gm[i].host_addr = VM_PAGE_TO_PHYS(go->go_pages[i]);
++		gm[i].flags = GNTMAP_host_map;
++		if (go->go_flags & XENGNT_F_RO)
++			gm[i].flags |= GNTMAP_readonly;
++		gm[i].ref = go->go_refs[i];
++		gm[i].dom = go->go_domid;
++		gm[i].status = XENGNT_STATUS_NONE;
++	}
++	rv = xen_hypercall(xen_sc, XC_GNTTAB, 3, GNTTABOP_map_grant_ref, gm,
++	    n);
++	for (i = 0; i < n; i++) {
++		if (gm[i].status == GNTST_okay) {
++			go->go_handles[i] = gm[i].handle;
++			go->go_state[i] = XENGNT_PG_MAPPED;
++		} else
++			error = EINVAL;
++	}
++	if (rv != 0)
++		error = EINVAL;
++	free(gm, M_DEVBUF, n * sizeof(*gm));
++	return (error);
++}
++
++void
++xengnt_do_unmap(struct xengnt_obj *go)
++{
++	struct gnttab_unmap_grant_ref *gu;
++	xen_pfn_t *gfns;
++	u_int i, j, n = go->go_count;
++	int rv;
++
++	gu = mallocarray(n, sizeof(*gu), M_DEVBUF, M_WAITOK | M_ZERO);
++	for (i = j = 0; i < n; i++) {
++		if (go->go_state[i] != XENGNT_PG_MAPPED)
++			continue;
++		gu[j].host_addr = VM_PAGE_TO_PHYS(go->go_pages[i]);
++		gu[j].handle = go->go_handles[i];
++		gu[j].status = XENGNT_STATUS_NONE;
++		j++;
++	}
++	if (j > 0)
++		(void)xen_hypercall(xen_sc, XC_GNTTAB, 3,
++		    GNTTABOP_unmap_grant_ref, gu, j);
++	for (i = j = 0; i < n; i++) {
++		if (go->go_state[i] != XENGNT_PG_MAPPED)
++			continue;
++		if (gu[j++].status == GNTST_okay)
++			go->go_state[i] = XENGNT_PG_HOLE;
++		else
++			go->go_state[i] = XENGNT_PG_LOST;
++	}
++	free(gu, M_DEVBUF, n * sizeof(*gu));
++
++	/* Put memory back under every hole. */
++	gfns = mallocarray(n, sizeof(*gfns), M_DEVBUF, M_WAITOK);
++	for (i = j = 0; i < n; i++)
++		if (go->go_state[i] == XENGNT_PG_HOLE)
++			gfns[j++] = atop(VM_PAGE_TO_PHYS(go->go_pages[i]));
++	rv = j > 0 ? xengnt_memop(XENMEM_populate_physmap, gfns, j) : 0;
++	for (i = j = 0; i < n; i++) {
++		if (go->go_state[i] != XENGNT_PG_HOLE)
++			continue;
++		if (rv > 0 && j < (u_int)rv)
++			go->go_state[i] = XENGNT_PG_RAM;
++		else
++			go->go_state[i] = XENGNT_PG_LOST;
++		j++;
++	}
++	free(gfns, M_DEVBUF, n * sizeof(*gfns));
++}
++
++int
++xengnt_do_grant(struct xengnt_obj *go)
++{
++	u_int i;
++	int gflags = 0;
++
++	if (go->go_flags & XENGNT_F_RO)
++		gflags = GTF_readonly;
++	for (i = 0; i < go->go_count; i++) {
++		if (xen_grant_table_alloc(xen_sc, &go->go_refs[i]) != 0)
++			return (ENOMEM);
++		xen_grant_table_enter(xen_sc, go->go_refs[i],
++		    VM_PAGE_TO_PHYS(go->go_pages[i]), go->go_domid, gflags);
++		go->go_state[i] = XENGNT_PG_GRANTED;
++	}
++	return (0);
++}
++
++/* Returns the number of pages the peer still holds. */
++int
++xengnt_do_ungrant(struct xengnt_obj *go)
++{
++	u_int i;
++	int busy = 0;
++
++	for (i = 0; i < go->go_count; i++) {
++		if (go->go_state[i] != XENGNT_PG_GRANTED)
++			continue;
++		if (xen_grant_table_tryremove(xen_sc, go->go_refs[i]) != 0) {
++			busy++;
++			continue;
++		}
++		xen_grant_table_free(xen_sc, go->go_refs[i]);
++		go->go_state[i] = XENGNT_PG_RAM;
++	}
++	return (busy);
++}
++
++void
++xengnt_notify(struct xengnt_obj *go)
++{
++	struct evtchn_send es;
++	paddr_t pa;
++	u_int idx;
++
++	if (go->go_notify_off != XENGNT_NONOTIFY) {
++		idx = atop(go->go_notify_off);
++		if ((go->go_kind == XENGNT_KIND_ALLOC ||
++		    (go->go_state[idx] == XENGNT_PG_MAPPED &&
++		    (go->go_flags & XENGNT_F_RO) == 0))) {
++			pa = VM_PAGE_TO_PHYS(go->go_pages[idx]);
++			*(volatile uint8_t *)(PMAP_DIRECT_MAP(pa) +
++			    (go->go_notify_off & PAGE_MASK)) = 0;
++			membar_sync();
++		}
++	}
++	if (go->go_notify_port != XENGNT_NONOTIFY) {
++		es.port = go->go_notify_port;
++		(void)xen_hypercall(xen_sc, XC_EVTCHN, 2, EVTCHNOP_send, &es);
++	}
++}
++
++/*
++ * Called once nothing maps the object any more (or it never got mapped).
++ */
++void
++xengnt_teardown(struct xengnt_obj *go)
++{
++	int busy;
++
++	if (go->go_kind == XENGNT_KIND_MAP) {
++		xengnt_do_unmap(go);
++		xengnt_pages_free(go);
++		xengnt_unreserve(&xengnt_nmap, go->go_count);
++		xengnt_obj_free(go);
++		return;
++	}
++
++	busy = xengnt_do_ungrant(go);
++	if (busy > 0) {
++		if (go->go_tries++ == 0)
++			printf("xengnt: domain %u holds %d pages, "
++			    "deferring release\n", go->go_domid, busy);
++		mtx_enter(&xengnt_mtx);
++		TAILQ_INSERT_TAIL(&xengnt_held, go, go_entry);
++		mtx_leave(&xengnt_mtx);
++		timeout_add_sec(&xengnt_tmo, 1);
++		return;
++	}
++	if (go->go_tries > 0)
++		printf("xengnt: domain %u released its pages after %u "
++		    "retries\n", go->go_domid, go->go_tries);
++	xengnt_pages_free(go);
++	xengnt_unreserve(&xengnt_nalloc, go->go_count);
++	xengnt_obj_free(go);
++}
++
++void
++xengnt_retry(void *arg)
++{
++	struct xengnt_list list;
++	struct xengnt_obj *go;
++
++	mtx_enter(&xengnt_mtx);
++	TAILQ_INIT(&list);
++	TAILQ_CONCAT(&list, &xengnt_held, go_entry);
++	mtx_leave(&xengnt_mtx);
++
++	while ((go = TAILQ_FIRST(&list)) != NULL) {
++		TAILQ_REMOVE(&list, go, go_entry);
++		xengnt_teardown(go);
++	}
++}
++
++void
++xengnt_reference(struct uvm_object *uobj)
++{
++	rw_enter(uobj->vmobjlock, RW_WRITE);
++	uobj->uo_refs++;
++	rw_exit(uobj->vmobjlock);
++}
++
++void
++xengnt_detach(struct uvm_object *uobj)
++{
++	struct xengnt_obj *go = (struct xengnt_obj *)uobj;
++
++	rw_enter(uobj->vmobjlock, RW_WRITE);
++	if (--uobj->uo_refs > 0) {
++		rw_exit(uobj->vmobjlock);
++		return;
++	}
++	rw_exit(uobj->vmobjlock);
++
++	xengnt_notify(go);
++	xengnt_teardown(go);
++}
++
++int
++xengnt_fault(struct uvm_faultinfo *ufi, vaddr_t vaddr, vm_page_t *pps,
++    int npages, int centeridx, vm_fault_t fault_type, vm_prot_t access_type,
++    int flags)
++{
++	struct vm_map_entry *entry = ufi->entry;
++	struct uvm_object *uobj = entry->object.uvm_obj;
++	struct xengnt_obj *go = (struct xengnt_obj *)uobj;
++	vm_prot_t prot = entry->protection;
++	voff_t off;
++	vaddr_t va;
++	paddr_t pa;
++	u_int idx;
++	int i, error = 0;
++
++	KERNEL_ASSERT_LOCKED();
++
++	if (UVM_ET_ISCOPYONWRITE(entry)) {
++		uvmfault_unlockall(ufi, entry->aref.ar_amap, uobj);
++		return (EACCES);
++	}
++
++	off = entry->offset + (vaddr - entry->start);
++	va = vaddr;
++	for (i = 0; i < npages; i++, off += PAGE_SIZE, va += PAGE_SIZE) {
++		if ((flags & PGO_ALLPAGES) == 0 && i != centeridx)
++			continue;
++		if (pps[i] == PGO_DONTCARE)
++			continue;
++		idx = atop(off);
++		if (off < 0 || idx >= go->go_count ||
++		    (go->go_state[idx] != XENGNT_PG_MAPPED &&
++		    go->go_state[idx] != XENGNT_PG_GRANTED)) {
++			error = EACCES;
++			break;
++		}
++		pa = VM_PAGE_TO_PHYS(go->go_pages[idx]);
++		if (pmap_enter(ufi->orig_map->pmap, va, pa, prot,
++		    PMAP_CANFAIL | prot) != 0) {
++			uvmfault_unlockall(ufi, entry->aref.ar_amap, uobj);
++			pmap_update(ufi->orig_map->pmap);
++			uvm_wait("xengnt");
++			return (ERESTART);
++		}
++	}
++	uvmfault_unlockall(ufi, entry->aref.ar_amap, uobj);
++	pmap_update(ufi->orig_map->pmap);
++	return (error);
++}
++
++/*
++ * Map the object into the caller.  On success the mapping owns the
++ * object's only reference; on failure the object is torn down here.
++ */
++int
++xengnt_install(struct xengnt_obj *go, struct proc *p, void **addrp)
++{
++	vaddr_t va = 0;
++	vm_prot_t prot = PROT_READ | PROT_WRITE;
++	int error;
++
++	if (go->go_kind == XENGNT_KIND_MAP && (go->go_flags & XENGNT_F_RO))
++		prot = PROT_READ;
++	uvm_obj_init(&go->go_uobj, &xengnt_pager, 1);
++	go->go_inited = 1;
++	error = uvm_map(&p->p_vmspace->vm_map, &va, ptoa(go->go_count),
++	    &go->go_uobj, 0, 0, UVM_MAPFLAG(prot, prot, MAP_INHERIT_NONE,
++	    MADV_RANDOM, 0));
++	if (error) {
++		xengnt_teardown(go);
++		return (error);
++	}
++	*addrp = (void *)va;
++	return (0);
++}
++
++int
++xengnt_map(struct xengnt_map *gm, struct proc *p)
++{
++	struct xengnt_obj *go;
++	u_int n = gm->gm_count;
++	int error;
++
++	if (n == 0 || n > XENGNT_MAXPAGES ||
++	    (gm->gm_flags & ~XENGNT_F_RO) != 0 || gm->gm_domid >= DOMID_SELF)
++		return (EINVAL);
++	if ((error = xengnt_reserve(&xengnt_nmap, n)) != 0)
++		return (error);
++	go = xengnt_obj_alloc(XENGNT_KIND_MAP, n, gm->gm_domid,
++	    gm->gm_flags, gm->gm_notify_off, gm->gm_notify_port);
++	if ((error = xengnt_check_notify(go)) != 0 ||
++	    (error = copyin(gm->gm_refs, go->go_refs,
++	    n * sizeof(*go->go_refs))) != 0) {
++		xengnt_unreserve(&xengnt_nmap, n);
++		xengnt_obj_free(go);
++		return (error);
++	}
++	if ((error = xengnt_pages_alloc(go, 0)) != 0) {
++		xengnt_unreserve(&xengnt_nmap, n);
++		xengnt_obj_free(go);
++		return (error);
++	}
++	if ((error = xengnt_do_map(go)) != 0) {
++		xengnt_teardown(go);
++		return (error);
++	}
++	return (xengnt_install(go, p, &gm->gm_addr));
++}
++
++int
++xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
++{
++	struct xengnt_obj *go;
++	u_int n = ga->ga_count;
++	int error;
++
++	if (n == 0 || n > XENGNT_MAXPAGES ||
++	    (ga->ga_flags & ~XENGNT_F_RO) != 0 || ga->ga_domid >= DOMID_SELF)
++		return (EINVAL);
++	if ((error = xengnt_reserve(&xengnt_nalloc, n)) != 0)
++		return (error);
++	go = xengnt_obj_alloc(XENGNT_KIND_ALLOC, n, ga->ga_domid,
++	    ga->ga_flags, ga->ga_notify_off, ga->ga_notify_port);
++	if ((error = xengnt_check_notify(go)) != 0) {
++		xengnt_unreserve(&xengnt_nalloc, n);
++		xengnt_obj_free(go);
++		return (error);
++	}
++	if ((error = xengnt_pages_alloc(go, 1)) != 0) {
++		xengnt_unreserve(&xengnt_nalloc, n);
++		xengnt_obj_free(go);
++		return (error);
++	}
++	if ((error = xengnt_do_grant(go)) != 0 ||
++	    (error = copyout(go->go_refs, ga->ga_refs,
++	    n * sizeof(*go->go_refs))) != 0) {
++		xengnt_teardown(go);
++		return (error);
++	}
++	return (xengnt_install(go, p, &ga->ga_addr));
++}
++
++int
++xengnt_ioctl(u_long cmd, caddr_t data, struct proc *p)
++{
++	switch (cmd) {
++	case XENGNT_IOC_MAP:
++		return (xengnt_map((struct xengnt_map *)data, p));
++	case XENGNT_IOC_ALLOC:
++		return (xengnt_alloc((struct xengnt_alloc *)data, p));
++	}
++	return (ENOTTY);
++}
+diff --git a/sys/dev/pv/xengntio.h b/sys/dev/pv/xengntio.h
+new file mode 100644
+index 0000000..1ae84a7
+--- /dev/null
++++ b/sys/dev/pv/xengntio.h
+@@ -0,0 +1,63 @@
++/*	$OpenBSD$	*/
++
++/*
++ * Copyright (c) 2026 UberFubar
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++/*
++ * /dev/xen/gntdev interface (lab).
++ *
++ * Both requests create the mapping in the calling process and return its
++ * address.  munmap(2), or process exit, is the only way to undo one: the
++ * grant is torn down when the last mapping of it goes away.  Mappings are
++ * not inherited across fork(2).
++ */
++
++#ifndef _DEV_PV_XENGNTIO_H_
++#define _DEV_PV_XENGNTIO_H_
++
++#include <sys/ioccom.h>
++
++#define XENGNT_NONOTIFY		0xffffffffU
++#define XENGNT_MAXPAGES		1024	/* per request */
++
++#define XENGNT_F_RO		0x0001	/* map: read-only; alloc: peer reads */
++
++/* Map pages that domain gm_domid has granted to us. */
++struct xengnt_map {
++	void		*gm_addr;	/* out: address in this process */
++	const uint32_t	*gm_refs;	/* in: gm_count grant references */
++	uint32_t	 gm_count;	/* in: number of pages */
++	uint32_t	 gm_notify_off;	/* in: byte cleared at teardown */
++	uint32_t	 gm_notify_port;/* in: event channel signalled */
++	uint16_t	 gm_domid;	/* in: granting domain */
++	uint16_t	 gm_flags;	/* in: XENGNT_F_* */
++};
++
++/* Allocate zeroed pages and grant them to domain ga_domid. */
++struct xengnt_alloc {
++	void		*ga_addr;	/* out: address in this process */
++	uint32_t	*ga_refs;	/* out: ga_count grant references */
++	uint32_t	 ga_count;	/* in: number of pages */
++	uint32_t	 ga_notify_off;	/* in: byte cleared at teardown */
++	uint32_t	 ga_notify_port;/* in: event channel signalled */
++	uint16_t	 ga_domid;	/* in: domain allowed to map */
++	uint16_t	 ga_flags;	/* in: XENGNT_F_* */
++};
++
++#define XENGNT_IOC_MAP		_IOWR('X', 1, struct xengnt_map)
++#define XENGNT_IOC_ALLOC	_IOWR('X', 2, struct xengnt_alloc)
++
++#endif /* _DEV_PV_XENGNTIO_H_ */
+diff --git a/sys/dev/pv/xenreg.h b/sys/dev/pv/xenreg.h
+index a9a24ee..68a53f0 100644
+--- a/sys/dev/pv/xenreg.h
++++ b/sys/dev/pv/xenreg.h
+@@ -694,6 +694,45 @@ struct gnttab_get_version {
+ 	uint32_t version;
+ };
+ 
++#define GNTTABOP_map_grant_ref			0
++#define GNTTABOP_unmap_grant_ref		1
++
++#define GNTMAP_device_map			(1<<0)
++#define GNTMAP_host_map				(1<<1)
++#define GNTMAP_readonly				(1<<2)
++
++#define GNTST_okay				(0)
++
++/*
++ * GNTTABOP_map_grant_ref: Map the grant entry (<dom>,<ref>) for access
++ * by devices and/or host CPUs.  For an auto-translated guest <host_addr>
++ * is the guest physical address the frame is to appear at.
++ */
++struct gnttab_map_grant_ref {
++	/* IN parameters. */
++	uint64_t host_addr;
++	uint32_t flags;		/* GNTMAP_* */
++	grant_ref_t ref;
++	domid_t dom;
++	/* OUT parameters. */
++	int16_t status;		/* GNTST_* */
++	uint32_t handle;
++	uint64_t dev_bus_addr;
++};
++
++/*
++ * GNTTABOP_unmap_grant_ref: Destroy one or more grant-reference mappings
++ * tracked by <handle>.
++ */
++struct gnttab_unmap_grant_ref {
++	/* IN parameters. */
++	uint64_t host_addr;
++	uint64_t dev_bus_addr;
++	uint32_t handle;
++	/* OUT parameters. */
++	int16_t status;		/* GNTST_* */
++};
++
+ 
+ /*
+  * interface/memory.h
+@@ -710,6 +749,15 @@ struct gnttab_get_version {
+ #define XENMEM_decrease_reservation	1
+ #define XENMEM_populate_physmap		6
+ 
++struct xen_memory_reservation {
++	/* Guest frame numbers to free or populate. */
++	xen_pfn_t *extent_start;
++	unsigned long nr_extents;
++	unsigned int extent_order;
++	unsigned int mem_flags;
++	domid_t domid;
++};
++
+ #define XENMAPSPACE_shared_info		0	/* shared info page */
+ #define XENMAPSPACE_grant_table		1	/* grant table page */
+ #define XENMAPSPACE_gmfn		2	/* GMFN */
+diff --git a/sys/dev/pv/xenvar.h b/sys/dev/pv/xenvar.h
+index 944586d..f2542ec 100644
+--- a/sys/dev/pv/xenvar.h
++++ b/sys/dev/pv/xenvar.h
+@@ -139,6 +139,12 @@ struct xen_attach_args {
+ int	xen_hypercall(struct xen_softc *, int, int, ...);
+ int	xen_hypercallv(struct xen_softc *, int, int, ulong *);
+ 
++int	xen_grant_table_alloc(struct xen_softc *, grant_ref_t *);
++void	xen_grant_table_free(struct xen_softc *, grant_ref_t);
++void	xen_grant_table_enter(struct xen_softc *, grant_ref_t, paddr_t,
++	    int, int);
++int	xen_grant_table_tryremove(struct xen_softc *, grant_ref_t);
++
+ /*
+  *  Interrupts
+  */

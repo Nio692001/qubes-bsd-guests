@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 02:14:32 -0800
+Subject: [PATCH 6/7] agent: take the shell's name without basename()
+
+Both callers relied on the GNU basename() from <string.h>, which never
+modifies its argument. Elsewhere only the POSIX basename() from
+<libgen.h> exists; it may modify its argument, which in
+qrexec-fork-server.c points into the environment. Take the last path
+component with strrchr() instead, which gives the same result for a
+shell path on every libc.
+
+Assisted-by: Claude (Anthropic)
+---
+ agent/qrexec-agent.c       | 3 ++-
+ agent/qrexec-fork-server.c | 6 +++++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
+index 1e0e4c2..ae91f4e 100644
+--- a/agent/qrexec-agent.c
++++ b/agent/qrexec-agent.c
+@@ -221,7 +221,8 @@ _Noreturn void do_exec(const char *prog, const char *cmd, const char *user)
+     }
+     endpwent();
+ 
+-    shell_basename = basename (pw->pw_shell);
++    shell_basename = strrchr(pw->pw_shell, '/');
++    shell_basename = shell_basename ? shell_basename + 1 : pw->pw_shell;
+     /* this process is going to die shortly, so don't care about freeing */
+     arg0 = malloc (strlen (shell_basename) + 2);
+     if (!arg0) {
+diff --git a/agent/qrexec-fork-server.c b/agent/qrexec-fork-server.c
+index 0abd696..eb1b638 100644
+--- a/agent/qrexec-fork-server.c
++++ b/agent/qrexec-fork-server.c
+@@ -55,7 +55,11 @@ void do_exec(const char *prog, const char *cmd, const char *user __attribute__((
+     if (!shell)
+         shell = "/bin/sh";
+ 
+-    execl(shell, basename(shell), "-c", cmd, NULL);
++    /* POSIX basename() may modify its argument, which points into the
++     * environment here; take the last path component by hand. */
++    const char *shell_name = strrchr(shell, '/');
++    shell_name = shell_name ? shell_name + 1 : shell;
++    execl(shell, shell_name, "-c", cmd, NULL);
+     PERROR("execl");
+     exit(1);
+ }
+-- 
+2.43.0
+

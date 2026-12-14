@@ -1,0 +1,8 @@
+#!/bin/sh
+# qubes.PostInstall for BSD qubes (LAB): as upstream v4.3.48, every executable
+# /etc/qubes/post-install.d/*.sh in name order, as root; the last one (90-*) sends the features to dom0.
+for script in /etc/qubes/post-install.d/*.sh; do
+	if [ -x "$script" ]; then
+		"$script"
+	fi
+done

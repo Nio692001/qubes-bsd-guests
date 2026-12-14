@@ -1,0 +1,47 @@
+# qubes-update-env: sourced by the OpenBSD update scripts (LAB, 2026-12-11). When the updates forwarder listens
+# on 127.0.0.1:8082 (inetd from rc.local in a TemplateVM, /etc/inetd.conf.qubes-updates), syspatch and pkg_add
+# go through it: both fetch with ftp(1), which reads http_proxy for http and https URLs (https via CONNECT).
+QUBES_UPDATES_PROXY=
+# r18 M1: only when every holder of 127.0.0.1:8082 is root (any local user can bind 8082); fstat shows the owner
+# 0.1.6.9: the holders only (a connection's line, "127.0.0.1:N --> 127.0.0.1:8082", is a client, not a holder)
+if fstat 2>/dev/null | awk '$5 == "internet" && $NF == "127.0.0.1:8082" && $(NF-1) != "-->" {n++; if ($1 != "root") u++} END {exit !(n > 0 && u == 0)}'; then
+	QUBES_UPDATES_PROXY=http://127.0.0.1:8082
+	export http_proxy=$QUBES_UPDATES_PROXY https_proxy=$QUBES_UPDATES_PROXY
+fi
+# our signed repository (/etc/qubes/pkg-repo.conf, off while url is empty). Used in a pass of its own for our
+# packages only (PKG_PATH=$QUBES_PKG_REPO pkg_add -u qubes-vm-agent ...): the mirror pass stays pkg_add's own.
+QUBES_PKG_REPO=
+[ -r /etc/qubes/pkg-repo.conf ] && QUBES_PKG_REPO=$(sed -n 's/^url=//p' /etc/qubes/pkg-repo.conf | tail -1)
+# the path of that pass: our repository ONLY (0.1.6.4). Until 0.1.6.3 the mirror from /etc/installurl followed it, so
+# pkg_add also looked for our packages on the OpenBSD CDN; their dependencies (python) are updated by the mirror
+# pass (qubes_theirs), not this one. With the url empty there is no pass for our packages at all.
+QUBES_PKG_PATH=$QUBES_PKG_REPO
+# ours: our packages that are installed (the repo pass updates only these)
+# 0.1.6.5: every installed qubes-vm-* (the agent, the kernel, the GUI thread's qubes-vm-gui-agent and those to come)
+qubes_ours() { pkg_info -q 2>/dev/null | sed -n 's/^\(qubes-vm-[a-z0-9-]*[a-z]\)-[0-9].*/\1/p'; }
+# theirs: every other installed package (full names), for the mirror pass: a plain 'pkg_add -u' fails (exit 1,
+# "Couldn't find updates for qubes-vm-agent-...") because our packages are not on the OpenBSD mirror
+qubes_theirs() { pkg_info -q 2>/dev/null | grep -vE '^qubes-vm-[a-z0-9-]*-[0-9]'; }
+# 0.1.6.4: pkg_add -u qubes-vm-agent also looks for updates of its dependencies (python) and, with our repository
+# alone on the path, exits 1 with "Couldn't find updates for python-..." although ours was updated. Those are
+# updated by the mirror pass. Reads pkg_add's output on stdin: true when the ONLY complaints are such lines for
+# packages that are not ours (then the repository pass counts as done).
+qubes_dep_miss_only() {
+	_e=$(grep -E "Couldn't|Can't|[Ff]ailed|[Ff]atal|[Ee]rror" | grep -v ' run: ')
+	[ -n "$_e" ] || return 1
+	echo "$_e" | grep -qvE "^Couldn't find updates for [^ ]+\$" && return 1
+	echo "$_e" | grep -qE "^Couldn't find updates for qubes-vm-" && return 1
+	return 0
+}
+# 0.1.6.5: the package names our repository offers (index.txt over http(s), the directory itself for file://), so a
+# qubes-vm-* missing there is a failure of its own (pkg_add -u says nothing for a name it cannot find)
+# 0.1.6.9: the repository url with %v, %a and %c filled in (qubes-preadopt reads the packages from it too)
+qubes_repo_url() { echo "$QUBES_PKG_REPO" | sed "s|%v|$(uname -r)|g; s|%a|$(uname -m)|g; s|%c|$(uname -r)|g"; }
+qubes_repo_names() {
+	[ -n "$QUBES_PKG_REPO" ] || return 0
+	_u=$(qubes_repo_url)
+	case "$_u" in
+	file://*) ls "${_u#file://}" 2>/dev/null ;;
+	*) ftp -V -o - "${_u%/}/index.txt" 2>/dev/null | awk '{print $NF}' ;;
+	esac | sed -n 's/^\(qubes-vm-[a-z0-9-]*[a-z]\)-[0-9].*\.tgz$/\1/p' | sort -u
+}

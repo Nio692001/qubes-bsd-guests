@@ -1,0 +1,4 @@
+qvhci(4) for OpenBSD qubes (USB attach): the driver sources (qvhci.c, qvhcivar.h) and qvhci-diff.sh, which adds them to an
+OpenBSD sys tree. mk-qvhci-patch.sh turns them into one series patch (git -p1 form) on top of the kernel package's series,
+in the LAST cdevsw slot, and records that slot's index as QVHCI_MAJOR (the kernel package installs it; qubes.USBAttach
+mknods /dev/qvhci with it). The result is openbsd/kernel-patches/0031-qvhci-usb-host-controller.patch (major 104).

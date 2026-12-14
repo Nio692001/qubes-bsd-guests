@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 02/33] amd64/tsc: without the invariant-TSC flag, use Xen's
+ TSC rate for delay() only
+
+Upstream-Status: Inappropriate [lab]
+
+On top of the previous patch: plain xl without nomigrate=1 hides the flag; still use the TSC for delays (not as a timecounter).
+
+PVH step 8 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/arch/amd64/amd64/tsc.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/sys/arch/amd64/amd64/tsc.c b/sys/arch/amd64/amd64/tsc.c
+index e81dfff..e41ee3a 100644
+--- a/sys/arch/amd64/amd64/tsc.c
++++ b/sys/arch/amd64/amd64/tsc.c
+@@ -243,8 +243,19 @@ tsc_identify(struct cpu_info *ci)
+ {
+ 	if (!(ci->ci_flags & CPUF_PRIMARY) ||
+ 	    !(ci->ci_flags & CPUF_CONST_TSC) ||
+-	    !(ci->ci_flags & CPUF_INVAR_TSC))
++	    !(ci->ci_flags & CPUF_INVAR_TSC)) {
++#if NPVBUS > 0
++		/*
++		 * A Xen PVH guest has no i8254 for delay().  Xen gives the
++		 * TSC rate even when the invariant TSC flag is hidden, so
++		 * use the TSC for delays only (not as a timecounter).
++		 */
++		if ((ci->ci_flags & CPUF_PRIMARY) &&
++		    (tsc_frequency = tsc_freq_xen(ci)) > 0)
++			delay_init(tsc_delay, 5000);
++#endif
+ 		return;
++	}
+ 
+ 	/* Prefer RDTSCP where supported. */
+ 	if (ISSET(ci->ci_feature_eflags, CPUID_RDTSCP)) {

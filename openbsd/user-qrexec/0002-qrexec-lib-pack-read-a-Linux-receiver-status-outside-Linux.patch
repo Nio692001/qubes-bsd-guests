@@ -1,0 +1,55 @@
+--- a/qrexec-lib/pack.c	2026-12-11 17:55:12.818384807 -0800
++++ b/qrexec-lib/pack.c	2026-12-11 17:55:19.728384619 -0800
+@@ -32,6 +32,44 @@
+     exit(1);
+ }
+ 
++#ifndef ENOLINK
++/* Not in every libc (e.g. OpenBSD); same fallback as pure.h's. */
++# ifdef ELAST
++#  define ENOLINK (ELAST + 1)
++# else
++#  define ENOLINK 67
++# endif
++#endif
++
++#ifndef __linux__
++/*
++ * The receiver reports its status as a Linux errno (a BSD receiver maps its
++ * own numbers to Linux ones before sending, see unpack.c).  Numbers 1-34 are
++ * the same on Linux and the BSDs; map back the others a receiver can send,
++ * and anything else to EIO, so strerror() never prints an unrelated message.
++ */
++static int errno_from_linux(int code)
++{
++    if (code <= 34)
++        return code;
++    switch (code) {
++    case 11:  return EAGAIN;
++    case 36:  return ENAMETOOLONG;
++    case 38:  return ENOSYS;
++    case 39:  return ENOTEMPTY;
++    case 40:  return ELOOP;
++    case 67:  return ENOLINK;
++    case 75:  return EOVERFLOW;
++    case 84:  return EILSEQ;
++    case 95:  return EOPNOTSUPP;
++    case 122: return EDQUOT;
++    default:  return EIO;
++    }
++}
++#else
++#define errno_from_linux(code) (code)
++#endif
++
+ static int write_all_with_crc(int fd, const void *buf, int size)
+ {
+     crc32_sum = Crc32_ComputeBuf(crc32_sum, buf, size);
+@@ -98,6 +136,7 @@
+     /* sanitize the remote filename */
+     sanitize_remote_filename(last_filename);
+ 
++    hdr.error_code = errno_from_linux(hdr.error_code);
+     errno = hdr.error_code;
+     if (hdr.error_code != 0) {
+         switch (hdr.error_code) {

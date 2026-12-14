@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:30 -0800
+Subject: [PATCH 12/33] xendev: status ioctl
+
+Upstream-Status: Inappropriate [lab]
+
+xendev step 4: a status ioctl (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xendev.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
+index 97f9b9b..d80a827 100644
+--- a/sys/dev/pv/xendev.c
++++ b/sys/dev/pv/xendev.c
+@@ -91,6 +91,14 @@ struct ioctl_evtchn_notify {
+ #define IOCTL_EVTCHN_NOTIFY	_IOW('E', 8, struct ioctl_evtchn_notify)
+ #define IOCTL_EVTCHN_RESET	_IO('E', 9)
+ 
++/*
++ * OpenBSD lab addition: EVTCHNOP_status passed through.  libvchan uses
++ * it to see whether its peer is still connected (own ports) or still
++ * exists (another domain: ESRCH or EPERM).  Xen applies the same rules
++ * as for any unprivileged domain; this is not a general hypercall path.
++ */
++#define IOCTL_EVTCHN_STATUS	_IOWR('E', 64, struct evtchn_status)
++
+ /* Not in OpenBSD's xenreg.h. */
+ struct xendev_bind_interdomain {
+ 	domid_t		remote_dom;
+@@ -338,6 +346,17 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
+ 		}
+ 		xen_intr_signal(xp->xp_xih);
+ 		break;
++	case IOCTL_EVTCHN_STATUS: {
++		struct evtchn_status *es = (struct evtchn_status *)data;
++		int rv;
++
++		rv = xen_hypercall(xen_sc, XC_EVTCHN, 2, EVTCHNOP_status, es);
++		if (rv == -EPERM || rv == -ESRCH)
++			error = -rv;
++		else if (rv != 0)
++			error = EINVAL;
++		break;
++	}
+ 	case IOCTL_EVTCHN_RESET:
+ 		mtx_enter(&xu->xu_mtx);
+ 		xu->xu_cons = xu->xu_prod = 0;

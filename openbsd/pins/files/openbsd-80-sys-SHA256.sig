@@ -1,0 +1,10 @@
+untrusted comment: verify with openbsd-80-base.pub
+RWSMSt0erHTctTFyCSupzqHMONFrK/geUGCXal4DwdbrOg+BqpY9KrBpNZ20Dfq5X+Kymy95S6HPdZASoU8qN8acalcJd6ta4wI=
+SHA256 (ANNOUNCEMENT) = ef1db2b34fac0c93b276305225bb4b269a2c0b74b2bbe988014ea08f21eed91c
+SHA256 (README) = 5f4be87b490dca1f77b04f6a10b6befafaf93ded85d09eff3d07e3f47375bb83
+SHA256 (openbsd-80-base.pub) = fd6c45a7d0ff1755b56cb4964464ea8a8368523da0025e875c4cfe4e46c0fdd3
+SHA256 (ports.tar.gz) = 7ce3cbd97a19505491a09805be75add594d750cf4abd29b5988c25f1eabc8b28
+SHA256 (root.mail) = 326e515c80285b2fcf271e922a7d085be9605f71b934e2a4b7bafa8e25b08d14
+SHA256 (src.tar.gz) = 9984c74ff875b5ff041e4676a7f3e4e1ead2cc47a284d705eb9f37cbec4fe795
+SHA256 (sys.tar.gz) = 964b1aed7839b86f4e010a0fdd03dcd409e6f569e69fe85f95e5fceb740c2aaf
+SHA256 (xenocara.tar.gz) = 755a5df31871b07681599307c48582a04b8ff12d0f33bd6713227d995d0252c4

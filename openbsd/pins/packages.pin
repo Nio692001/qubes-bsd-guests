@@ -1,0 +1,2 @@
+kind: OpenBSD 8.0 packages installed in the guest images (python 3.14 for the firewall agent and its dependencies)
+hashes: files/PINS-SEEN.sha256 (the pkgs/ lines), fetched with pkg_add's signed index

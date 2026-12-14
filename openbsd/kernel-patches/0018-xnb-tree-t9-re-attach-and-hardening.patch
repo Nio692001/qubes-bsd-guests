@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:31 -0800
+Subject: [PATCH 18/33] xnb: tree t9 (re-attach and hardening)
+
+Upstream-Status: Inappropriate [lab]
+
+xnb re-attach and hardening (187 changed lines on top of 0016).
+
+xnb step 9 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/if_xnb.c | 185 ++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 144 insertions(+), 41 deletions(-)
+
+diff --git a/sys/dev/pv/if_xnb.c b/sys/dev/pv/if_xnb.c
+index 8851b15..8a7fb45 100644
+--- a/sys/dev/pv/if_xnb.c
++++ b/sys/dev/pv/if_xnb.c
+@@ -82,7 +82,10 @@
+ #define XNB_TX_BATCH		32		/* requests per copy hypercall */
+ #define XNB_TX_BUDGET		256		/* requests per pass */
+ #define XNB_RX_BUDGET		256		/* packets per pass */
+-#define XNB_RX_OPS		32		/* copy ops per packet */
++#define XNB_RX_BATCH		32		/* packets per copy hypercall */
++#define XNB_RX_PKTOPS		32		/* copy ops per packet, at most */
++#define XNB_RX_OPS		(XNB_RX_BATCH * 4)	/* copy ops per hypercall */
++#define XNB_TX_KICK		64		/* receive packets between looks at tx */
+ #define XNB_MTU			ETHERMTU
+ 
+ /* io/netif.h */
+@@ -176,6 +179,14 @@ struct xnb_txpkt {
+ 	u_int			 tp_nops;
+ };
+ 
++struct xnb_rxpkt {
++	struct mbuf		*rp_m;
++	uint16_t		 rp_id;
++	int			 rp_len;
++	u_int			 rp_op;		/* first copy op */
++	u_int			 rp_nops;	/* 0: could not be set up */
++};
++
+ struct xnb_softc {
+ 	struct arpcom		 sc_ac;		/* must be first */
+ 	TAILQ_ENTRY(xnb_softc)	 sc_entry;	/* [xnb_lock] */
+@@ -186,6 +197,8 @@ struct xnb_softc {
+ 	enum xnb_state		 sc_state;	/* [xnb_lock] */
+ 	int			 sc_seen;	/* [xnb_lock] */
+ 	int			 sc_ifattached;
++	u_int			 sc_unit;	/* [xnb_lock] */
++	struct task		 sc_starttask;	/* receive path, off the intr */
+ 	struct task		 sc_fetask;	/* frontend "state" watch */
+ 	struct task		 sc_betask;	/* backend "online" watch */
+ 	struct task		 sc_fataltask;
+@@ -215,12 +228,12 @@ struct xnb_softc {
+ 	uint32_t		 sc_rx_cons;	/* [sc_rxmtx] */
+ 	uint32_t		 sc_rx_rsp;	/* [sc_rxmtx] */
+ 	struct gnttab_copy	 sc_rxops[XNB_RX_OPS];
++	struct xnb_rxpkt	 sc_rxpkt[XNB_RX_BATCH];
+ };
+ 
+ TAILQ_HEAD(, xnb_softc) xnb_list = TAILQ_HEAD_INITIALIZER(xnb_list);
+ struct rwlock	xnb_lock = RWLOCK_INITIALIZER("xnb");
+ struct task	xnb_scantask;
+-u_int		xnb_nextunit;
+ 
+ void	xnbattach(int);
+ void	xnb_init(struct device *);
+@@ -240,13 +253,17 @@ void	xnb_fatal_task(void *);
+ void	xnb_rm_tmo(void *);
+ void	xnb_rm_task(void *);
+ void	xnb_ifattach(struct xnb_softc *);
++u_int	xnb_unit(void);
++void	xnb_start_task(void *);
++void	xnb_txkick(struct xnb_softc *);
+ int	xnb_ioctl(struct ifnet *, u_long, caddr_t);
+ void	xnb_qstart(struct ifqueue *);
+ void	xnb_intr(void *);
+ void	xnb_txeof(struct xnb_softc *);
+ void	xnb_txrsp(struct xnb_softc *, uint16_t, int16_t);
+ void	xnb_txpush(struct xnb_softc *);
+-int	xnb_rxpkt(struct xnb_softc *, struct mbuf *, struct xnb_rx_req *);
++u_int	xnb_rxops(struct xnb_softc *, struct mbuf *, uint32_t, u_int);
++void	xnb_rxflush(struct xnb_softc *, u_int, u_int);
+ void	xnb_rxpush(struct xnb_softc *);
+ int	xnb_csum(struct mbuf *);
+ int	xnb_kpa(vaddr_t, paddr_t *);
+@@ -370,6 +387,7 @@ xnb_create(domid_t fe, u_int devid)
+ 	mtx_init(&sc->sc_rxmtx, IPL_NET);
+ 	task_set(&sc->sc_fataltask, xnb_fatal_task, sc);
+ 	task_set(&sc->sc_rmtask, xnb_rm_task, sc);
++	task_set(&sc->sc_starttask, xnb_start_task, sc);
+ 	timeout_set(&sc->sc_rmtmo, xnb_rm_tmo, sc);
+ 	snprintf(sc->sc_bepath, sizeof(sc->sc_bepath), "backend/vif/%u/%u",
+ 	    fe, devid);
+@@ -626,6 +644,8 @@ xnb_disconnect(struct xnb_softc *sc)
+ 		}
+ 	}
+ 	if (sc->sc_ifattached) {
++		/* The interrupt is gone, so nothing adds the task again. */
++		taskq_del_barrier(ifp->if_snd.ifq_softnet, &sc->sc_starttask);
+ 		ifq_barrier(&ifp->if_snd);
+ 		ifq_purge(&ifp->if_snd);
+ 	}
+@@ -686,7 +706,8 @@ xnb_ifattach(struct xnb_softc *sc)
+ 
+ 	if (sc->sc_ifattached)
+ 		return;
+-	snprintf(ifp->if_xname, IFNAMSIZ, "xnb%u", xnb_nextunit++);
++	sc->sc_unit = xnb_unit();
++	snprintf(ifp->if_xname, IFNAMSIZ, "xnb%u", sc->sc_unit);
+ 	ifp->if_softc = sc;
+ 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
+ 	ifp->if_xflags = IFXF_MPSAFE;
+@@ -701,6 +722,25 @@ xnb_ifattach(struct xnb_softc *sc)
+ 	sc->sc_ifattached = 1;
+ }
+ 
++/*
++ * The lowest unit no attached instance uses, so names stay small when
++ * frontends come and go.  Called with xnb_lock held.
++ */
++u_int
++xnb_unit(void)
++{
++	struct xnb_softc *s;
++	u_int u;
++
++	for (u = 0;; u++) {
++		TAILQ_FOREACH(s, &xnb_list, sc_entry)
++			if (s->sc_ifattached && s->sc_unit == u)
++				break;
++		if (s == NULL)
++			return (u);
++	}
++}
++
+ int
+ xnb_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
+ {
+@@ -745,9 +785,37 @@ xnb_intr(void *arg)
+ 	if (sc->sc_fatal)
+ 		return;
+ 	xnb_txeof(sc);
+-	/* New receive buffers may be waiting for queued packets. */
++	/*
++	 * New receive buffers may be waiting for queued packets.  Fill them
++	 * from a softnet task: run here, a long receive pass would hold this
++	 * (masked) interrupt and leave transmit requests unanswered.
++	 */
+ 	if (!ifq_empty(&ifp->if_snd))
+-		ifq_start(&ifp->if_snd);
++		task_add(ifp->if_snd.ifq_softnet, &sc->sc_starttask);
++}
++
++void
++xnb_start_task(void *arg)
++{
++	struct xnb_softc *sc = arg;
++
++	ifq_start(&sc->sc_ac.ac_if.if_snd);
++}
++
++/*
++ * Called from the receive path: if transmit requests are waiting, let the
++ * interrupt task answer them now.  A hint only; xnb_txeof() reads the
++ * ring again under its lock.  sc_tx stays valid while the receive path
++ * runs: xnb_disconnect() waits for it (ifq_barrier) before clearing sc_tx.
++ */
++void
++xnb_txkick(struct xnb_softc *sc)
++{
++	struct xnb_tx_ring *tx = sc->sc_tx;
++
++	if (tx != NULL && !sc->sc_fatal &&
++	    tx->txr_hdr.r_req_prod != sc->sc_tx_cons)
++		xen_intr_schedule(sc->sc_xih);
+ }
+ 
+ int
+@@ -986,29 +1054,32 @@ xnb_csum(struct mbuf *m)
+ /*
+  * Network to frontend: one receive buffer (one page) per packet, filled by
+  * grant copy.  Packets larger than a page are dropped (no scatter-gather).
++ * Set up the copy ops for one packet at sc_rxops[base]; returns their
++ * number, or 0 if the packet cannot be copied.
+  */
+-int
+-xnb_rxpkt(struct xnb_softc *sc, struct mbuf *m, struct xnb_rx_req *req)
++u_int
++xnb_rxops(struct xnb_softc *sc, struct mbuf *m, uint32_t gref, u_int base)
+ {
+ 	struct gnttab_copy *op;
+ 	struct mbuf *m0;
+ 	paddr_t pa;
+ 	vaddr_t va;
+-	u_int nops = 0, done = 0, left, chunk, k;
+-	int rv;
++	u_int nops = 0, done = 0, left, chunk;
+ 
+ 	for (m0 = m; m0 != NULL; m0 = m0->m_next) {
+ 		va = mtod(m0, vaddr_t);
+ 		for (left = m0->m_len; left > 0; left -= chunk) {
+-			if (nops >= XNB_RX_OPS || xnb_kpa(va, &pa) != 0)
+-				return (-1);
++			if (nops >= XNB_RX_PKTOPS ||
++			    base + nops >= XNB_RX_OPS ||
++			    xnb_kpa(va, &pa) != 0)
++				return (0);
+ 			chunk = MIN(left, PAGE_SIZE - (pa & PAGE_MASK));
+-			op = &sc->sc_rxops[nops++];
++			op = &sc->sc_rxops[base + nops++];
+ 			memset(op, 0, sizeof(*op));
+ 			op->source.u.gmfn = atop(pa);
+ 			op->source.domid = DOMID_SELF;
+ 			op->source.offset = pa & PAGE_MASK;
+-			op->dest.u.ref = req->rxq_gref;
++			op->dest.u.ref = gref;
+ 			op->dest.domid = sc->sc_fedom;
+ 			op->dest.offset = done;
+ 			op->len = chunk;
+@@ -1017,16 +1088,45 @@ xnb_rxpkt(struct xnb_softc *sc, struct mbuf *m, struct xnb_rx_req *req)
+ 			done += chunk;
+ 		}
+ 	}
+-	if (nops == 0)
+-		return (-1);
+-	rv = xen_hypercall(xen_sc, XC_GNTTAB, 3, GNTTABOP_copy, sc->sc_rxops,
+-	    nops);
+-	if (rv != 0)
+-		return (-1);
+-	for (k = 0; k < nops; k++)
+-		if (sc->sc_rxops[k].status != GNTST_okay)
+-			return (-1);
+-	return (0);
++	return (nops);
++}
++
++/*
++ * Copy a batch of packets with one hypercall and answer their receive
++ * requests in order.  Called with sc_rxmtx held.
++ */
++void
++xnb_rxflush(struct xnb_softc *sc, u_int npkt, u_int nops)
++{
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++	struct xnb_rxpkt *rp;
++	union xnb_rx_desc *rxd;
++	u_int i, k;
++	int rv, ok;
++
++	rv = nops > 0 ? xen_hypercall(xen_sc, XC_GNTTAB, 3, GNTTABOP_copy,
++	    sc->sc_rxops, nops) : 0;
++	for (i = 0; i < npkt; i++) {
++		rp = &sc->sc_rxpkt[i];
++		ok = (rv == 0 && rp->rp_nops > 0);
++		for (k = 0; ok && k < rp->rp_nops; k++)
++			if (sc->sc_rxops[rp->rp_op + k].status != GNTST_okay)
++				ok = 0;
++		rxd = &sc->sc_rx->rxr_desc[sc->sc_rx_rsp & XNB_RING_MASK];
++		rxd->rxd_rsp.rxp_id = rp->rp_id;
++		rxd->rxd_rsp.rxp_offset = 0;
++		rxd->rxd_rsp.rxp_flags = 0;
++		if (ok) {
++			rxd->rxd_rsp.rxp_status = rp->rp_len;
++			ifp->if_opackets++;
++		} else {
++			rxd->rxd_rsp.rxp_status = NETIF_RSP_ERROR;
++			ifp->if_oerrors++;
++		}
++		sc->sc_rx_rsp++;
++		m_freem(rp->rp_m);
++		rp->rp_m = NULL;
++	}
+ }
+ 
+ void
+@@ -1050,10 +1150,10 @@ xnb_qstart(struct ifqueue *ifq)
+ 	struct ifnet *ifp = ifq->ifq_if;
+ 	struct xnb_softc *sc = ifp->if_softc;
+ 	struct xnb_rx_req req;
+-	union xnb_rx_desc *rxd;
++	struct xnb_rxpkt *rp;
+ 	struct mbuf *m;
+ 	uint32_t prod;
+-	u_int budget = XNB_RX_BUDGET;
++	u_int budget = XNB_RX_BUDGET, npkt = 0, nops = 0, sent = 0;
+ 	int len;
+ 
+ 	mtx_enter(&sc->sc_rxmtx);
+@@ -1089,26 +1189,29 @@ xnb_qstart(struct ifqueue *ifq)
+ 		if (ifp->if_bpf)
+ 			bpf_mtap_ether(ifp->if_bpf, m, BPF_DIRECTION_OUT);
+ #endif
++		/* One fetch; only the copy is used. */
+ 		req = sc->sc_rx->rxr_desc[sc->sc_rx_cons &
+ 		    XNB_RING_MASK].rxd_req;
+ 		sc->sc_rx_cons++;
+-		rxd = &sc->sc_rx->rxr_desc[sc->sc_rx_rsp & XNB_RING_MASK];
+-		if (xnb_rxpkt(sc, m, &req) == 0) {
+-			rxd->rxd_rsp.rxp_id = req.rxq_id;
+-			rxd->rxd_rsp.rxp_offset = 0;
+-			rxd->rxd_rsp.rxp_flags = 0;
+-			rxd->rxd_rsp.rxp_status = len;
+-			ifp->if_opackets++;
+-		} else {
+-			rxd->rxd_rsp.rxp_id = req.rxq_id;
+-			rxd->rxd_rsp.rxp_offset = 0;
+-			rxd->rxd_rsp.rxp_flags = 0;
+-			rxd->rxd_rsp.rxp_status = NETIF_RSP_ERROR;
+-			ifp->if_oerrors++;
++		if (npkt == XNB_RX_BATCH ||
++		    nops + XNB_RX_PKTOPS > XNB_RX_OPS) {
++			xnb_rxflush(sc, npkt, nops);
++			npkt = nops = 0;
+ 		}
+-		sc->sc_rx_rsp++;
+-		m_freem(m);
++		rp = &sc->sc_rxpkt[npkt++];
++		rp->rp_m = m;
++		rp->rp_id = req.rxq_id;
++		rp->rp_len = len;
++		rp->rp_op = nops;
++		rp->rp_nops = xnb_rxops(sc, m, req.rxq_gref, nops);
++		nops += rp->rp_nops;
++		if (++sent % XNB_TX_KICK == 0)
++			xnb_txkick(sc);
+ 	}
++	if (npkt > 0)
++		xnb_rxflush(sc, npkt, nops);
+ 	xnb_rxpush(sc);
+ 	mtx_leave(&sc->sc_rxmtx);
++	if (sent > 0)
++		xnb_txkick(sc);
+ }

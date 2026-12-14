@@ -1,0 +1,43 @@
+#!/bin/ksh
+# qubes-supervise v1.2 (lab, 2026-11-24: programs under /usr/local per hier(7)); v1.1 (lab; v1 bench pass 2, 2026-11-22; v1.1 after review guest-bsd-review-bd24,
+# findings 3 and 4, 2026-11-23). AI-written, reviewed by Claude only (not independent).
+# v1.3 (qubes-vm-agent 0.1.6.9, r18 M2, 2026-12-12; as FreeBSD's v8.3 and OPNsense): qrexec-agent runs with
+# --no-fork-server (the agent starts user calls itself; qrexec-fork-server is no longer shipped), and before the agent
+# starts /var/run/qubes is root:wheel 0755 and stale qrexec-server.*.sock sockets are removed, so no user can plant one.
+# Keeps qubesdb-daemon and qrexec-agent running in an OpenBSD qube. dom0's qrexec-daemon waits for a restarted
+# agent and takes it back (seen on the bench for Linux and FreeBSD).
+# - qubesdb-daemon is found by name and uid 0 only, so a user's process with that name can't stop the restart;
+# - back-off: a daemon is started again at once for its first 3 quick failures in a row, then once a minute.
+S=/usr/local/sbin; X=/usr/local/libexec/qubes
+L=/var/log/qubes
+R=/var/run/qubes
+qa=; seen=; ta=0; nt=0; na=0; nq=0
+mkdir -p $R $L; chown root:wheel $R; chmod 0755 $R; rm -f $R/qrexec-server.*.sock
+while :; do
+	if pgrep -U 0 -xq qubesdb-daemon; then
+		nq=0
+	else
+		nq=$((nq + 1))
+		if [ $nq -le 3 ] || [ $((nq % 12)) -eq 0 ]; then
+			echo "$(date): starting qubesdb-daemon (try $nq)"
+			$S/qubesdb-daemon 0 >> $L/qubesdb.log 2>&1 < /dev/null &
+			sleep 2
+		fi
+	fi
+	if [ -z "$qa" ] || ! kill -0 "$qa" 2>/dev/null; then
+		now=$(date +%s)
+		if [ -n "$qa" ] && [ "$seen" != "$qa" ]; then
+			# once per exit: count it as quick if it ran under 60 s; after 3 quick exits in a row, wait 60 s
+			seen=$qa
+			if [ $((now - ta)) -lt 60 ]; then na=$((na + 1)); else na=0; fi
+			if [ $na -gt 3 ]; then nt=$((now + 60)); else nt=$now; fi
+			echo "$(date): qrexec-agent $qa gone (quick exits in a row: $na), next start in $((nt - now)) s"
+		fi
+		if [ $now -ge $nt ]; then
+			$X/qrexec-agent --no-fork-server >> $L/qrexec-agent.log 2>&1 < /dev/null &
+			qa=$!; ta=$now
+			echo $qa > $R/qrexec-agent.pid
+		fi
+	fi
+	sleep 5
+done

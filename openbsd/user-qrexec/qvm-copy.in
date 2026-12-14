@@ -1,0 +1,96 @@
+#!/bin/sh
+# qvm-copy / qvm-move for the BSD Qubes guests (r06, design F3, version 1).
+# Copy (or move) FILE to ~/QubesIncoming/<this qube>/ in a qube chosen in dom0's dialog.
+#
+# Model A: a normal user can't run qrexec-client-vm (/dev/xen is root-only, no fork server).
+# So, unlike Linux's qvm-copy, this script runs upstream qfile-agent AS THE USER (it opens the
+# files with the user's rights only) and pipes its stream to a root qrexec-client-vm through one
+# fixed-argument doas line (qubes-user-filecopy). Root never sees a file name. The target is
+# always @default (dom0's dialog); dom0's policy still decides.
+#   user: qfile-agent --stdout--> pipe --> doas qubes-user-filecopy SERVICE (root) --> vchan
+#         qfile-agent <--stdin--  FIFO <--------------------------------------------- vchan
+# Run as root, it uses qrexec-client-vm directly, as upstream does.
+set -u
+PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin; export PATH
+LX=@LX@
+QCV=@QCV@
+DOAS=@DOAS@
+
+case ${0##*/} in
+    (qvm-move) op=move;;
+    (qvm-copy) op=copy;;
+    (*) printf 'Invoked as %s: must be qvm-copy or qvm-move\n' "$0" >&2; exit 1;;
+esac
+
+usage() {
+    echo "usage: ${0##*/} [--without-progress] [--ignore-symlinks] FILE [FILE ...]"
+    echo "  --no-ignore-symlinks  Do not ignore symbolic links (default)."
+    echo "  --ignore-symlinks     Ignore symbolic links."
+    echo "  --with-progress       Show a progress indicator (default)."
+    echo "  --without-progress    Do not show a progress indicator."
+    echo "  -h, --help            Show this message and exit."
+    echo "  --                    Stop searching for options."
+    echo "${op} FILE to ~/QubesIncoming/[THIS QUBE'S NAME]/ in the qube you pick in dom0's dialog."
+    echo "qvm-copy-to-vm / qvm-move-to-vm (a target named here) are not offered in this qube."
+    exit "$1"
+}
+
+PROGRESS_TYPE=console
+ign=
+while [ $# -gt 0 ]; do
+    case $1 in
+        (--without-progress) PROGRESS_TYPE=none; shift;;
+        (--with-progress) PROGRESS_TYPE=console; shift;;
+        (--ignore-symlinks) ign=--ignore-symlinks; shift;;
+        (--no-ignore-symlinks) ign=; shift;;
+        (-h|--help) usage 0;;
+        (--) shift; break;;
+        (-*) usage 1 >&2;;
+        (*) break;;
+    esac
+done
+[ $# -ge 1 ] || usage 1 >&2
+
+# strip one trailing slash from each source, as upstream's "${@%/}"
+n=$#
+while [ $n -gt 0 ]; do
+    a=$1; shift
+    case $a in (?*/) a=${a%/};; esac
+    set -- "$@" "$a"
+    n=$((n - 1))
+done
+
+# upstream's checks: names safe for display -> qubes.Filecopy, else +allow-all-names; total size
+if FILECOPY_TOTAL_BYTES=$("$LX/qubes-fs-tree-check" $ign --allow-symlinks --allow-directories \
+        --machine -- "$@"); then
+    service=qubes.Filecopy
+else
+    rc=$?
+    [ "$rc" -eq 2 ] || exit "$rc"
+    service=qubes.Filecopy+allow-all-names
+fi
+export PROGRESS_TYPE
+if [ "$PROGRESS_TYPE" = console ]; then export FILECOPY_TOTAL_BYTES; fi
+
+if [ "$(id -u)" -eq 0 ]; then
+    "$QCV" --filter-escape-chars-stderr -- @default "$service" "$LX/qfile-agent" $ign -- "$@"
+    rc=$?
+else
+    d=$(mktemp -d "${TMPDIR:-/tmp}/qvm-copy.XXXXXXXX") || exit 1
+    trap 'rm -rf "$d"' EXIT
+    trap 'exit 130' INT TERM HUP
+    mkfifo -m 600 "$d/in" || exit 1
+    # Both ends of the FIFO are opened by this (user) shell before doas runs, so root opens
+    # no user path. qfile-agent's status goes to a file: plain sh has no pipefail everywhere.
+    { "$LX/qfile-agent" $ign -- "$@"; echo $? > "$d/st"; } < "$d/in" |
+        "$DOAS" -n "$LX/qubes-user-filecopy" "$service" > "$d/in"
+    rc_call=$?
+    rc_agent=$(cat "$d/st" 2>/dev/null) || rc_agent=1
+    [ -n "$rc_agent" ] || rc_agent=1
+    if [ "$rc_agent" -ne 0 ]; then rc=$rc_agent; else rc=$rc_call; fi
+fi
+
+if [ "$rc" -eq 0 ] && [ "$op" = move ]; then
+    rm -rf -- "$@"
+fi
+exit "$rc"

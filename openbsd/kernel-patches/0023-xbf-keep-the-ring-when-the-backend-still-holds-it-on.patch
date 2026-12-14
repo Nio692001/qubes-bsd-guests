@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:54:56 -0800
+Subject: [PATCH 23/33] xbf: keep the ring when the backend still holds it on
+ an early detach
+
+Upstream-Status: Pending [lab]
+
+libxl's forced removal deletes the frontend node, so the Closed write fails and xbf_detach freed grants blkback still mapped. On that path xbf now keeps the ring and grants instead of freeing them (a small leak, no use-after-free). The forced-removal window panicked the kernel without this patch and not with it (2026-11-28).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xbf.c | 49 ++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/sys/dev/pv/xbf.c b/sys/dev/pv/xbf.c
+index af30242..80aa06e 100644
+--- a/sys/dev/pv/xbf.c
++++ b/sys/dev/pv/xbf.c
+@@ -168,6 +168,7 @@ struct xbf_softc {
+ 	/* Watch on the backend's state, to close down with it (t12) */
+ 	struct task		 sc_betask;
+ 	int			 sc_bewatch;
++	int			 sc_beclosed;	/* backend seen Closed (t14) */
+ 
+ 	int			 sc_caps;
+ #define  XBF_CAP_BARRIER	  0x0001
+@@ -248,6 +249,8 @@ int	xbf_ring_create(struct xbf_softc *);
+ void	xbf_ring_destroy(struct xbf_softc *);
+ void	xbf_init_abort(struct xbf_softc *);
+ void	xbf_stop(struct xbf_softc *);
++void	xbf_stop_keep(struct xbf_softc *);
++int	xbf_backend_closed(struct xbf_softc *);
+ void	xbf_backend_changed(void *);
+ 
+ int	xbf_alloc_ccbs(struct xbf_softc *);
+@@ -340,7 +343,10 @@ xbf_detach(struct device *self, int flags)
+ 
+ 	if (ostate == XBF_CONNECTED || ostate == XBF_CLOSING) {
+ 		xen_intr_disestablish(sc->sc_xih);
+-		xbf_stop(sc);
++		if (sc->sc_beclosed || xbf_backend_closed(sc))
++			xbf_stop(sc);
++		else
++			xbf_stop_keep(sc);
+ 	}
+ 
+ 	if (sc->sc_scsibus)
+@@ -1265,6 +1271,41 @@ xbf_ring_destroy(struct xbf_softc *sc)
+ 	sc->sc_xr = NULL;
+ }
+ 
++/*
++ * Detach while the backend may still hold our grants: it was never seen
++ * Closed (the toolstack removed the device by force, or the backend is gone).
++ * Fail the commands still queued, but unload nothing and keep the ring and
++ * the command maps: freeing a grant dom0 still holds panics in
++ * xen_grant_table_remove (t14).  A few pages leak per such detach.  A failed
++ * command's data pages may still be written if the backend finishes it late;
++ * at an early detach there is normally none in flight.
++ */
++void
++xbf_stop_keep(struct xbf_softc *sc)
++{
++	struct xbf_ccb *ccb, *nccb;
++	int n = 0;
++
++	TAILQ_FOREACH_SAFE(ccb, &sc->sc_ccb_sq, ccb_link, nccb) {
++		TAILQ_REMOVE(&sc->sc_ccb_sq, ccb, ccb_link);
++		xbf_scsi_done(ccb->ccb_xfer, XS_SELTIMEOUT);
++		n++;
++	}
++	printf("%s: backend did not close, keeping the ring "
++	    "(%d commands failed)\n", sc->sc_dev.dv_xname, n);
++}
++
++int
++xbf_backend_closed(struct xbf_softc *sc)
++{
++	char state[16];
++
++	if (xs_getprop(sc->sc_parent, sc->sc_backend, "state", state,
++	    sizeof(state)))
++		return (0);
++	return (strcmp(state, XEN_STATE_CLOSED) == 0);
++}
++
+ void
+ xbf_stop(struct xbf_softc *sc)
+ {
+@@ -1407,11 +1448,15 @@ xbf_backend_changed(void *arg)
+ 	struct xbf_softc *sc = arg;
+ 	char state[16];
+ 
+-	if (sc->sc_state != XBF_CONNECTED)
++	if (sc->sc_state != XBF_CONNECTED && sc->sc_state != XBF_CLOSING)
+ 		return;
+ 	if (xs_getprop(sc->sc_parent, sc->sc_backend, "state", state,
+ 	    sizeof(state)))
+ 		return;
++	if (strcmp(state, XEN_STATE_CLOSED) == 0)
++		sc->sc_beclosed = 1;
++	if (sc->sc_state != XBF_CONNECTED)
++		return;
+ 	if (strcmp(state, XEN_STATE_CLOSING) && strcmp(state, XEN_STATE_CLOSED))
+ 		return;
+ 

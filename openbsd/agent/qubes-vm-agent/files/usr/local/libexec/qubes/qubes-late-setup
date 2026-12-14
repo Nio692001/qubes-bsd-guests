@@ -1,0 +1,42 @@
+#!/bin/sh
+# qubes-late-setup (LAB, 2026-12-11; 0.1.6): run once per install or update by pkg_add (@exec). The package's
+# defaults for the services that need qubesdb, which rc.d qubes_late starts after qubesdb (see that script):
+#  1. 0.1.1-0.1.5 had qubes_audio (and images qubes_update_check) in pkg_scripts, which /etc/rc starts before
+#     rc.local starts qubesdb: each one found there is taken out of pkg_scripts and into qubes_late's list.
+#  2. first install only (marker /var/db/qubes/late-defaults): qubes_update_check, and qubes_audio with base
+#     sndiod off (marker audio-defaults, as before). An owner's later change of the list is kept.
+D=/var/db/qubes; mkdir -p $D
+L=$(rcctl get qubes_late flags 2>/dev/null); [ "$L" = NO ] && L=
+add() { case " $L " in *" $1 "*) ;; *) L="${L:+$L }$1" ;; esac; }
+for s in qubes_audio qubes_update_check; do
+	if rcctl ls on 2>/dev/null | grep -qx $s; then rcctl disable $s >/dev/null 2>&1; add $s; fi
+done
+if [ ! -e $D/late-defaults ]; then
+	[ -x /etc/rc.d/qubes_update_check ] && add qubes_update_check
+	if [ -x /etc/rc.d/qubes_audio ] && [ ! -e $D/audio-defaults ]; then
+		rcctl disable sndiod >/dev/null 2>&1; add qubes_audio; date > $D/audio-defaults
+	fi
+	date > $D/late-defaults
+fi
+if [ -n "$L" ]; then
+	rcctl enable qubes_late >/dev/null 2>&1; rcctl set qubes_late flags "$L" >/dev/null 2>&1
+fi
+# 3. (0.1.6.1) the package is the only starter of the audio agent: an image's rc.local line that starts it
+#    (img-audio3/4: "... /etc/rc.d/qubes_audio -f start) ... &") is commented out when qubes_late starts it.
+#    rc.local is first copied to /var/backups/qubes-adopt-<time>-<pid>/root/etc/rc.local (QUBES_ADOPT_BACKUP: the
+#    running qubes-adopt's backup dir), never next to it. Only when qubes_audio is in the list: an owner who took
+#    it out keeps their rc.local as it is.
+R=/etc/rc.local
+case " $L " in *" qubes_audio "*)
+	if [ -f $R ] && grep -Eq '^[^#]*/etc/rc\.d/qubes_audio[^#]*start' $R; then
+		B=${QUBES_ADOPT_BACKUP:-/var/backups/qubes-adopt-$(date -u +%Y%m%d%H%M%S)-$$}
+		mkdir -p -m 700 $B/root/etc && cp -p $R $B/root/etc/rc.local && {
+			t=$(mktemp /tmp/qubes-rclocal.XXXXXX) &&
+			sed -E 's@^([^#]*/etc/rc\.d/qubes_audio[^#]*start.*)$@# (qubes-vm-agent: started by rc.d qubes_late) \1@' $R > $t &&
+			cat $t > $R; rm -f $t
+			echo "qubes-vm-agent: rc.local's audio start line commented out (rc.d qubes_late starts it); the old rc.local is in $B/root/etc"
+		}
+	fi ;;
+esac
+echo "qubes-vm-agent: started after qubesdb at boot (rc.d qubes_late): ${L:-nothing}; not started now: takes effect after the qube restarts"
+exit 0

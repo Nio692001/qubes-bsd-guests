@@ -1,0 +1,10 @@
+#!/bin/sh
+# OpenBSD: the system is running once /etc/rc.local has finished; its last line writes
+# /var/run/qubes-rc-done (retro A1). Linux waits on systemctl --wait is-system-running;
+# here the wait is bounded (120 s) and a miss exits 1 with a reason.
+i=0
+while [ ! -e /var/run/qubes-rc-done ]; do
+  [ "$i" -ge 240 ] && { echo "rc not finished after 120 s" >&2; exit 1; }
+  sleep 0.5; i=$((i+1))
+done
+exit 0

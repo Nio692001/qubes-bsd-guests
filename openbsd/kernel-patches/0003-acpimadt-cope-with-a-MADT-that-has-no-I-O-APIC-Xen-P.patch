@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 03/33] acpimadt: cope with a MADT that has no I/O APIC (Xen
+ PVH)
+
+Upstream-Status: Inappropriate [lab]
+
+NULL I/O APIC in the ISA identity map in acpimadt_attach under PVH.
+
+PVH step 2 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/acpi/acpimadt.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/sys/dev/acpi/acpimadt.c b/sys/dev/acpi/acpimadt.c
+index 275f2b1..8c96b85 100644
+--- a/sys/dev/acpi/acpimadt.c
++++ b/sys/dev/acpi/acpimadt.c
+@@ -361,6 +361,8 @@ acpimadt_attach(struct device *parent, struct device *self, void *aux)
+ 
+ 			pin = entry->madt_override.global_int;
+ 			apic = ioapic_find_bybase(pin);
++			if (apic == NULL)
++				break;
+ 
+ 			map = malloc(sizeof(*map), M_DEVBUF, M_NOWAIT | M_ZERO);
+ 			if (map == NULL)
+@@ -443,6 +445,8 @@ acpimadt_attach(struct device *parent, struct device *self, void *aux)
+ 			continue;
+ 
+ 		apic = ioapic_find_bybase(pin);
++		if (apic == NULL)
++			continue;	/* no I/O APIC, e.g. a Xen PVH guest */
+ 
+ 		map = malloc(sizeof(*map), M_DEVBUF, M_NOWAIT | M_ZERO);
+ 		if (map == NULL)

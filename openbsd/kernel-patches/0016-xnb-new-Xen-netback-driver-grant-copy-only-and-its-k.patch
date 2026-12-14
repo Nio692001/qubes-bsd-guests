@@ -1,0 +1,1397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:31 -0800
+Subject: [PATCH 16/33] xnb: new Xen netback driver (grant copy only), and its
+ kernel helpers
+
+Upstream-Status: Inappropriate [lab; new code at a trust boundary]
+
+xnb(4) for an OpenBSD netvm, plus GNTTABOP_copy structures, xs_unwatch, xengnt_kmap/kunmap and files.pv/GENERIC entries (the if_xnf.c part follows in 0017).
+
+xnb step 8 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/arch/amd64/conf/GENERIC |    3 +-
+ sys/dev/pv/files.pv         |    2 +
+ sys/dev/pv/if_xnb.c         | 1114 +++++++++++++++++++++++++++++++++++
+ sys/dev/pv/xengnt.c         |   38 ++
+ sys/dev/pv/xenreg.h         |   28 +
+ sys/dev/pv/xenstore.c       |   72 ++-
+ sys/dev/pv/xenvar.h         |    7 +
+ 7 files changed, 1258 insertions(+), 6 deletions(-)
+ create mode 100644 sys/dev/pv/if_xnb.c
+
+diff --git a/sys/arch/amd64/conf/GENERIC b/sys/arch/amd64/conf/GENERIC
+index 0b2e0ce..d2007a7 100644
+--- a/sys/arch/amd64/conf/GENERIC
++++ b/sys/arch/amd64/conf/GENERIC
+@@ -102,7 +102,8 @@ pvclock0 at pvbus?		# KVM pvclock
+ xen0	at pvbus?		# Xen HVM domU
+ xnf*	at xen?			# Xen Netfront
+ xbf*	at xen?			# Xen Blkfront
+-pseudo-device	xendev		# Xen devices for programs (lab)
++pseudo-device	xendev
++pseudo-device	xnb		# Xen netback (lab)		# Xen devices for programs (lab)
+ xencons0 at xen?		# Xen PV console (lab)
+ 
+ hyperv0	at pvbus?		# Hyper-V guest
+diff --git a/sys/dev/pv/files.pv b/sys/dev/pv/files.pv
+index 81ac5c7..243c6dd 100644
+--- a/sys/dev/pv/files.pv
++++ b/sys/dev/pv/files.pv
+@@ -94,3 +94,5 @@ file	dev/pv/xencons.c		xencons		needs-flag
+ pseudo-device	xendev
+ file	dev/pv/xendev.c			xendev		needs-flag
+ file	dev/pv/xengnt.c			xendev
++pseudo-device	xnb: ether, ifnet, ifmedia
++file	dev/pv/if_xnb.c			xnb		needs-flag
+diff --git a/sys/dev/pv/if_xnb.c b/sys/dev/pv/if_xnb.c
+new file mode 100644
+index 0000000..8851b15
+--- /dev/null
++++ b/sys/dev/pv/if_xnb.c
+@@ -0,0 +1,1114 @@
++/*	$OpenBSD$	*/
++
++/*
++ * Copyright (c) 2026 UberFubar
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++/*
++ * Xen network backend (netback), one xnb(4) interface per frontend.  LAB.
++ *
++ * The frontend is not trusted:
++ *  - packet data only ever moves by hypervisor grant copy; the backend
++ *    maps nothing but the two ring pages, never a frontend data page;
++ *  - every ring entry is copied out once and only the copy is checked
++ *    and used, and ring indices are checked against the ring size on
++ *    every pass;
++ *  - each pass has a work budget, so a flood of requests or events cannot
++ *    keep the backend busy forever;
++ *  - a frontend that breaks the ring rules is disconnected, from a task,
++ *    never with a panic.
++ * Only "feature-rx-copy" is offered: no scatter-gather, no GSO, one queue,
++ * one event channel.  A packet the frontend marks csum_blank gets its
++ * TCP/UDP checksum completed here (Linux frontends send those).
++ *
++ * The protocol is Xen's io/netif.h and io/ring.h (MIT); the ring layout
++ * matches xnf(4).
++ */
++
++#include "bpfilter.h"
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/atomic.h>
++#include <sys/device.h>
++#include <sys/kernel.h>
++#include <sys/malloc.h>
++#include <sys/mbuf.h>
++#include <sys/mutex.h>
++#include <sys/queue.h>
++#include <sys/rwlock.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/task.h>
++#include <sys/timeout.h>
++
++#include <net/if.h>
++#include <net/if_media.h>
++
++#include <netinet/in.h>
++#include <netinet/if_ether.h>
++#include <netinet/ip.h>
++#include <netinet/ip6.h>
++#include <netinet/tcp.h>
++#include <netinet/udp.h>
++#include <netinet/ip_var.h>
++#include <netinet6/in6_var.h>
++
++#if NBPFILTER > 0
++#include <net/bpf.h>
++#endif
++
++#include <uvm/uvm_extern.h>
++
++#include <machine/bus.h>
++
++#include <dev/pv/xenreg.h>
++#include <dev/pv/xenvar.h>
++
++#define XNB_RING		256		/* entries, both rings */
++#define XNB_RING_MASK		(XNB_RING - 1)
++#define XNB_TX_BATCH		32		/* requests per copy hypercall */
++#define XNB_TX_BUDGET		256		/* requests per pass */
++#define XNB_RX_BUDGET		256		/* packets per pass */
++#define XNB_RX_OPS		32		/* copy ops per packet */
++#define XNB_MTU			ETHERMTU
++
++/* io/netif.h */
++#define NETTXF_csum_blank	(1 << 0)
++#define NETTXF_data_validated	(1 << 1)
++#define NETTXF_more_data	(1 << 2)
++#define NETTXF_extra_info	(1 << 3)
++#define NETIF_RSP_DROPPED	-2
++#define NETIF_RSP_ERROR		-1
++#define NETIF_RSP_OKAY		0
++
++struct xnb_tx_req {
++	uint32_t		 txq_gref;
++	uint16_t		 txq_offset;
++	uint16_t		 txq_flags;
++	uint16_t		 txq_id;
++	uint16_t		 txq_size;
++} __packed;
++
++struct xnb_tx_rsp {
++	uint16_t		 txp_id;
++	int16_t			 txp_status;
++} __packed;
++
++union xnb_tx_desc {
++	struct xnb_tx_req	 txd_req;
++	struct xnb_tx_rsp	 txd_rsp;
++} __packed;
++
++struct xnb_rx_req {
++	uint16_t		 rxq_id;
++	uint16_t		 rxq_pad;
++	uint32_t		 rxq_gref;
++} __packed;
++
++struct xnb_rx_rsp {
++	uint16_t		 rxp_id;
++	uint16_t		 rxp_offset;
++	uint16_t		 rxp_flags;
++	int16_t			 rxp_status;
++} __packed;
++
++union xnb_rx_desc {
++	struct xnb_rx_req	 rxd_req;
++	struct xnb_rx_rsp	 rxd_rsp;
++} __packed;
++
++struct xnb_ring_hdr {
++	volatile uint32_t	 r_req_prod;
++	volatile uint32_t	 r_req_event;
++	volatile uint32_t	 r_rsp_prod;
++	volatile uint32_t	 r_rsp_event;
++	uint32_t		 r_reserved[12];
++};
++
++struct xnb_tx_ring {
++	struct xnb_ring_hdr	 txr_hdr;
++	union xnb_tx_desc	 txr_desc[XNB_RING];
++};
++
++struct xnb_rx_ring {
++	struct xnb_ring_hdr	 rxr_hdr;
++	union xnb_rx_desc	 rxr_desc[XNB_RING];
++};
++
++CTASSERT(sizeof(union xnb_tx_desc) == 12);
++CTASSERT(sizeof(union xnb_rx_desc) == 8);
++CTASSERT(sizeof(struct xnb_tx_ring) <= PAGE_SIZE);
++CTASSERT(sizeof(struct xnb_rx_ring) <= PAGE_SIZE);
++
++/* Not in OpenBSD's xenreg.h. */
++struct xnb_bind_interdomain {
++	domid_t			 remote_dom;
++	evtchn_port_t		 remote_port;
++	evtchn_port_t		 local_port;
++};
++
++enum xnb_state {
++	XNB_S_NEW,
++	XNB_S_INITWAIT,
++	XNB_S_CONNECTED,
++	XNB_S_CLOSED,
++};
++
++struct xnb_txpkt {
++	struct mbuf		*tp_m;
++	uint16_t		 tp_id;
++	uint16_t		 tp_flags;
++	uint16_t		 tp_size;
++	u_int			 tp_op;		/* first copy op */
++	u_int			 tp_nops;
++};
++
++struct xnb_softc {
++	struct arpcom		 sc_ac;		/* must be first */
++	TAILQ_ENTRY(xnb_softc)	 sc_entry;	/* [xnb_lock] */
++	domid_t			 sc_fedom;
++	u_int			 sc_devid;
++	char			 sc_bepath[64];
++	char			 sc_fepath[128];
++	enum xnb_state		 sc_state;	/* [xnb_lock] */
++	int			 sc_seen;	/* [xnb_lock] */
++	int			 sc_ifattached;
++	struct task		 sc_fetask;	/* frontend "state" watch */
++	struct task		 sc_betask;	/* backend "online" watch */
++	struct task		 sc_fataltask;
++	struct timeout		 sc_rmtmo;	/* remove our directory */
++	struct task		 sc_rmtask;
++	int			 sc_fewatch;
++	int			 sc_bewatch;
++	volatile u_int		 sc_fatal;
++	const char		*sc_why;
++
++	/* Connected state. */
++	struct xengnt_obj	*sc_txmap;
++	struct xengnt_obj	*sc_rxmap;
++	evtchn_port_t		 sc_port;
++	xen_intr_handle_t	 sc_xih;
++	int			 sc_xih_ok;
++
++	struct mutex		 sc_txmtx;
++	struct xnb_tx_ring	*sc_tx;		/* [sc_txmtx] */
++	uint32_t		 sc_tx_cons;	/* [sc_txmtx] */
++	uint32_t		 sc_tx_rsp;	/* [sc_txmtx] */
++	struct gnttab_copy	 sc_txops[XNB_TX_BATCH * 2];
++	struct xnb_txpkt	 sc_txpkt[XNB_TX_BATCH];
++
++	struct mutex		 sc_rxmtx;
++	struct xnb_rx_ring	*sc_rx;		/* [sc_rxmtx] */
++	uint32_t		 sc_rx_cons;	/* [sc_rxmtx] */
++	uint32_t		 sc_rx_rsp;	/* [sc_rxmtx] */
++	struct gnttab_copy	 sc_rxops[XNB_RX_OPS];
++};
++
++TAILQ_HEAD(, xnb_softc) xnb_list = TAILQ_HEAD_INITIALIZER(xnb_list);
++struct rwlock	xnb_lock = RWLOCK_INITIALIZER("xnb");
++struct task	xnb_scantask;
++u_int		xnb_nextunit;
++
++void	xnbattach(int);
++void	xnb_init(struct device *);
++void	xnb_scan(void *);
++void	xnb_create(domid_t, u_int);
++void	xnb_destroy(struct xnb_softc *);
++int	xnb_getnum(const char *, const char *, unsigned long long *);
++int	xnb_strtonum(const char *, u_int, u_int *);
++int	xnb_valid(struct xnb_softc *);
++int	xnb_setstr(const char *, const char *, const char *);
++void	xnb_fe_changed(void *);
++void	xnb_be_changed(void *);
++int	xnb_connect(struct xnb_softc *);
++void	xnb_disconnect(struct xnb_softc *);
++void	xnb_fatal(struct xnb_softc *, const char *);
++void	xnb_fatal_task(void *);
++void	xnb_rm_tmo(void *);
++void	xnb_rm_task(void *);
++void	xnb_ifattach(struct xnb_softc *);
++int	xnb_ioctl(struct ifnet *, u_long, caddr_t);
++void	xnb_qstart(struct ifqueue *);
++void	xnb_intr(void *);
++void	xnb_txeof(struct xnb_softc *);
++void	xnb_txrsp(struct xnb_softc *, uint16_t, int16_t);
++void	xnb_txpush(struct xnb_softc *);
++int	xnb_rxpkt(struct xnb_softc *, struct mbuf *, struct xnb_rx_req *);
++void	xnb_rxpush(struct xnb_softc *);
++int	xnb_csum(struct mbuf *);
++int	xnb_kpa(vaddr_t, paddr_t *);
++
++void
++xnbattach(int n)
++{
++	config_mountroot(NULL, xnb_init);
++}
++
++void
++xnb_init(struct device *unused)
++{
++	if (xen_sc == NULL)
++		return;
++	if (xs_watch(xen_sc, "backend", "vif", &xnb_scantask, xnb_scan,
++	    NULL) != 0)
++		printf("xnb: cannot watch backend/vif\n");
++}
++
++int
++xnb_getnum(const char *path, const char *prop, unsigned long long *val)
++{
++	return (xs_getnum(xen_sc, path, prop, val));
++}
++
++int
++xnb_setstr(const char *path, const char *prop, const char *val)
++{
++	char buf[32];
++
++	strlcpy(buf, val, sizeof(buf));
++	return (xs_setprop(xen_sc, path, prop, buf, strlen(buf)));
++}
++
++int
++xnb_strtonum(const char *s, u_int max, u_int *res)
++{
++	u_int v = 0;
++
++	if (*s == '\0')
++		return (-1);
++	for (; *s != '\0'; s++) {
++		if (*s < '0' || *s > '9')
++			return (-1);
++		v = v * 10 + (*s - '0');
++		if (v > max)
++			return (-1);
++	}
++	*res = v;
++	return (0);
++}
++
++/*
++ * backend/vif changed: create instances for new <frontend>/<handle>
++ * directories and destroy those whose directory went away.  The toolstack
++ * in dom0 writes these directories.
++ */
++void
++xnb_scan(void *arg)
++{
++	struct xs_transaction xst;
++	struct iovec *dom = NULL, *dev = NULL;
++	struct xnb_softc *sc, *nsc;
++	char path[64];
++	int ndom = 0, ndev = 0, i, j;
++	u_int fe, devid;
++
++	rw_enter_write(&xnb_lock);
++	TAILQ_FOREACH(sc, &xnb_list, sc_entry)
++		sc->sc_seen = 0;
++
++	memset(&xst, 0, sizeof(xst));
++	xst.xst_cookie = xen_sc->sc_xs;
++	if (xs_cmd(&xst, XS_LIST, "backend/vif", &dom, &ndom) != 0)
++		ndom = 0;
++	for (i = 0; i < ndom; i++) {
++		if (xnb_strtonum(dom[i].iov_base, DOMID_SELF - 1, &fe) != 0)
++			continue;
++		snprintf(path, sizeof(path), "backend/vif/%u", fe);
++		if (xs_cmd(&xst, XS_LIST, path, &dev, &ndev) != 0)
++			continue;
++		for (j = 0; j < ndev; j++) {
++			if (xnb_strtonum(dev[j].iov_base, 65535, &devid) != 0)
++				continue;
++			TAILQ_FOREACH(sc, &xnb_list, sc_entry)
++				if (sc->sc_fedom == fe && sc->sc_devid == devid)
++					break;
++			if (sc != NULL)
++				sc->sc_seen = 1;
++			else
++				xnb_create(fe, devid);
++		}
++		xs_resfree(&xst, dev, ndev);
++		dev = NULL;
++		ndev = 0;
++	}
++	if (ndom > 0)
++		xs_resfree(&xst, dom, ndom);
++
++	TAILQ_FOREACH_SAFE(sc, &xnb_list, sc_entry, nsc)
++		if (!sc->sc_seen)
++			xnb_destroy(sc);
++	rw_exit_write(&xnb_lock);
++}
++
++/* Called with xnb_lock held. */
++void
++xnb_create(domid_t fe, u_int devid)
++{
++	struct xnb_softc *sc;
++	unsigned long long fedom;
++	char fepath[128];
++
++	sc = malloc(sizeof(*sc), M_DEVBUF, M_WAITOK | M_ZERO);
++	sc->sc_fedom = fe;
++	sc->sc_devid = devid;
++	sc->sc_seen = 1;
++	sc->sc_state = XNB_S_NEW;
++	mtx_init(&sc->sc_txmtx, IPL_NET);
++	mtx_init(&sc->sc_rxmtx, IPL_NET);
++	task_set(&sc->sc_fataltask, xnb_fatal_task, sc);
++	task_set(&sc->sc_rmtask, xnb_rm_task, sc);
++	timeout_set(&sc->sc_rmtmo, xnb_rm_tmo, sc);
++	snprintf(sc->sc_bepath, sizeof(sc->sc_bepath), "backend/vif/%u/%u",
++	    fe, devid);
++
++	/* The toolstack names the frontend; check it is the domain we serve. */
++	if (xs_getprop(xen_sc, sc->sc_bepath, "frontend", fepath,
++	    sizeof(fepath)) != 0 ||
++	    xnb_getnum(sc->sc_bepath, "frontend-id", &fedom) != 0 ||
++	    fedom != fe || fepath[0] != '/') {
++		printf("xnb: %s: no usable frontend entry\n", sc->sc_bepath);
++		TAILQ_INSERT_TAIL(&xnb_list, sc, sc_entry);
++		sc->sc_state = XNB_S_CLOSED;
++		return;
++	}
++	strlcpy(sc->sc_fepath, fepath, sizeof(sc->sc_fepath));
++
++	xnb_setstr(sc->sc_bepath, "feature-rx-copy", "1");
++	xnb_setstr(sc->sc_bepath, "feature-rx-flip", "0");
++	xnb_setstr(sc->sc_bepath, "feature-sg", "0");
++	xnb_setstr(sc->sc_bepath, "feature-gso-tcpv4", "0");
++	xnb_setstr(sc->sc_bepath, "feature-gso-tcpv6", "0");
++	/* No hotplug script runs here; the device is ready as it is. */
++	xnb_setstr(sc->sc_bepath, "hotplug-status", "connected");
++	xnb_setstr(sc->sc_bepath, "state", XEN_STATE_INITWAIT);
++	sc->sc_state = XNB_S_INITWAIT;
++	TAILQ_INSERT_TAIL(&xnb_list, sc, sc_entry);
++
++	if (xs_watch(xen_sc, sc->sc_fepath, "state", &sc->sc_fetask,
++	    xnb_fe_changed, sc) == 0)
++		sc->sc_fewatch = 1;
++	if (xs_watch(xen_sc, sc->sc_bepath, "online", &sc->sc_betask,
++	    xnb_be_changed, sc) == 0)
++		sc->sc_bewatch = 1;
++	printf("xnb: backend for domain %u vif %u\n", fe, devid);
++}
++
++/* Called with xnb_lock held. */
++void
++xnb_destroy(struct xnb_softc *sc)
++{
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++
++	if (sc->sc_fewatch)
++		xs_unwatch(xen_sc, &sc->sc_fetask);
++	if (sc->sc_bewatch)
++		xs_unwatch(xen_sc, &sc->sc_betask);
++	xnb_disconnect(sc);
++	task_del(systq, &sc->sc_fataltask);
++	timeout_del_barrier(&sc->sc_rmtmo);
++	task_del(systq, &sc->sc_rmtask);
++	TAILQ_REMOVE(&xnb_list, sc, sc_entry);
++	if (sc->sc_ifattached) {
++		ether_ifdetach(ifp);
++		if_detach(ifp);
++	}
++	printf("xnb: domain %u vif %u gone\n", sc->sc_fedom, sc->sc_devid);
++	free(sc, M_DEVBUF, sizeof(*sc));
++}
++
++int
++xnb_valid(struct xnb_softc *sc)
++{
++	struct xnb_softc *s;
++
++	TAILQ_FOREACH(s, &xnb_list, sc_entry)
++		if (s == sc)
++			return (1);
++	return (0);
++}
++
++void
++xnb_fe_changed(void *arg)
++{
++	struct xnb_softc *sc = arg;
++	unsigned long long fes, online = 0;
++
++	rw_enter_write(&xnb_lock);
++	if (!xnb_valid(sc) || sc->sc_fepath[0] == '\0')
++		goto out;
++	if (xnb_getnum(sc->sc_fepath, "state", &fes) != 0)
++		fes = 6;	/* frontend gone */
++	(void)xnb_getnum(sc->sc_bepath, "online", &online);
++	switch (fes) {
++	case 3:		/* Initialised */
++	case 4:		/* Connected */
++		if (sc->sc_state != XNB_S_CONNECTED && online &&
++		    !sc->sc_fatal) {
++			if (xnb_connect(sc) == 0)
++				xnb_setstr(sc->sc_bepath, "state",
++				    XEN_STATE_CONNECTED);
++			else {
++				xnb_disconnect(sc);
++				xnb_setstr(sc->sc_bepath, "state",
++				    XEN_STATE_CLOSED);
++			}
++		}
++		break;
++	case 5:		/* Closing */
++		xnb_disconnect(sc);
++		xnb_setstr(sc->sc_bepath, "state", XEN_STATE_CLOSED);
++		break;
++	case 1:		/* Initialising: the frontend restarted */
++	case 6:		/* Closed */
++		xnb_disconnect(sc);
++		if (online && !sc->sc_fatal) {
++			xnb_setstr(sc->sc_bepath, "state", XEN_STATE_INITWAIT);
++			sc->sc_state = XNB_S_INITWAIT;
++		} else
++			xnb_setstr(sc->sc_bepath, "state", XEN_STATE_CLOSED);
++		break;
++	}
++ out:
++	rw_exit_write(&xnb_lock);
++}
++
++void
++xnb_be_changed(void *arg)
++{
++	struct xnb_softc *sc = arg;
++	unsigned long long online;
++
++	rw_enter_write(&xnb_lock);
++	if (!xnb_valid(sc))
++		goto out;
++	if (xnb_getnum(sc->sc_bepath, "online", &online) == 0 && online == 0) {
++		/*
++		 * The toolstack is removing the device.  It first waits for
++		 * state Closed, then for the backend directory to go away;
++		 * with no hotplug daemon here we remove it ourselves, as
++		 * xl devd would, a little later so the toolstack sees Closed
++		 * first.  The backend/vif watch then destroys us.
++		 */
++		xnb_disconnect(sc);
++		xnb_setstr(sc->sc_bepath, "state", XEN_STATE_CLOSED);
++		timeout_add_msec(&sc->sc_rmtmo, 500);
++	}
++ out:
++	rw_exit_write(&xnb_lock);
++}
++
++void
++xnb_rm_tmo(void *arg)
++{
++	struct xnb_softc *sc = arg;
++
++	task_add(systq, &sc->sc_rmtask);
++}
++
++void
++xnb_rm_task(void *arg)
++{
++	struct xnb_softc *sc = arg;
++	struct xs_transaction xst;
++	struct iovec *iov = NULL;
++	int n = 0;
++
++	rw_enter_write(&xnb_lock);
++	if (xnb_valid(sc)) {
++		memset(&xst, 0, sizeof(xst));
++		xst.xst_cookie = xen_sc->sc_xs;
++		if (xs_cmd(&xst, XS_RM, sc->sc_bepath, &iov, &n) == 0)
++			xs_resfree(&xst, iov, n);
++	}
++	rw_exit_write(&xnb_lock);
++}
++
++/* Called with xnb_lock held. */
++int
++xnb_connect(struct xnb_softc *sc)
++{
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++	struct xnb_bind_interdomain xbi;
++	unsigned long long txref, rxref, port, rxcopy = 0, rxnotify = 0;
++	vaddr_t va;
++
++	if (xnb_getnum(sc->sc_fepath, "tx-ring-ref", &txref) != 0 ||
++	    xnb_getnum(sc->sc_fepath, "rx-ring-ref", &rxref) != 0 ||
++	    xnb_getnum(sc->sc_fepath, "event-channel", &port) != 0 ||
++	    txref > UINT32_MAX || rxref > UINT32_MAX || port > UINT32_MAX) {
++		printf("%s: frontend keys missing or bad\n", sc->sc_bepath);
++		return (-1);
++	}
++	(void)xnb_getnum(sc->sc_fepath, "request-rx-copy", &rxcopy);
++	(void)xnb_getnum(sc->sc_fepath, "feature-rx-notify", &rxnotify);
++	if (rxcopy != 1 || rxnotify != 1) {
++		printf("%s: frontend needs rx-copy and rx-notify\n",
++		    sc->sc_bepath);
++		return (-1);
++	}
++
++	if ((sc->sc_txmap = xengnt_kmap(sc->sc_fedom, txref, 0, &va)) == NULL)
++		return (-1);
++	mtx_enter(&sc->sc_txmtx);
++	sc->sc_tx = (struct xnb_tx_ring *)va;
++	sc->sc_tx_cons = sc->sc_tx_rsp = 0;
++	mtx_leave(&sc->sc_txmtx);
++	if ((sc->sc_rxmap = xengnt_kmap(sc->sc_fedom, rxref, 0, &va)) == NULL)
++		return (-1);
++	mtx_enter(&sc->sc_rxmtx);
++	sc->sc_rx = (struct xnb_rx_ring *)va;
++	sc->sc_rx_cons = sc->sc_rx_rsp = 0;
++	mtx_leave(&sc->sc_rxmtx);
++
++	memset(&xbi, 0, sizeof(xbi));
++	xbi.remote_dom = sc->sc_fedom;
++	xbi.remote_port = port;
++	if (xen_hypercall(xen_sc, XC_EVTCHN, 2, EVTCHNOP_bind_interdomain,
++	    &xbi) != 0) {
++		printf("%s: cannot bind event channel %llu\n", sc->sc_bepath,
++		    port);
++		return (-1);
++	}
++	sc->sc_port = xbi.local_port;
++	xnb_ifattach(sc);
++	if (xen_intr_establish(sc->sc_port, &sc->sc_xih, 0, xnb_intr, sc,
++	    ifp->if_xname) != 0) {
++		struct evtchn_close ec;
++
++		ec.port = sc->sc_port;
++		xen_hypercall(xen_sc, XC_EVTCHN, 2, EVTCHNOP_close, &ec);
++		return (-1);
++	}
++	sc->sc_xih_ok = 1;
++	sc->sc_fatal = 0;
++	sc->sc_state = XNB_S_CONNECTED;
++	xen_intr_unmask(sc->sc_xih);
++	/* The frontend may have posted work before we listened. */
++	xen_intr_schedule(sc->sc_xih);
++	ifp->if_link_state = LINK_STATE_UP;
++	if_link_state_change(ifp);
++	printf("%s: connected to domain %u vif %u, event channel %u\n",
++	    ifp->if_xname, sc->sc_fedom, sc->sc_devid, sc->sc_port);
++	return (0);
++}
++
++/* Called with xnb_lock held; safe to call in any state. */
++void
++xnb_disconnect(struct xnb_softc *sc)
++{
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++	struct xengnt_obj *tx, *rx;
++
++	if (sc->sc_xih_ok) {
++		xen_intr_mask(sc->sc_xih);
++		xen_intr_disestablish(sc->sc_xih);
++		sc->sc_xih_ok = 0;
++		if (sc->sc_port != 0) {
++			struct evtchn_close ec;
++
++			ec.port = sc->sc_port;
++			xen_hypercall(xen_sc, XC_EVTCHN, 2, EVTCHNOP_close,
++			    &ec);
++			sc->sc_port = 0;
++		}
++	}
++	if (sc->sc_ifattached) {
++		ifq_barrier(&ifp->if_snd);
++		ifq_purge(&ifp->if_snd);
++	}
++	mtx_enter(&sc->sc_txmtx);
++	sc->sc_tx = NULL;
++	tx = sc->sc_txmap;
++	sc->sc_txmap = NULL;
++	mtx_leave(&sc->sc_txmtx);
++	mtx_enter(&sc->sc_rxmtx);
++	sc->sc_rx = NULL;
++	rx = sc->sc_rxmap;
++	sc->sc_rxmap = NULL;
++	mtx_leave(&sc->sc_rxmtx);
++	xengnt_kunmap(tx);
++	xengnt_kunmap(rx);
++	if (sc->sc_state == XNB_S_CONNECTED && sc->sc_ifattached) {
++		ifp->if_link_state = LINK_STATE_DOWN;
++		if_link_state_change(ifp);
++		printf("%s: disconnected\n", ifp->if_xname);
++	}
++	if (sc->sc_state == XNB_S_CONNECTED)
++		sc->sc_state = XNB_S_CLOSED;
++}
++
++/*
++ * The frontend broke the protocol.  Stop touching its rings now, and leave
++ * the disconnect (which sleeps) to a task.
++ */
++void
++xnb_fatal(struct xnb_softc *sc, const char *why)
++{
++	if (atomic_cas_uint(&sc->sc_fatal, 0, 1) != 0)
++		return;
++	sc->sc_why = why;
++	task_add(systq, &sc->sc_fataltask);
++}
++
++void
++xnb_fatal_task(void *arg)
++{
++	struct xnb_softc *sc = arg;
++
++	rw_enter_write(&xnb_lock);
++	if (xnb_valid(sc)) {
++		printf("%s: domain %u vif %u: %s, disconnecting\n",
++		    sc->sc_bepath, sc->sc_fedom, sc->sc_devid, sc->sc_why);
++		xnb_disconnect(sc);
++		xnb_setstr(sc->sc_bepath, "state", XEN_STATE_CLOSING);
++		xnb_setstr(sc->sc_bepath, "state", XEN_STATE_CLOSED);
++	}
++	rw_exit_write(&xnb_lock);
++}
++
++void
++xnb_ifattach(struct xnb_softc *sc)
++{
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++
++	if (sc->sc_ifattached)
++		return;
++	snprintf(ifp->if_xname, IFNAMSIZ, "xnb%u", xnb_nextunit++);
++	ifp->if_softc = sc;
++	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
++	ifp->if_xflags = IFXF_MPSAFE;
++	ifp->if_ioctl = xnb_ioctl;
++	ifp->if_qstart = xnb_qstart;
++	ifp->if_hardmtu = XNB_MTU;
++	/* Like Linux's vif: the frontend owns the MAC, we use FE-FF-FF-FF-FF-FF. */
++	memset(sc->sc_ac.ac_enaddr, 0xff, ETHER_ADDR_LEN);
++	sc->sc_ac.ac_enaddr[0] = 0xfe;
++	if_attach(ifp);
++	ether_ifattach(ifp);
++	sc->sc_ifattached = 1;
++}
++
++int
++xnb_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
++{
++	struct ifreq *ifr = (struct ifreq *)data;
++	int error = 0;
++
++	switch (cmd) {
++	case SIOCSIFADDR:
++		ifp->if_flags |= IFF_UP;
++		/* FALLTHROUGH */
++	case SIOCSIFFLAGS:
++		if (ifp->if_flags & IFF_UP)
++			SET(ifp->if_flags, IFF_RUNNING);
++		else
++			CLR(ifp->if_flags, IFF_RUNNING);
++		break;
++	case SIOCSIFMTU:
++		if (ifr->ifr_mtu < ETHERMIN || ifr->ifr_mtu > XNB_MTU)
++			error = EINVAL;
++		else
++			ifp->if_mtu = ifr->ifr_mtu;
++		break;
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		break;		/* everything is passed to the frontend */
++	default:
++		error = ether_ioctl(ifp, &((struct xnb_softc *)
++		    ifp->if_softc)->sc_ac, cmd, data);
++		break;
++	}
++	if (error == ENETRESET)
++		error = 0;
++	return (error);
++}
++
++void
++xnb_intr(void *arg)
++{
++	struct xnb_softc *sc = arg;
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++
++	if (sc->sc_fatal)
++		return;
++	xnb_txeof(sc);
++	/* New receive buffers may be waiting for queued packets. */
++	if (!ifq_empty(&ifp->if_snd))
++		ifq_start(&ifp->if_snd);
++}
++
++int
++xnb_kpa(vaddr_t va, paddr_t *pa)
++{
++	return (pmap_extract(pmap_kernel(), va, pa) ? 0 : -1);
++}
++
++void
++xnb_txrsp(struct xnb_softc *sc, uint16_t id, int16_t status)
++{
++	union xnb_tx_desc *txd;
++
++	txd = &sc->sc_tx->txr_desc[sc->sc_tx_rsp & XNB_RING_MASK];
++	txd->txd_rsp.txp_id = id;
++	txd->txd_rsp.txp_status = status;
++	sc->sc_tx_rsp++;
++}
++
++void
++xnb_txpush(struct xnb_softc *sc)
++{
++	struct xnb_ring_hdr *h = &sc->sc_tx->txr_hdr;
++	uint32_t old = h->r_rsp_prod, new = sc->sc_tx_rsp;
++
++	membar_producer();
++	h->r_rsp_prod = new;
++	membar_sync();
++	if ((uint32_t)(new - h->r_rsp_event) < (uint32_t)(new - old))
++		xen_intr_signal(sc->sc_xih);
++}
++
++/*
++ * Frontend to network: take transmit requests, copy each packet out of
++ * the frontend's page by grant copy, answer every request.
++ */
++void
++xnb_txeof(struct xnb_softc *sc)
++{
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
++	struct xnb_tx_req req;
++	struct xnb_txpkt *tp;
++	struct gnttab_copy *op;
++	struct mbuf *m;
++	uint32_t prod;
++	paddr_t pa;
++	u_int budget = XNB_TX_BUDGET, npkt, nops, i, k, chunk, done;
++	int ok, more = 0, rv;
++
++	mtx_enter(&sc->sc_txmtx);
++	if (sc->sc_tx == NULL || sc->sc_fatal)
++		goto out;
++
++	for (;;) {
++		prod = sc->sc_tx->txr_hdr.r_req_prod;
++		membar_consumer();
++		if ((uint32_t)(prod - sc->sc_tx_cons) > XNB_RING) {
++			xnb_fatal(sc, "transmit ring index out of range");
++			goto out;
++		}
++		npkt = nops = 0;
++		while (sc->sc_tx_cons != prod && npkt < XNB_TX_BATCH &&
++		    budget > 0) {
++			/* One fetch; only the copy is used. */
++			req = sc->sc_tx->txr_desc[sc->sc_tx_cons &
++			    XNB_RING_MASK].txd_req;
++			sc->sc_tx_cons++;
++			budget--;
++			if (req.txq_flags & (NETTXF_more_data |
++			    NETTXF_extra_info)) {
++				/* Not offered: no scatter-gather, no GSO. */
++				xnb_fatal(sc, "unsupported transmit flags");
++				goto out;
++			}
++			if (req.txq_size < ETHER_HDR_LEN ||
++			    req.txq_size > XNB_MTU + ETHER_HDR_LEN +
++			    ETHER_VLAN_ENCAP_LEN ||
++			    (u_int)req.txq_offset + req.txq_size > PAGE_SIZE) {
++				ifp->if_ierrors++;
++				xnb_txrsp(sc, req.txq_id, NETIF_RSP_ERROR);
++				continue;
++			}
++			m = MCLGETL(NULL, M_DONTWAIT, req.txq_size + ETHER_ALIGN);
++			if (m == NULL) {
++				ifp->if_iqdrops++;
++				xnb_txrsp(sc, req.txq_id, NETIF_RSP_DROPPED);
++				continue;
++			}
++			m->m_data += ETHER_ALIGN;
++			tp = &sc->sc_txpkt[npkt++];
++			tp->tp_m = m;
++			tp->tp_id = req.txq_id;
++			tp->tp_flags = req.txq_flags;
++			tp->tp_size = req.txq_size;
++			tp->tp_op = nops;
++			tp->tp_nops = 0;
++			/* At most two ops: the mbuf may cross a page. */
++			for (done = 0; done < req.txq_size; done += chunk) {
++				vaddr_t va = mtod(m, vaddr_t) + done;
++
++				if (xnb_kpa(va, &pa) != 0 || nops >=
++				    nitems(sc->sc_txops)) {
++					tp->tp_nops = 0;	/* failed */
++					break;
++				}
++				chunk = MIN(req.txq_size - done,
++				    PAGE_SIZE - (pa & PAGE_MASK));
++				op = &sc->sc_txops[nops++];
++				memset(op, 0, sizeof(*op));
++				op->source.u.ref = req.txq_gref;
++				op->source.domid = sc->sc_fedom;
++				op->source.offset = req.txq_offset + done;
++				op->dest.u.gmfn = atop(pa);
++				op->dest.domid = DOMID_SELF;
++				op->dest.offset = pa & PAGE_MASK;
++				op->len = chunk;
++				op->flags = GNTCOPY_source_gref;
++				tp->tp_nops++;
++			}
++		}
++		if (npkt == 0)
++			break;
++		rv = nops > 0 ? xen_hypercall(xen_sc, XC_GNTTAB, 3,
++		    GNTTABOP_copy, sc->sc_txops, nops) : 0;
++		for (i = 0; i < npkt; i++) {
++			tp = &sc->sc_txpkt[i];
++			m = tp->tp_m;
++			ok = (rv == 0 && tp->tp_nops > 0);
++			for (k = 0; ok && k < tp->tp_nops; k++)
++				if (sc->sc_txops[tp->tp_op + k].status !=
++				    GNTST_okay)
++					ok = 0;
++			if (ok) {
++				m->m_len = m->m_pkthdr.len = tp->tp_size;
++				if ((tp->tp_flags & NETTXF_csum_blank) &&
++				    xnb_csum(m) != 0)
++					ok = 0;
++			}
++			if (ok) {
++				ml_enqueue(&ml, m);
++				xnb_txrsp(sc, tp->tp_id, NETIF_RSP_OKAY);
++			} else {
++				m_freem(m);
++				ifp->if_ierrors++;
++				xnb_txrsp(sc, tp->tp_id, NETIF_RSP_ERROR);
++			}
++		}
++		if (budget == 0)
++			break;
++	}
++	xnb_txpush(sc);
++	/* Ask for an event, then look once more (RING_FINAL_CHECK). */
++	sc->sc_tx->txr_hdr.r_req_event = sc->sc_tx_cons + 1;
++	membar_sync();
++	if (sc->sc_tx->txr_hdr.r_req_prod != sc->sc_tx_cons)
++		more = 1;
++ out:
++	mtx_leave(&sc->sc_txmtx);
++	if (!ml_empty(&ml))
++		if_input(ifp, &ml);
++	if (more && !sc->sc_fatal)
++		xen_intr_schedule(sc->sc_xih);
++}
++
++/*
++ * Complete the TCP or UDP checksum of a packet sent with csum_blank.
++ * Anything we cannot parse is dropped rather than passed on unchecked.
++ */
++int
++xnb_csum(struct mbuf *m)
++{
++	struct ether_header *eh;
++	struct ip *ip;
++	struct ip6_hdr *ip6;
++	u_int off = ETHER_HDR_LEN, hlen, plen, proto, csoff;
++	uint16_t sum;
++
++	if (m->m_len < ETHER_HDR_LEN)
++		return (-1);
++	eh = mtod(m, struct ether_header *);
++	switch (ntohs(eh->ether_type)) {
++	case ETHERTYPE_IP:
++		if (m->m_len < off + sizeof(*ip))
++			return (-1);
++		ip = (struct ip *)(mtod(m, caddr_t) + off);
++		hlen = ip->ip_hl << 2;
++		plen = ntohs(ip->ip_len);
++		if (hlen < sizeof(*ip) || plen < hlen ||
++		    off + plen > m->m_pkthdr.len ||
++		    (ip->ip_off & htons(IP_MF | IP_OFFMASK)))
++			return (-1);
++		proto = ip->ip_p;
++		plen -= hlen;
++		break;
++	case ETHERTYPE_IPV6:
++		if (m->m_len < off + sizeof(*ip6))
++			return (-1);
++		ip6 = (struct ip6_hdr *)(mtod(m, caddr_t) + off);
++		hlen = sizeof(*ip6);
++		plen = ntohs(ip6->ip6_plen);
++		if (off + hlen + plen > m->m_pkthdr.len)
++			return (-1);
++		proto = ip6->ip6_nxt;	/* no extension headers */
++		break;
++	default:
++		return (0);
++	}
++	if (proto == IPPROTO_TCP)
++		csoff = off + hlen + offsetof(struct tcphdr, th_sum);
++	else if (proto == IPPROTO_UDP)
++		csoff = off + hlen + offsetof(struct udphdr, uh_sum);
++	else
++		return (-1);
++	if (csoff + sizeof(sum) > m->m_len)
++		return (-1);
++	*(uint16_t *)(mtod(m, caddr_t) + csoff) = 0;
++
++	/* in4_cksum/in6_cksum expect the IP header first. */
++	m->m_data += off;
++	m->m_len -= off;
++	m->m_pkthdr.len -= off;
++	if (ntohs(eh->ether_type) == ETHERTYPE_IP)
++		sum = in4_cksum(m, proto, hlen, plen);
++	else
++		sum = in6_cksum(m, proto, hlen, plen);
++	m->m_data -= off;
++	m->m_len += off;
++	m->m_pkthdr.len += off;
++	if (proto == IPPROTO_UDP && sum == 0)
++		sum = 0xffff;
++	*(uint16_t *)(mtod(m, caddr_t) + csoff) = sum;
++	return (0);
++}
++
++/*
++ * Network to frontend: one receive buffer (one page) per packet, filled by
++ * grant copy.  Packets larger than a page are dropped (no scatter-gather).
++ */
++int
++xnb_rxpkt(struct xnb_softc *sc, struct mbuf *m, struct xnb_rx_req *req)
++{
++	struct gnttab_copy *op;
++	struct mbuf *m0;
++	paddr_t pa;
++	vaddr_t va;
++	u_int nops = 0, done = 0, left, chunk, k;
++	int rv;
++
++	for (m0 = m; m0 != NULL; m0 = m0->m_next) {
++		va = mtod(m0, vaddr_t);
++		for (left = m0->m_len; left > 0; left -= chunk) {
++			if (nops >= XNB_RX_OPS || xnb_kpa(va, &pa) != 0)
++				return (-1);
++			chunk = MIN(left, PAGE_SIZE - (pa & PAGE_MASK));
++			op = &sc->sc_rxops[nops++];
++			memset(op, 0, sizeof(*op));
++			op->source.u.gmfn = atop(pa);
++			op->source.domid = DOMID_SELF;
++			op->source.offset = pa & PAGE_MASK;
++			op->dest.u.ref = req->rxq_gref;
++			op->dest.domid = sc->sc_fedom;
++			op->dest.offset = done;
++			op->len = chunk;
++			op->flags = GNTCOPY_dest_gref;
++			va += chunk;
++			done += chunk;
++		}
++	}
++	if (nops == 0)
++		return (-1);
++	rv = xen_hypercall(xen_sc, XC_GNTTAB, 3, GNTTABOP_copy, sc->sc_rxops,
++	    nops);
++	if (rv != 0)
++		return (-1);
++	for (k = 0; k < nops; k++)
++		if (sc->sc_rxops[k].status != GNTST_okay)
++			return (-1);
++	return (0);
++}
++
++void
++xnb_rxpush(struct xnb_softc *sc)
++{
++	struct xnb_ring_hdr *h = &sc->sc_rx->rxr_hdr;
++	uint32_t old = h->r_rsp_prod, new = sc->sc_rx_rsp;
++
++	if (old == new)
++		return;
++	membar_producer();
++	h->r_rsp_prod = new;
++	membar_sync();
++	if ((uint32_t)(new - h->r_rsp_event) < (uint32_t)(new - old))
++		xen_intr_signal(sc->sc_xih);
++}
++
++void
++xnb_qstart(struct ifqueue *ifq)
++{
++	struct ifnet *ifp = ifq->ifq_if;
++	struct xnb_softc *sc = ifp->if_softc;
++	struct xnb_rx_req req;
++	union xnb_rx_desc *rxd;
++	struct mbuf *m;
++	uint32_t prod;
++	u_int budget = XNB_RX_BUDGET;
++	int len;
++
++	mtx_enter(&sc->sc_rxmtx);
++	if (sc->sc_rx == NULL || sc->sc_fatal) {
++		mtx_leave(&sc->sc_rxmtx);
++		ifq_purge(ifq);
++		return;
++	}
++	while (budget-- > 0) {
++		prod = sc->sc_rx->rxr_hdr.r_req_prod;
++		membar_consumer();
++		if ((uint32_t)(prod - sc->sc_rx_cons) > XNB_RING) {
++			xnb_fatal(sc, "receive ring index out of range");
++			break;
++		}
++		if (sc->sc_rx_cons == prod) {
++			/* No buffers: ask to hear about new ones, look again. */
++			sc->sc_rx->rxr_hdr.r_req_event = sc->sc_rx_cons + 1;
++			membar_sync();
++			if (sc->sc_rx->rxr_hdr.r_req_prod == sc->sc_rx_cons)
++				break;
++			continue;
++		}
++		if ((m = ifq_dequeue(ifq)) == NULL)
++			break;
++		len = m->m_pkthdr.len;
++		if (len > PAGE_SIZE || len < ETHER_HDR_LEN) {
++			m_freem(m);
++			ifp->if_oerrors++;
++			continue;
++		}
++#if NBPFILTER > 0
++		if (ifp->if_bpf)
++			bpf_mtap_ether(ifp->if_bpf, m, BPF_DIRECTION_OUT);
++#endif
++		req = sc->sc_rx->rxr_desc[sc->sc_rx_cons &
++		    XNB_RING_MASK].rxd_req;
++		sc->sc_rx_cons++;
++		rxd = &sc->sc_rx->rxr_desc[sc->sc_rx_rsp & XNB_RING_MASK];
++		if (xnb_rxpkt(sc, m, &req) == 0) {
++			rxd->rxd_rsp.rxp_id = req.rxq_id;
++			rxd->rxd_rsp.rxp_offset = 0;
++			rxd->rxd_rsp.rxp_flags = 0;
++			rxd->rxd_rsp.rxp_status = len;
++			ifp->if_opackets++;
++		} else {
++			rxd->rxd_rsp.rxp_id = req.rxq_id;
++			rxd->rxd_rsp.rxp_offset = 0;
++			rxd->rxd_rsp.rxp_flags = 0;
++			rxd->rxd_rsp.rxp_status = NETIF_RSP_ERROR;
++			ifp->if_oerrors++;
++		}
++		sc->sc_rx_rsp++;
++		m_freem(m);
++	}
++	xnb_rxpush(sc);
++	mtx_leave(&sc->sc_rxmtx);
++}
+diff --git a/sys/dev/pv/xengnt.c b/sys/dev/pv/xengnt.c
+index f05635f..695226f 100644
+--- a/sys/dev/pv/xengnt.c
++++ b/sys/dev/pv/xengnt.c
+@@ -664,6 +664,44 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
+ 	return (xengnt_install(go, p, &ga->ga_addr));
+ }
+ 
++/*
++ * Map one page granted by domid into the kernel (backend rings).  The page
++ * goes through the same map path as userland mappings: a hole is made and
++ * the grant mapped into it, so teardown can repopulate the hole and a page
++ * that cannot be unmapped is never reused.
++ */
++struct xengnt_obj *
++xengnt_kmap(domid_t domid, grant_ref_t ref, int ro, vaddr_t *va)
++{
++	struct xengnt_obj *go;
++
++	if (domid >= DOMID_SELF)
++		return (NULL);
++	if (xengnt_reserve(&xengnt_nmap, 1) != 0)
++		return (NULL);
++	go = xengnt_obj_alloc(XENGNT_KIND_MAP, 1, domid, ro ? XENGNT_F_RO : 0,
++	    XENGNT_NONOTIFY, XENGNT_NONOTIFY);
++	go->go_refs[0] = ref;
++	if (xengnt_pages_alloc(go, 0) != 0) {
++		xengnt_unreserve(&xengnt_nmap, 1);
++		xengnt_obj_free(go);
++		return (NULL);
++	}
++	if (xengnt_do_map(go) != 0) {
++		xengnt_teardown(go);
++		return (NULL);
++	}
++	*va = PMAP_DIRECT_MAP(VM_PAGE_TO_PHYS(go->go_pages[0]));
++	return (go);
++}
++
++void
++xengnt_kunmap(struct xengnt_obj *go)
++{
++	if (go != NULL)
++		xengnt_teardown(go);
++}
++
+ int
+ xengnt_ioctl(u_long cmd, caddr_t data, struct proc *p)
+ {
+diff --git a/sys/dev/pv/xenreg.h b/sys/dev/pv/xenreg.h
+index 68a53f0..e9bebc2 100644
+--- a/sys/dev/pv/xenreg.h
++++ b/sys/dev/pv/xenreg.h
+@@ -696,6 +696,34 @@ struct gnttab_get_version {
+ 
+ #define GNTTABOP_map_grant_ref			0
+ #define GNTTABOP_unmap_grant_ref		1
++#define GNTTABOP_copy				5
++
++#define GNTCOPY_source_gref			(1<<0)
++#define GNTCOPY_dest_gref			(1<<1)
++
++/*
++ * GNTTABOP_copy: hypervisor-based copy between a local frame and a granted
++ * frame (or two granted frames).  A frame is a grant reference when the
++ * matching GNTCOPY_*_gref flag is set, else a local guest frame number.
++ */
++struct gnttab_copy_ptr {
++	union {
++		grant_ref_t ref;
++		xen_pfn_t gmfn;
++	} u;
++	domid_t domid;
++	uint16_t offset;
++};
++
++struct gnttab_copy {
++	/* IN parameters. */
++	struct gnttab_copy_ptr source;
++	struct gnttab_copy_ptr dest;
++	uint16_t len;
++	uint16_t flags;		/* GNTCOPY_* */
++	/* OUT parameters. */
++	int16_t status;
++};
+ 
+ #define GNTMAP_device_map			(1<<0)
+ #define GNTMAP_host_map				(1<<1)
+diff --git a/sys/dev/pv/xenstore.c b/sys/dev/pv/xenstore.c
+index 9cac759..0d5025f 100644
+--- a/sys/dev/pv/xenstore.c
++++ b/sys/dev/pv/xenstore.c
+@@ -141,6 +141,7 @@ struct xs_watch {
+ 	TAILQ_ENTRY(xs_watch)	 xsw_entry;
+ 	uint8_t			 xsw_token[XSW_TOKLEN];
+ 	struct task		*xsw_task;
++	char			 xsw_key[256];
+ };
+ 
+ /*
+@@ -843,6 +844,50 @@ xs_cmd(struct xs_transaction *xst, int cmd, const char *path,
+ 	return (error);
+ }
+ 
++/*
++ * Remove the watch set up with this task.  Drivers whose devices come and
++ * go (backends) need it: xenstored limits watches per domain.
++ */
++int	xs_raw_common(struct xs_transaction *, uint32_t, void *, uint32_t,
++	    void *, uint32_t *, uint32_t *);
++int	xs_kunwatch_raw(struct xs_transaction *, void *, uint32_t, void *,
++	    uint32_t *, uint32_t *);
++
++int
++xs_unwatch(void *xsc, struct task *task)
++{
++	struct xen_softc *sc = xsc;
++	struct xs_softc *xs = sc->sc_xs;
++	struct xs_transaction xst;
++	struct xs_watch *xsw;
++	uint8_t req[256 + XSW_TOKLEN + 2], rep[64];
++	uint32_t replen, reptype;
++	int klen, tlen, error;
++
++	mtx_enter(&xs->xs_watchlck);
++	TAILQ_FOREACH(xsw, &xs->xs_watches, xsw_entry)
++		if (xsw->xsw_task == task)
++			break;
++	if (xsw != NULL)
++		TAILQ_REMOVE(&xs->xs_watches, xsw, xsw_entry);
++	mtx_leave(&xs->xs_watchlck);
++	if (xsw == NULL)
++		return (ENOENT);
++
++	klen = strlen(xsw->xsw_key) + 1;
++	tlen = strlen(xsw->xsw_token) + 1;
++	memcpy(req, xsw->xsw_key, klen);
++	memcpy(req + klen, xsw->xsw_token, tlen);
++	memset(&xst, 0, sizeof(xst));
++	xst.xst_cookie = xs;
++	replen = sizeof(rep);
++	error = xs_kunwatch_raw(&xst, req, klen + tlen, rep, &replen,
++	    &reptype);
++	task_del(xs->xs_watchtq, task);
++	free(xsw, M_DEVBUF, sizeof(*xsw));
++	return (error);
++}
++
+ int
+ xs_watch(void *xsc, const char *path, const char *property, struct task *task,
+     void (*cb)(void *), void *arg)
+@@ -873,6 +918,8 @@ xs_watch(void *xsc, const char *path, const char *property, struct task *task,
+ 		ret = snprintf(key, sizeof(key), "%s/%s", path, property);
+ 	else
+ 		ret = snprintf(key, sizeof(key), "%s", property);
++	if (ret != -1 && ret < sizeof(key))
++		strlcpy(xsw->xsw_key, key, sizeof(xsw->xsw_key));
+ 	if (ret == -1 || ret >= sizeof(key)) {
+ 		free(xsw, M_DEVBUF, sizeof(*xsw));
+ 		return (EINVAL);
+@@ -1167,15 +1214,19 @@ xs_kvop(void *xsc, int op, char *key, char *value, size_t valuelen)
+  */
+ void	(*xs_raw_event)(const char *, u_int);
+ 
++
+ int
+-xs_raw(struct xs_transaction *xst, uint32_t type, void *req, uint32_t reqlen,
++xs_kunwatch_raw(struct xs_transaction *xst, void *req, uint32_t reqlen,
+     void *rep, uint32_t *replen, uint32_t *reptype)
+ {
+-	struct xs_softc *xs = xst->xst_cookie;
+-	struct xs_msg *xsm;
+-	struct iovec ov;
+-	uint32_t len;
++	return (xs_raw_common(xst, XS_UNWATCH, req, reqlen, rep, replen,
++	    reptype));
++}
+ 
++int
++xs_raw(struct xs_transaction *xst, uint32_t type, void *req, uint32_t reqlen,
++    void *rep, uint32_t *replen, uint32_t *reptype)
++{
+ 	if (type >= XS_MAX || type == XS_EVENT || reqlen > XS_MAX_PAYLOAD)
+ 		return (EINVAL);
+ 	if (type == XS_WATCH || type == XS_UNWATCH) {
+@@ -1190,6 +1241,17 @@ xs_raw(struct xs_transaction *xst, uint32_t type, void *req, uint32_t reqlen,
+ 		    p[reqlen - 1] != '\0')
+ 			return (EINVAL);
+ 	}
++	return (xs_raw_common(xst, type, req, reqlen, rep, replen, reptype));
++}
++
++int
++xs_raw_common(struct xs_transaction *xst, uint32_t type, void *req,
++    uint32_t reqlen, void *rep, uint32_t *replen, uint32_t *reptype)
++{
++	struct xs_softc *xs = xst->xst_cookie;
++	struct xs_msg *xsm;
++	struct iovec ov;
++	uint32_t len;
+ 
+ 	xsm = xs_get_msg(xs, 1);
+ 	if (xs_get_buf(xst, xsm, XS_MAX_PAYLOAD)) {
+diff --git a/sys/dev/pv/xenvar.h b/sys/dev/pv/xenvar.h
+index 27b0a60..18cef90 100644
+--- a/sys/dev/pv/xenvar.h
++++ b/sys/dev/pv/xenvar.h
+@@ -145,6 +145,12 @@ void	xen_grant_table_enter(struct xen_softc *, grant_ref_t, paddr_t,
+ 	    int, int);
+ int	xen_grant_table_tryremove(struct xen_softc *, grant_ref_t);
+ 
++/* xengnt.c: map one page granted by another domain into the kernel. */
++struct xengnt_obj;
++struct xengnt_obj *
++	xengnt_kmap(domid_t, grant_ref_t, int, vaddr_t *);
++void	xengnt_kunmap(struct xengnt_obj *);
++
+ /*
+  *  Interrupts
+  */
+@@ -200,6 +206,7 @@ int	xs_raw(struct xs_transaction *, uint32_t, void *, uint32_t, void *,
+ /* Watches owned by /dev/xen/xenstore users carry tokens in this namespace. */
+ #define XS_RAW_TOKPFX		"xendev/"
+ extern void (*xs_raw_event)(const char *, u_int);
++int	xs_unwatch(void *, struct task *);
+ int	xs_watch(void *, const char *, const char *, struct task *,
+ 	    void (*)(void *), void *);
+ int	xs_getnum(void *, const char *, const char *, unsigned long long *);

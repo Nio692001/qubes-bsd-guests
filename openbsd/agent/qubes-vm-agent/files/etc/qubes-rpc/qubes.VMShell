@@ -1,0 +1,6 @@
+#!/bin/sh
+# qubes.VMShell (LAB): ksh reading the commands on stdin (as the images' base copy). 0.1.6.5: drop-ins in
+# /etc/qubes/vmshell.d first (/usr/local/libexec/qubes/qubes-vmshell-hook; QUBES_VMSHELL_USER is the calling user).
+QUBES_VMSHELL_USER=$(id -un); export QUBES_VMSHELL_USER
+. /usr/local/libexec/qubes/qubes-vmshell-hook
+exec /bin/ksh

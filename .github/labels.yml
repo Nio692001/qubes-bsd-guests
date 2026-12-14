@@ -1,0 +1,22 @@
+# Apply with a label-sync tool or by hand. Colours are hex without '#'.
+- {name: "guest:openbsd",  color: "fbca04", description: "OpenBSD guest"}
+- {name: "area:boot",      color: "c5def5", description: "Boot, virt mode, kernels"}
+- {name: "area:qrexec",    color: "c5def5", description: "qrexec, qvm-run, services"}
+- {name: "area:gui",       color: "c5def5", description: "GUI agent, windows, clipboard"}
+- {name: "area:audio",     color: "c5def5", description: "Audio"}
+- {name: "area:net",       color: "c5def5", description: "Networking, IPv6, firewall, net qubes"}
+- {name: "area:update",    color: "c5def5", description: "Updates and package repos"}
+- {name: "area:devices",   color: "c5def5", description: "USB, PCI passthrough, block devices"}
+- {name: "area:template",  color: "c5def5", description: "Templates, install, qvm-template"}
+- {name: "area:salt",      color: "c5def5", description: "Salt states"}
+- {name: "area:docs",      color: "c5def5", description: "Documentation"}
+- {name: "type:bug",         color: "d73a4a", description: "Something broken"}
+- {name: "type:test-report", color: "0e8a16", description: "A tester's report"}
+- {name: "type:parity-gap",  color: "1d76db", description: "Works on Linux, missing here"}
+- {name: "upstream",         color: "006b75", description: "Belongs in OpenBSD or Qubes OS upstream"}
+- {name: "status:triage",    color: "ededed", description: "Not looked at yet"}
+- {name: "status:needs-info",color: "ededed", description: "Waiting on the reporter"}
+- {name: "status:confirmed", color: "ededed", description: "Reproduced"}
+- {name: "status:upstream-filed", color: "ededed", description: "Reported upstream; see docs/upstream.md"}
+- {name: "status:fixed-next",color: "ededed", description: "Fixed in the next release"}
+- {name: "good first test",  color: "7057ff", description: "Easy for a new tester to check"}

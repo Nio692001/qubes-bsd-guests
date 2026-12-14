@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:59:30 -0800
+Subject: [PATCH 29/33] xnf: close down with the backend, free the rings only
+ after it closed
+
+Upstream-Status: Pending [lab]
+
+xnf(4) watches the backend state, answers Closing with Closed (the close handshake it never did), and frees its rings only after the backend was seen Closed (as xbf's keep path, 0023), so a netvm removed from a running OpenBSD qube lets go cleanly. Shown: 24/24 (PVH) and 20/20 (HVM) removals on the test bench, 3/3 on the test machine (2026-12-06).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/if_xnf.c | 116 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 111 insertions(+), 5 deletions(-)
+
+diff --git a/sys/dev/pv/if_xnf.c b/sys/dev/pv/if_xnf.c
+index 096402d..734f53e 100644
+--- a/sys/dev/pv/if_xnf.c
++++ b/sys/dev/pv/if_xnf.c
+@@ -189,11 +189,20 @@ struct xnf_softc {
+ 	uint32_t		 sc_tx_next;		  /* next buffer */
+ 	volatile unsigned int	 sc_tx_avail;
+ 	struct xnf_tx_buf	 sc_tx_buf[XNF_TX_DESC];
++
++	/* Watch on the backend's state, to close down with it (t20) */
++	struct task		 sc_betask;
++	int			 sc_bewatch;
++	int			 sc_beclosed;	/* backend seen Closed */
++	int			 sc_closing;	/* we answered Closing */
+ };
+ 
+ int	xnf_match(struct device *, void *, void *);
+ void	xnf_attach(struct device *, struct device *, void *);
+ int	xnf_detach(struct device *, int);
++void	xnf_backend_changed(void *);
++int	xnf_backend_closed(struct xnf_softc *);
++void	xnf_stop_keep(struct xnf_softc *);
+ int	xnf_lladdr(struct xnf_softc *);
+ int	xnf_ioctl(struct ifnet *, u_long, caddr_t);
+ int	xnf_media_change(struct ifnet *);
+@@ -314,6 +323,18 @@ xnf_attach(struct device *parent, struct device *self, void *aux)
+ 	if_attach(ifp);
+ 	ether_ifattach(ifp);
+ 
++	/*
++	 * Follow the backend's state: when it starts closing, the interface
++	 * is being taken away (the netvm was removed), and the toolstack
++	 * waits for us to answer Closed before it removes the device (t20).
++	 */
++	if (xs_watch(sc->sc_parent, sc->sc_backend, "state", &sc->sc_betask,
++	    xnf_backend_changed, sc) == 0)
++		sc->sc_bewatch = 1;
++	else
++		printf("%s: can't watch the backend state\n",
++		    sc->sc_dev.dv_xname);
++
+ 	/* Kick out emulated em's and re's */
+ 	xen_unplug_emulated(parent, XEN_UNPLUG_NIC);
+ }
+@@ -323,18 +344,39 @@ xnf_detach(struct device *self, int flags)
+ {
+ 	struct xnf_softc *sc = (struct xnf_softc *)self;
+ 	struct ifnet *ifp = &sc->sc_ac.ac_if;
++	int closed;
+ 
+-	xnf_stop(sc);
++	if (sc->sc_bewatch) {
++		xs_unwatch(sc->sc_parent, &sc->sc_betask);
++		sc->sc_bewatch = 0;
++	}
++	closed = sc->sc_beclosed || xnf_backend_closed(sc);
++	sc->sc_closing = 1;
++
++	if (closed)
++		xnf_stop(sc);
++	else
++		xnf_stop_keep(sc);
+ 
+ 	ether_ifdetach(ifp);
+ 	if_detach(ifp);
+ 
+ 	xen_intr_disestablish(sc->sc_xih);
+ 
+-	if (sc->sc_tx_ring)
+-		xnf_tx_ring_destroy(sc);
+-	if (sc->sc_rx_ring)
+-		xnf_rx_ring_destroy(sc);
++	/*
++	 * Free the rings and buffers only once the backend was seen Closed:
++	 * until then it may still map them, and removing a grant dom0 still
++	 * holds panics in xen_grant_table_remove (as for xbf, t14).  A device
++	 * removed by force leaks its rings and receive buffers.
++	 */
++	if (closed) {
++		if (sc->sc_tx_ring)
++			xnf_tx_ring_destroy(sc);
++		if (sc->sc_rx_ring)
++			xnf_rx_ring_destroy(sc);
++	} else
++		printf("%s: backend did not close, keeping the rings\n",
++		    sc->sc_dev.dv_xname);
+ 
+ 	return (0);
+ }
+@@ -442,6 +484,9 @@ xnf_init(struct xnf_softc *sc)
+ {
+ 	struct ifnet *ifp = &sc->sc_ac.ac_if;
+ 
++	if (sc->sc_closing)
++		return;
++
+ 	xnf_stop(sc);
+ 
+ 	xnf_iff(sc);
+@@ -480,6 +525,67 @@ xnf_stop(struct xnf_softc *sc)
+ 		xnf_rx_ring_drain(sc);
+ }
+ 
++/* Quiesce without touching the rings: the backend may still map them. */
++void
++xnf_stop_keep(struct xnf_softc *sc)
++{
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++
++	ifp->if_flags &= ~IFF_RUNNING;
++	xen_intr_mask(sc->sc_xih);
++	ifp->if_timer = 0;
++	ifq_barrier(&ifp->if_snd);
++	xen_intr_barrier(sc->sc_xih);
++	ifq_clr_oactive(&ifp->if_snd);
++}
++
++int
++xnf_backend_closed(struct xnf_softc *sc)
++{
++	char state[16];
++
++	if (xs_getprop(sc->sc_parent, sc->sc_backend, "state", state,
++	    sizeof(state)))
++		return (0);
++	return (strcmp(state, XEN_STATE_CLOSED) == 0);
++}
++
++/*
++ * The backend's state changed.  When it goes Closing (or straight to
++ * Closed) stop the interface and answer Closed; the backend then unmaps
++ * our rings and the toolstack removes the device, which detaches us from
++ * xen_hotplug.  Runs in the xenwatch task queue, like xen_hotplug and so
++ * xnf_detach: the two never overlap.
++ */
++void
++xnf_backend_changed(void *arg)
++{
++	struct xnf_softc *sc = arg;
++	struct ifnet *ifp = &sc->sc_ac.ac_if;
++	char state[16];
++
++	if (xs_getprop(sc->sc_parent, sc->sc_backend, "state", state,
++	    sizeof(state)))
++		return;
++	if (strcmp(state, XEN_STATE_CLOSED) == 0)
++		sc->sc_beclosed = 1;
++	if (sc->sc_closing)
++		return;
++	if (strcmp(state, XEN_STATE_CLOSING) && strcmp(state, XEN_STATE_CLOSED))
++		return;
++
++	NET_LOCK();
++	sc->sc_closing = 1;
++	if (ifp->if_flags & IFF_RUNNING)
++		xnf_stop(sc);
++	NET_UNLOCK();
++
++	if (xs_setprop(sc->sc_parent, sc->sc_node, "state", XEN_STATE_CLOSED,
++	    strlen(XEN_STATE_CLOSED)))
++		printf("%s: failed to set state to CLOSED\n",
++		    sc->sc_dev.dv_xname);
++}
++
+ void
+ xnf_start(struct ifqueue *ifq)
+ {

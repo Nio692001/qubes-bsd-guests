@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 08/33] amd64/xen: power off with SCHEDOP_shutdown when there
+ is no I/O APIC
+
+Upstream-Status: Inappropriate [lab]
+
+panic: acpi S5 transition did not happen at power-off under PVH.
+
+PVH step 7 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/arch/amd64/amd64/machdep.c | 21 +++++++++++++++++++++
+ sys/dev/pv/xen.c               | 19 +++++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/sys/arch/amd64/amd64/machdep.c b/sys/arch/amd64/amd64/machdep.c
+index 95ffefa..a64eaa2 100644
+--- a/sys/arch/amd64/amd64/machdep.c
++++ b/sys/arch/amd64/amd64/machdep.c
+@@ -130,6 +130,7 @@ extern int db_console;
+ #endif
+ 
+ #include "efi.h"
++#include "xen.h"
+ #if NEFI > 0
+ #include <dev/efi/efi.h>
+ #endif
+@@ -957,6 +958,17 @@ haltsys:
+ 	x86_broadcast_ipi(X86_IPI_HALT);
+ #endif
+ 
++#if NXEN > 0 && !defined(SMALL_KERNEL)
++	{
++		extern int nioapics;
++		int xen_shutdown(int);
++
++		/* Lab: a Xen PVH guest has no I/O APIC and no ACPI PM. */
++		if (nioapics == 0)
++			xen_shutdown((howto & RB_HALT) != 0 ? 0 : 1);
++	}
++#endif
++
+ 	if ((howto & RB_HALT) != 0) {
+ #if NACPI > 0 && !defined(SMALL_KERNEL)
+ 		extern int acpi_enabled;
+@@ -977,6 +989,15 @@ haltsys:
+ 
+ doreset:
+ 	printf("rebooting...\n");
++#if NXEN > 0 && !defined(SMALL_KERNEL)
++	{
++		extern int nioapics;
++		int xen_shutdown(int);
++
++		if (nioapics == 0)
++			xen_shutdown(1);
++	}
++#endif
+ 	if (cpureset_delay > 0)
+ 		delay(cpureset_delay * 1000);
+ 	cpu_reset();
+diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
+index 2c47983..449a4df 100644
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -215,6 +215,25 @@ xen_deferred(struct device *self)
+ 		    sc->sc_dev.dv_xname);
+ }
+ 
++#define XC_SCHEDOP		29	/* __HYPERVISOR_sched_op */
++#define SCHEDOP_shutdown	2
++
++/*
++ * Lab: power off (reason 0) or reboot (reason 1) through Xen, for guests
++ * without ACPI power management or reset hardware (a PVH domain).
++ */
++int
++xen_shutdown(int reason)
++{
++	struct xen_softc *sc = xen_sc;
++	struct { uint32_t reason; } ss;
++
++	if (sc == NULL)
++		return (-1);
++	ss.reason = reason;
++	return (xen_hypercall(sc, XC_SCHEDOP, 2, SCHEDOP_shutdown, &ss));
++}
++
+ void
+ xen_control(void *arg)
+ {

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 02:13:28 -0800
+Subject: [PATCH 2/2] client: compute the sockaddr_un length portably
+
+connect_to_daemon() passed strlen(sun_path) + sizeof(sun_family) as the
+address length. That equals the offset of sun_path only where sun_family
+is the first and only field before it, as on Linux. On the BSDs a
+one-byte sun_len comes first and sun_family is one byte, so the length
+came out one short and the client connected to the socket path without
+its last character (ENOENT).
+
+Use offsetof(struct sockaddr_un, sun_path) + strlen(sun_path), which is
+the same value on Linux.
+
+Assisted-by: Claude (Anthropic)
+---
+ client/qdb-client.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/client/qdb-client.c b/client/qdb-client.c
+index 1406c83..356475d 100644
+--- a/client/qdb-client.c
++++ b/client/qdb-client.c
+@@ -1,5 +1,6 @@
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <stddef.h>
+ #include <string.h>
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -120,7 +121,7 @@ static int connect_to_daemon(struct qdb_handle *qh) {
+         snprintf(remote.sun_path, sizeof(remote.sun_path), QDB_DAEMON_LOCAL_RW_PATH);
+     }
+ 
+-    len = strlen(remote.sun_path) + sizeof(remote.sun_family);
++    len = offsetof(struct sockaddr_un, sun_path) + strlen(remote.sun_path);
+     if (connect(fd, (struct sockaddr *) &remote, len) != -1) {
+         goto success;
+     }
+@@ -142,7 +143,7 @@ static int connect_to_daemon(struct qdb_handle *qh) {
+         snprintf(remote.sun_path, sizeof(remote.sun_path), QDB_DAEMON_LOCAL_RO_PATH);
+     }
+ 
+-    len = strlen(remote.sun_path) + sizeof(remote.sun_family);
++    len = offsetof(struct sockaddr_un, sun_path) + strlen(remote.sun_path);
+     if (connect(fd, (struct sockaddr *) &remote, len) != -1) {
+         goto success;
+     }
+-- 
+2.43.0
+

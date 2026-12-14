@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 02:53:19 -0800
+Subject: [PATCH 28/33] xen: a removed device subtree counts as empty
+
+Upstream-Status: Pending [lab]
+
+When the toolstack removes the last device of a type, the device/<type> subtree is gone and XS_LIST returns ENOENT; treat it as empty so the devices are detached instead of returning early (2026-12-05).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xen.c | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
+index f424c9a..244a6eb 100644
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -1574,10 +1574,19 @@ xen_hotplug(void *arg)
+ 	xst.xst_cookie = sc->sc_xs;
+ 
+ 	snprintf(path, sizeof(path), "device/%s", xdl->dl_node);
+-	if ((error = xs_cmd(&xst, XS_LIST, path, &iovp, &iov_cnt)) != 0)
+-		return;
++	if ((error = xs_cmd(&xst, XS_LIST, path, &iovp, &iov_cnt)) != 0) {
++		/*
++		 * The subtree is gone once the toolstack removed its last
++		 * device: treat it as empty, so the devices are detached
++		 * (see 0027).
++		 */
++		if (error != ENOENT)
++			return;
++		iovp = NULL;
++		iov_cnt = 0;
++	}
+ 
+-	seen = malloc(iov_cnt, M_TEMP, M_ZERO | M_WAITOK);
++	seen = iov_cnt ? malloc(iov_cnt, M_TEMP, M_ZERO | M_WAITOK) : NULL;
+ 
+ 	/* Detect all removed and kept devices */
+ 	LIST_FOREACH_SAFE(xdv, &xdl->dl_devs, dv_entry, xvdn) {
+@@ -1614,7 +1623,8 @@ xen_hotplug(void *arg)
+ 		}
+ 	}
+ 
+-	free(seen, M_TEMP, iov_cnt);
++	if (seen != NULL)
++		free(seen, M_TEMP, iov_cnt);
+ 
+ 	xs_resfree(&xst, iovp, iov_cnt);
+ }

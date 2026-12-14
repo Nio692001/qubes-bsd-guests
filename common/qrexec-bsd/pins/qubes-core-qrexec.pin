@@ -1,0 +1,7 @@
+kind: git
+upstream: https://github.com/QubesOS/qubes-core-qrexec
+commit: 662cbf08f7433633470d34b5cd05676b035c609f
+tag: mm_662cbf08 (signed tag)
+signer: 0064428F455451B3EBE78A7F063938BA42CFA724 (Marek Marczykowski-Gorecki), certified by the Qubes Master Signing Key 427F11FD0FAA4B080123F01CDDFA1A3E36879494 (qubes-secpack)
+archive: git archive of the commit, qrexec-662cbf0.tar.gz, sha256 aebb8088bbc70effd5a5d311f65cc2498d214172bcffa6286ab7741a1cb1e790
+verified: 2026-11-21 (git verify-tag against a GNUPGHOME holding the qubes-secpack chain)

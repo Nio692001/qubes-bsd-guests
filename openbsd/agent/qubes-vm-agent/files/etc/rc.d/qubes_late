@@ -1,0 +1,30 @@
+#!/bin/ksh
+# qubes_late (LAB, 2026-12-11; qubes-vm-agent 0.1.6): starts the Qubes services that need qubesdb ONLY after
+# qubesdb answers. /etc/rc starts pkg_scripts (rc.d daemons enabled with rcctl) BEFORE it runs /etc/rc.local, and
+# rc.local is where the image starts qubesdb and the qrexec agent; so a daemon that needs qubesdb must not be in
+# pkg_scripts itself. This one is: it starts a small waiter in the background and returns at once.
+# The services: this script's flags, e.g.  rcctl set qubes_late flags "qubes_update_check qubes_audio"
+# (each started with /etc/rc.d/<name> -f start once /usr/local/bin/qubesdb-read /name answers, 180 s at most).
+# 0.1.6.4: a one-shot. The waiter exits once it has started the services, so the plain process check made
+# 'rcctl ls failed' list qubes_late on every running qube. Now 'check' is ok while the waiter runs OR after it has
+# finished this boot (marker /var/run/qubes/qubes-late.done, written by the waiter; /var/run is cleared at boot);
+# stop ends a waiter still running and removes the marker.
+daemon="/usr/local/libexec/qubes/qubes-late-start"
+. /etc/rc.d/rc.subr
+pexp="/bin/sh ${daemon}.*"
+_done=/var/run/qubes/qubes-late.done
+rc_bg=YES
+rc_reload=NO
+rc_start() {
+	rm -f ${_done}
+	rc_exec "/bin/sh ${daemon} ${daemon_flags} >> /var/log/qubes/qubes-late.log 2>&1"
+}
+rc_check() {	# 0.1.6.9 (r18 L6): root's processes only (-U 0), a user's look-alike neither counts nor is killed
+	pgrep -U 0 -T "${daemon_rtable}" -q -xf "${pexp}" || [ -e ${_done} ]
+}
+rc_stop() {
+	pkill -U 0 -T "${daemon_rtable}" -xf "${pexp}"
+	rm -f ${_done}
+	return 0
+}
+rc_cmd $1

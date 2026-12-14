@@ -1,0 +1,30 @@
+#!/bin/sh
+# qubes-readvertise [WAIT] (LAB, 2026-12-12; OpenBSD 0.1.6.7): tell dom0 what this qube offers
+# again, without anyone running qubes.PostInstall by hand (after an agent upgrade, a qube's new
+# qubes.USBAttach/USBDetach stayed unknown to dom0 until PostInstall was run). Waits up to WAIT seconds (default 120)
+# for the qrexec agent and qubesdb, then runs /etc/qubes-rpc/qubes.PostInstall (post-install.d/*.sh in order; the last
+# one commits with qubes.FeaturesRequest). Run in the background by the package's post-install (install, upgrade) and
+# once per boot (qubes-late-start, after qubesdb). Logs to
+# /var/log/qubes/qubes-readvertise.log: "features committed" or why not. Running it twice is harmless (the same features again).
+# Test hooks (0.1.6.8, r18): honoured ONLY when QUBES_TEST_ROOT names a directory holding the flag file
+# .qubes-test-hooks (made by the builder tests, never shipped): QUBES_RA_LOG, QUBES_RA_P (for bin/qubesdb-read),
+# QUBES_RA_POSTINSTALL, QUBES_RA_AGENT (an executable that exits 0 when the agent is up). Nothing is evaluated.
+W=${1:-120}; L=/var/log/qubes/qubes-readvertise.log; P=/usr/local; PI=/etc/qubes-rpc/qubes.PostInstall; AG=
+case "$W" in ''|*[!0-9]*) W=120 ;; esac
+if [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ]; then
+	L=${QUBES_RA_LOG:-$L}; P=${QUBES_RA_P:-$P}; PI=${QUBES_RA_POSTINSTALL:-$PI}; AG=${QUBES_RA_AGENT:-}
+fi
+agent_up() { if [ -n "$AG" ]; then "$AG"; else pgrep -U 0 -x qrexec-agent; fi; }
+mkdir -p "${L%/*}"
+exec >> $L 2>&1
+i=0
+while [ $i -lt $W ]; do
+	agent_up >/dev/null 2>&1 && timeout 3 $P/bin/qubesdb-read /name >/dev/null 2>&1 && break
+	sleep 2; i=$((i + 2))
+done
+[ $i -lt $W ] || { echo "$(date '+%F %T') qrexec agent or qubesdb not up after $W s: not advertised"; exit 1; }
+if timeout 120 /bin/sh "$PI"; then
+	echo "$(date '+%F %T') features committed (qubes.PostInstall after $i s)"
+else
+	echo "$(date '+%F %T') qubes.PostInstall failed (rc $?): not committed"; exit 1
+fi

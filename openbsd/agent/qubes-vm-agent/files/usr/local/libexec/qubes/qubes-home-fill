@@ -1,0 +1,18 @@
+#!/bin/sh
+# qubes-home-fill (LAB, 2026-12-12; qubes-vm-agent 0.1.6.5): a user's home missing from /rw/home is copied in from
+# /home.tmpl (the template's homes, where /home is a link to /rw/home: the layout of the BSD thread's templates and of
+# the GUI thread's gui10c). For a /rw made before that layout (its first format had no /home.tmpl to copy), so an app
+# qube's home is kept on its private disk. An existing /rw/home/<user> is never touched. Does nothing unless /rw is
+# mounted (qubes-rw-setup, from rc.local) and /home.tmpl exists. Run by rc.d qubes_late's waiter once qubesdb answers,
+# i.e. after rc.local. (Same step as gui10c's rc.local line; that line, run twice, changes nothing.)
+# QUBES_RW_TEST=1: skip the mount check (builder test).
+RW=/rw
+t=0; [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && t=${QUBES_RW_TEST:-0}   # r18 A2: test hook only with the flag
+[ "$t" = 1 ] || mount | grep -q " on $RW " || exit 0
+[ -d /home.tmpl ] || exit 0
+for h in /home.tmpl/*; do
+	[ -d "$h" ] || continue
+	[ -e "$RW/home/${h##*/}" ] && continue
+	mkdir -p $RW/home && cp -Rp "$h" $RW/home/ && echo "$(date) qubes-home-fill: ${h##*/} copied from /home.tmpl to $RW/home"
+done
+exit 0

@@ -1,0 +1,4 @@
+# Applies on top of series/qubes-core-qrexec 0001-0007,
+# on qubes-core-qrexec 662cbf08 (pins/qubes-core-qrexec.pin). OpenBSD needs only this one:
+0008-agent-run-services-as-the-target-user-without-PAM-fi.patch
+# Checked 2026-11-25: 662cbf08 + 0001-0007 + 0008 (git am) equals the tree the OpenBSD agents are built from.

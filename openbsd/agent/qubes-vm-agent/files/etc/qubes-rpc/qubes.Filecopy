@@ -1,0 +1,3 @@
+#!/bin/sh
+# qubes.Filecopy for OpenBSD Qubes guests: receive files into ~/QubesIncoming/<source>.
+exec /usr/local/libexec/qubes/qfile-unpacker

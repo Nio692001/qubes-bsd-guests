@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:24:00 -0800
+Subject: [PATCH 32/33] xengnt: raise the grant caps for the GUI agent
+
+Upstream-Status: Inappropriate [lab]
+
+xengnt(4): raise the grant caps for the GUI agent: XENGNT_MAXPAGES 1024 -> 8192 per request (one 4K-screen
+window), XENGNT_MAXTOTAL 4096 -> 32768 pages (128 MiB) each kind, all users. Without it the guest window check
+fails on large windows ("Failed to get window dump").
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+diff -ruN a/sys/dev/pv/xengntio.h b/sys/dev/pv/xengntio.h
+--- a/sys/dev/pv/xengntio.h	Thu Dec 10 20:52:06 2026
++++ b/sys/dev/pv/xengntio.h	Thu Dec 10 20:52:06 2026
+@@ -31,7 +31,7 @@
+ #include <sys/ioccom.h>
+ 
+ #define XENGNT_NONOTIFY		0xffffffffU
+-#define XENGNT_MAXPAGES		1024	/* per request */
++#define XENGNT_MAXPAGES		8192	/* per request: one 4K-screen window (gui-1) */
+ 
+ #define XENGNT_F_RO		0x0001	/* map: read-only; alloc: peer reads */
+ 
+diff -ruN a/sys/dev/pv/xengnt.c b/sys/dev/pv/xengnt.c
+--- a/sys/dev/pv/xengnt.c	Thu Dec 10 20:52:06 2026
++++ b/sys/dev/pv/xengnt.c	Thu Dec 10 20:52:06 2026
+@@ -59,7 +59,7 @@
+ #include <dev/pv/xenvar.h>
+ #include <dev/pv/xengntio.h>
+ 
+-#define XENGNT_MAXTOTAL		4096	/* pages, each kind, all users */
++#define XENGNT_MAXTOTAL		32768	/* pages (128 MiB), each kind, all users (gui-1) */
+ 
+ #define XENGNT_KIND_MAP		1
+ #define XENGNT_KIND_ALLOC	2

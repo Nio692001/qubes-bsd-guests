@@ -1,0 +1,2276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:00:00 -0800
+Subject: [PATCH 2/3] bsd: OpenBSD build script and guest-side files
+
+bsd/build-openbsd.sh builds qubes-gui, the dummyqbs and qubes Xorg drivers,
+the console shim and the helpers against the OpenBSD X sets and the OpenBSD
+Qubes agent build, and lays out the guest files: qubes-run-xorg, rc.d
+qubes_gui, the GUI qrexec services and their rpc-config, the window icon
+sender, the keymap helper and the Xorg configuration template.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/bsd/build-openbsd.sh b/bsd/build-openbsd.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..bc73cdc0d20d7ec07a653491ceaa92f618a3c77f
+--- /dev/null
++++ b/bsd/build-openbsd.sh
+@@ -0,0 +1,124 @@
++#!/bin/sh
++# build-openbsd.sh -- BSD first pass of the Qubes GUI agent, OpenBSD 8.0 builder.
++# XROOT: the X sets and packages unpacked (xbase/xserv/xfont/xshare, png,
++#        libunistring, libiconv, gettext-runtime), not installed in the builder.
++# QSTAGE: the OpenBSD Qubes agent build (static vchan, qubesdb client and
++#        libxenlab, whose gnttab has xengntshr_* over /dev/xen/gntdev).
++# Out: $OUT/{bin,lib,modules} laid out for / of the guest.
++set -e
++T=$(cd "$(dirname "$0")/.." && pwd)
++R=${XROOT:?set XROOT}
++Q=${QSTAGE:?set QSTAGE}
++GC=${GUICOMMON:-$T/../qubes-gui-common}
++O=${OUT:?set OUT}
++X=$R/usr/X11R6; L=$R/usr/local
++rm -rf "$O"; mkdir -p "$O/o" "$O/usr/local/bin" "$O/usr/local/lib" \
++    "$O/usr/X11R6/lib/modules/drivers" "$O/usr/X11R6/lib/modules/input" \
++    "$O/usr/local/libexec/qubes" "$O/usr/local/share/qubes-gui" "$O/etc/rc.d"
++XI="-I$X/include -I$X/include/xorg -I$X/include/pixman-1 -I$L/include"
++QI="-I$Q/qubes-core-vchan-xen/vchan -I$Q/qubes-core-qubesdb/include -I$Q/xl/include -include $Q/compat/openbsd-compat.h -I$Q/compat"
++GI="-I$T/include -I$GC/include -I$T/gui-agent"
++CF="-O2 -g -Wall -Wno-unused-parameter -fPIC"
++RL="-Wl,-rpath-link,$X/lib:$L/lib"
++fail=0
++c() { o=$1; shift; echo "cc $*"; cc $CF "$@" -c -o "$O/o/$o.o" || { echo "COMPILE-FAIL $o"; fail=1; sf=1; }; }
++
++# 1. qubes-gui
++sf=0
++for f in vmside txrx-vchan error list encoding clipboard-png; do
++	c ga_$f $GI $XI $QI \
++	    -DQUBES_RUN_XORG=\"/usr/local/libexec/qubes/qubes-run-xorg\" \
++	    -DSTATUS_FILE_PATH=\"/var/run/qubes/gui-agent.status\" \
++	    -DQUBES_SERVICE_DIR=\"/var/run/qubes-service\" \
++	    "$T/gui-agent/$f.c"
++done
++[ $sf = 0 ] && { cc -o "$O/usr/local/bin/qubes-gui" "$O"/o/ga_*.o \
++    "$Q/o/libq.a" "$Q/o/qdbc.o" "$Q/xl/libxenlab.a" \
++    -L$X/lib -L$L/lib $RL -lX11 -lXdamage -lXcomposite -lXcursor -lXfixes \
++    -lpng -lz -lm -lunistring -liconv -lpthread \
++    && echo "LINK-OK qubes-gui" || { echo "LINK-FAIL qubes-gui"; fail=1; }; }
++
++# 2. libxf86-qubes-common.so (one copy, shared by both drivers)
++sf=0
++c xc "-I$T/bsd" $XI "$T/xf86-qubes-common/xf86-qubes-common.c"
++[ $sf = 0 ] && cc -shared -o "$O/usr/local/lib/libxf86-qubes-common.so" "$O/o/xc.o" \
++    && echo "LINK-OK libxf86-qubes-common" || { echo "LINK-FAIL libxf86-qubes-common"; fail=1; }
++
++# 3. dummyqbs_drv.so, with libxenlab's gnttab compiled in as PIC
++sf=0
++G=$Q/xl/src
++for f in toollog/xtl_core toollog/xtl_logger_stdio toolcore/handlereg gnttab/gnttab_core gnttab/gntshr_core; do
++	c xl_$(echo $f | tr / _) -I$Q/xl/include -I$G/${f%/*} -Wno-unused-function -Wno-unused-variable "$G/$f.c"
++done
++# gnttab/openbsd.c with gntshr-fd.patch: takes the gntdev fd qubes-run-xorg
++# opened as root (Xorg drops root before drivers load, xendev opens need root)
++cp "$G/gnttab/openbsd.c" "$O/o/openbsd.c" && patch -s -d "$O/o" < "$T/bsd/openbsd/gntshr-fd.patch" || { echo "PATCH-FAIL gntshr-fd"; fail=1; sf=1; }
++c xl_gnttab_openbsd_fd -I$Q/xl/include -I$G/gnttab -Wno-unused-function -Wno-unused-variable "$O/o/openbsd.c"
++for f in dummy_driver dummy_cursor; do
++	c dq_$f -DHAVE_CONFIG_H -DDUMMY_NO_GLAMOR "-I$T/bsd" $XI -I$Q/xl/include -I$T/include "$T/xf86-video-dummy/src/$f.c"
++done
++c dq_list $GI "$T/gui-agent/list.c"
++[ $sf = 0 ] && cc -shared -o "$O/usr/X11R6/lib/modules/drivers/dummyqbs_drv.so" "$O"/o/dq_*.o "$O"/o/xl_*.o \
++    -L"$O/usr/local/lib" -lxf86-qubes-common \
++    && echo "LINK-OK dummyqbs_drv" || { echo "LINK-FAIL dummyqbs_drv"; fail=1; }
++
++# 4. qubes_drv.so (input)
++sf=0
++c qi_qubes -DHAVE_CONFIG_H "-I$T/bsd" $XI -I$T/include -I$GC/include -I$T/gui-agent "$T/xf86-input-mfndev/src/qubes.c"
++[ $sf = 0 ] && cc -shared -o "$O/usr/X11R6/lib/modules/input/qubes_drv.so" "$O/o/qi_qubes.o" \
++    -L"$O/usr/local/lib" -lxf86-qubes-common \
++    && echo "LINK-OK qubes_drv" || { echo "LINK-FAIL qubes_drv"; fail=1; }
++
++# 4b. conshim.so: console stand-in for Xorg in a guest with no wsdisplay
++mkdir -p "$O/usr/local/lib/qubes-gui"
++cc -O2 -Wall -fPIC -shared -o "$O/usr/local/lib/qubes-gui/conshim.so" "$T/bsd/openbsd/conshim.c" \
++    && echo "LINK-OK conshim" || { echo "LINK-FAIL conshim"; fail=1; }
++# gui7: the stand-in console fd must never poll readable (Xorg spun on /dev/null)
++cc -O2 -Wall -o "$O/o/conshim-test" "$T/bsd/openbsd/conshim-test.c" \
++    && LD_PRELOAD="$O/usr/local/lib/qubes-gui/conshim.so" "$O/o/conshim-test" 2>/dev/null | tail -n 1 | grep -qx PASS \
++    && echo "TEST-OK conshim" || { echo "TEST-FAIL conshim"; fail=1; }
++
++# 4c. qgui-xwin (static Xlib helper of the guest window check qgui-windraw)
++cc -O2 -Wall -static -I$X/include -o "$O/usr/local/libexec/qubes/qgui-xwin" "$T/bsd/windraw/qgui-xwin.c" \
++    -L$X/lib -lX11 -lxcb -lXau -lXdmcp -lpthread 2>/dev/null && strip "$O/usr/local/libexec/qubes/qgui-xwin" \
++    && echo "LINK-OK qgui-xwin" || { echo "LINK-FAIL qgui-xwin"; fail=1; }
++
++# 4d. gui5 tools: qubes-img-rgba (qubes.GetImageRGBA), qubes-set-monitor-layout (qubes.SetMonitorLayout)
++cc -O2 -Wall -static -I$X/include -I$L/include -o "$O/usr/local/libexec/qubes/qubes-img-rgba" "$T/bsd/gui5/qubes-img-rgba.c" \
++    -L$L/lib -L$X/lib -lpng -lz -lm -lXpm -lX11 -lxcb -lXau -lXdmcp -lpthread 2>/dev/null \
++    && echo "LINK-OK qubes-img-rgba" || { echo "LINK-FAIL qubes-img-rgba"; fail=1; }
++cc -O2 -Wall -static -I$X/include -o "$O/usr/local/libexec/qubes/qubes-set-monitor-layout" "$T/bsd/gui5/qubes-set-monitor-layout.c" \
++    -L$X/lib -lXrandr -lXrender -lXext -lX11 -lxcb -lXau -lXdmcp -lpthread 2>/dev/null \
++    && echo "LINK-OK qubes-set-monitor-layout" || { echo "LINK-FAIL qubes-set-monitor-layout"; fail=1; }
++
++# 5. scripts
++install -m 755 "$T/bsd/qubes-run-xorg" "$O/usr/local/libexec/qubes/qubes-run-xorg"
++install -m 555 "$T/bsd/windraw/qgui-windraw" "$O/usr/local/bin/qgui-windraw"
++# gui5: the GUI cell's qrexec services, their rpc-config, the helpers, post-install
++mkdir -p "$O/etc/qubes-rpc" "$O/etc/qubes/rpc-config" "$O/etc/qubes/post-install.d" "$O/usr/local/libexec/qubes" "$O/usr/local/bin" "$O/usr/local/share/qubes-gui"
++for f in qubes.GetAppmenus qubes.GetImageRGBA qubes.StartApp qubes.VMExecGUI qubes.ShowInTerminal \
++    qubes.SelectFile qubes.SelectDirectory qubes.SetMonitorLayout; do
++	install -m 755 "$T/bsd/gui5/rpc/$f" "$O/etc/qubes-rpc/$f"
++done
++for f in qubes.StartApp qubes.VMExecGUI qubes.ShowInTerminal qubes.SelectFile qubes.SelectDirectory; do
++	install -m 644 "$T/bsd/gui5/rpc-config/$f" "$O/etc/qubes/rpc-config/$f"
++done
++install -m 755 "$T/bsd/gui5/rpc/qubes.VMShell.gui" "$O/etc/qubes-rpc/qubes.VMShell"
++for f in qubes-xdg-icon qubes-desktop-run qubes-gui-ask; do install -m 755 "$T/bsd/gui5/rpc/$f" "$O/usr/local/libexec/qubes/$f"; done
++install -m 755 "$T/bsd/gui5/qubes-gui-selftest" "$O/usr/local/bin/qubes-gui-selftest"
++install -m 755 "$T/bsd/gui5/qubes-gui-svccheck" "$O/usr/local/bin/qubes-gui-svccheck"
++install -m 755 "$T/bsd/gui5/qubes-keymap" "$O/usr/local/libexec/qubes/qubes-keymap"
++# gui13: window icons to dom0 (C port of upstream icon-sender) and its qrexec keeper
++cc -O2 -Wall -I$X/include -o "$O/usr/local/bin/qubes-icon-sender" "$T/bsd/gui5/qubes-icon-sender.c" -L$X/lib -Wl,-rpath,/usr/X11R6/lib -lX11 && strip "$O/usr/local/bin/qubes-icon-sender" \
++    && echo "LINK-OK qubes-icon-sender" || { echo "LINK-FAIL qubes-icon-sender"; fail=1; }
++install -m 755 "$T/bsd/gui5/qubes-icon-sender-run" "$O/usr/local/libexec/qubes/qubes-icon-sender-run"
++install -m 755 "$T/bsd/gui5/20-qubes-gui-agent.sh" "$O/etc/qubes/post-install.d/20-qubes-gui-agent.sh"
++install -m 644 "$T/bsd/gui5/profile-display.sh" "$O/usr/local/share/qubes-gui/profile-display.sh"
++mkdir -p "$O/usr/local/share/applications" && install -m 644 "$T/bsd/gui5/xterm.desktop" "$O/usr/local/share/applications/xterm.desktop"
++
++install -m 644 "$T/bsd/xorg-qubes.conf.template" "$O/usr/local/share/qubes-gui/"
++install -m 555 "$T/bsd/rc.d/qubes_gui.openbsd" "$O/etc/rc.d/qubes_gui"
++mkdir -p "$O/etc/qubes-rpc"
++install -m 755 "$T/bsd/qubes-rpc/qubes.WaitForSession" "$O/etc/qubes-rpc/qubes.WaitForSession"
++rm -rf "$O/o"
++[ $fail = 0 ] && echo BUILD-OK || { echo BUILD-FAIL; exit 1; }
+diff --git a/bsd/config.h b/bsd/config.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..282cb08e871cf44e9ecaa7b0e9cf8ce5b79ab075
+--- /dev/null
++++ b/bsd/config.h
+@@ -0,0 +1,5 @@
++/* config.h for the BSD first pass (no autoconf): what the two Xorg drivers read. */
++#include "xorg-server.h"
++#define PACKAGE_VERSION_MAJOR 4
++#define PACKAGE_VERSION_MINOR 2
++#define PACKAGE_VERSION_PATCHLEVEL 2
+diff --git a/bsd/gui5/20-qubes-gui-agent.sh b/bsd/gui5/20-qubes-gui-agent.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4fa5f1e9063e1b00aaaf545145c138cc8a276d2
+--- /dev/null
++++ b/bsd/gui5/20-qubes-gui-agent.sh
+@@ -0,0 +1,21 @@
++#!/bin/sh
++# 20-qubes-gui-agent.sh -- BSD GUI agent (gui5), for /etc/qubes/post-install.d (run by
++# qubes.PostInstall; 90-qubes-agent.sh commits). Counterpart of gui-agent-linux's
++# 20-qubes-gui-agent.sh + 20-qubes-guivm-gui-agent.sh and core-agent's gui=1:
++#   gui=1                                   when qubes-gui is installed
++#   supported-feature.late-gui-daemon=1     (vmside.c waits for a late gui-daemon, as upstream)
++#   supported-service.gui-agent-clipboard-wipe=1   (rc.d qubes_gui maps the switch to
++#                                           /var/run/qubes-service, which vmside.c reads)
++# Not sent: supported-service.guivm-gui-agent (no Xephyr on these guests),
++# supported-service.pipewire (no audio agent).
++F=$(command -v qvm-features-request || true)
++[ -n "$F" ] || for f in /opt/qubes/bin/qvm-features-request /usr/local/bin/qvm-features-request; do [ -x "$f" ] && F=$f && break; done
++[ -n "$F" ] || { echo "20-qubes-gui-agent: no qvm-features-request" >&2; exit 0; }
++fr() { "$F" "$@" || echo "20-qubes-gui-agent: request $* refused" >&2; }
++for g in /opt/qubes/bin/qubes-gui /usr/local/bin/qubes-gui; do
++	if [ -x "$g" ]; then
++		fr gui=1 supported-feature.late-gui-daemon=1 supported-service.gui-agent-clipboard-wipe=1
++		exit 0
++	fi
++done
++exit 0
+diff --git a/bsd/gui5/profile-display.sh b/bsd/gui5/profile-display.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd7fca705fa7251866103cc657601dcd7161bb5a
+--- /dev/null
++++ b/bsd/gui5/profile-display.sh
+@@ -0,0 +1,8 @@
++# >>> qubes-gui (gui5): DISPLAY for commands run in this qube (qvm-run as the user)
++# These guests run no qrexec-fork-server, so a call doesn't inherit the GUI session's
++# environment; a login shell started by the agent gets the session's display here.
++if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X0 ]; then
++	DISPLAY=:0; export DISPLAY
++	[ -z "${XAUTHORITY:-}" ] && [ -f "$HOME/.Xauthority" ] && XAUTHORITY=$HOME/.Xauthority && export XAUTHORITY
++fi
++# <<< qubes-gui (gui5)
+diff --git a/bsd/gui5/qubes-gui-selftest b/bsd/gui5/qubes-gui-selftest
+new file mode 100755
+index 0000000000000000000000000000000000000000..a023ded6c6bf77e5c66f9c59c186af67a272577f
+--- /dev/null
++++ b/bsd/gui5/qubes-gui-selftest
+@@ -0,0 +1,127 @@
++#!/bin/sh
++# qubes-gui-selftest -- BSD GUI agent (gui5): runs the GUI cell's services inside the
++# qube, as dom0 would call them, where that can be done locally. Run as root
++# (qvm-run -u root -p <qube> qubes-gui-selftest); services that dom0 runs as the user
++# are run here as the session user (qubesdb /default-user, root -> user) with su -m.
++# Plain lines: "TEST <name> PASS|FAIL|SKIP <detail>", last line
++# "GUI5 SELFTEST <p> pass <f> fail <s> skip".
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
++export PATH
++R=/etc/qubes-rpc; C=/etc/qubes/rpc-config
++p=0; f=0; s=0
++t() { echo "TEST $1 $2 $3"; case $2 in PASS) p=$((p+1));; FAIL) f=$((f+1));; *) s=$((s+1));; esac; }
++[ "$(id -u)" = 0 ] || { echo "GUI5 SELFTEST needs root"; exit 1; }
++u=$(qubesdb-read /default-user 2>/dev/null); case "$u" in ""|root|toor) u=user ;; esac
++home=$(awk -F: -v u="$u" '$1 == u {print $6}' /etc/passwd)
++X0=no; [ -S /tmp/.X11-unix/X0 ] && X0=yes
++asuser() {	# asuser CMD... : as the session user, no login shell, the GUI env set
++	env -i SHELL=/bin/sh PATH="$PATH" HOME="$home" USER="$u" LOGNAME="$u" DISPLAY=:0 \
++	    su -m "$u" -c "$*"
++}
++for XW in /opt/qubes/libexec/qgui-xwin /usr/local/libexec/qubes/qgui-xwin; do [ -x "$XW" ] && break; done
++win() { env DISPLAY=:0 "$XW" --list 2>/dev/null; }
++
++# files in place
++for svc in qubes.GetAppmenus qubes.GetImageRGBA qubes.StartApp qubes.VMExecGUI qubes.ShowInTerminal \
++    qubes.SelectFile qubes.SelectDirectory qubes.SetMonitorLayout qubes.WaitForSession; do
++	if [ -x "$R/$svc" ]; then t "file:$svc" PASS "$R/$svc"; else t "file:$svc" FAIL "missing $R/$svc"; fi
++done
++for svc in qubes.StartApp qubes.VMExecGUI qubes.ShowInTerminal qubes.SelectFile qubes.SelectDirectory; do
++	if grep -qx 'wait-for-session=1' "$C/$svc" 2>/dev/null; then t "config:$svc" PASS "wait-for-session=1"; else t "config:$svc" FAIL "no $C/$svc"; fi
++done
++
++# GetAppmenus (as the user, as dom0 calls it)
++out=$(asuser "$R/qubes.GetAppmenus" 2>&1)
++n=$(printf '%s\n' "$out" | grep -c ':Name=')
++if [ "$n" -gt 0 ]; then
++	t GetAppmenus PASS "$n entries ($(printf '%s\n' "$out" | grep ':Name=' | cut -d: -f1 | tr '\n' ' '))"
++else
++	t GetAppmenus FAIL "no entries"
++fi
++printf '%s\n' "$out" | grep -q ':Exec=qubes-desktop-run ' && t GetAppmenus-exec PASS "Exec rewritten" || t GetAppmenus-exec FAIL "no Exec=qubes-desktop-run line"
++
++# GetImageRGBA: an xdg icon, and an image on stdin
++chk_rgba() {	# chk_rgba FILE-WITH-OUTPUT -> "W H BYTES OK|BAD"
++	hdr=$(head -n 1 "$1"); w=${hdr% *}; h=${hdr#* }
++	total=$(wc -c < "$1" | tr -d ' ')
++	want=$(( ${#hdr} + 1 + w * h * 4 ))
++	[ "$total" = "$want" ] && echo "$w $h $total OK" || echo "$w $h $total BAD(want $want)"
++}
++icon=$(asuser "$R/qubes.GetAppmenus" 2>/dev/null | sed -n 's/^[^:]*:Icon=//p' | head -n 1)
++[ -n "$icon" ] || icon=xterm-color
++o=$(mktemp /tmp/qst-XXXXXXXX)
++if echo "xdgicon:$icon" | asuser "$R/qubes.GetImageRGBA" > "$o" 2>/dev/null; then
++	r=$(chk_rgba "$o"); case $r in *OK) t GetImageRGBA-xdgicon PASS "$icon: $r" ;; *) t GetImageRGBA-xdgicon FAIL "$icon: $r" ;; esac
++else
++	t GetImageRGBA-xdgicon FAIL "$icon: service failed"
++fi
++src=$(qubes-xdg-icon "$icon" 2>/dev/null)
++if [ -n "$src" ] && { echo -; cat "$src"; } | asuser "$R/qubes.GetImageRGBA" > "$o" 2>/dev/null; then
++	r=$(chk_rgba "$o"); case $r in *OK) t GetImageRGBA-stdin PASS "$src: $r" ;; *) t GetImageRGBA-stdin FAIL "$r" ;; esac
++else
++	t GetImageRGBA-stdin FAIL "no icon file or service failed"
++fi
++rm -f "$o"
++
++# post-install advertising (dry: a stub qvm-features-request prints the requests)
++pi=/etc/qubes/post-install.d/20-qubes-gui-agent.sh
++if [ -x "$pi" ]; then
++	sd=$(mktemp -d /tmp/qst-XXXXXXXX)
++	printf '#!/bin/sh\necho "$@"\n' > "$sd/qvm-features-request"; chmod 755 "$sd/qvm-features-request"
++	req=$(PATH="$sd:$PATH" "$pi" 2>&1); rm -rf "$sd"
++	case $req in *gui=1*late-gui-daemon=1*clipboard-wipe=1*) t PostInstall-gui PASS "$req" ;; *) t PostInstall-gui FAIL "got: $req" ;; esac
++else
++	t PostInstall-gui FAIL "missing $pi"
++fi
++[ -x /etc/qubes-rpc/qubes.PostInstall ] && t PostInstall-service PASS "qubes.PostInstall present (runs post-install.d)" || t PostInstall-service SKIP "no qubes.PostInstall in this image: features not sent until the agent package with it is in"
++
++# the clipboard-wipe switch mapping (rc.d qubes_gui)
++grep -q 'qubes-service/\$s' /etc/rc.d/qubes_gui /usr/local/etc/rc.d/qubes_gui 2>/dev/null && t clipboard-wipe-map PASS "rc.d qubes_gui maps /qubes-service/* to /var/run/qubes-service" || t clipboard-wipe-map FAIL "rc.d qubes_gui lacks the mapping"
++
++if [ "$X0" != yes ]; then
++	for x in StartApp VMExecGUI SetMonitorLayout ShowInTerminal SelectFile SelectDirectory; do t $x SKIP "no X on :0"; done
++else
++	# the user's xterms from before this test (the session's own) are left alone at the end
++	KEEP=$(ps -U "$u" -o pid=,command= 2>/dev/null | awk '$2 ~ /xterm$/ {print $1}' | tr '\n' ' ')
++	# StartApp+xterm: a new window
++	before=$(win | wc -l | tr -d ' ')
++	id=$(asuser "$R/qubes.GetAppmenus" 2>/dev/null | grep -i ':Exec=qubes-desktop-run .*xterm' | head -n 1 | cut -d: -f1)
++	id=${id%.desktop}; [ -n "$id" ] || id=xterm
++	asuser "$R/qubes.StartApp $id" > /dev/null 2>&1
++	i=0; while [ $i -lt 20 ] && [ "$(win | wc -l | tr -d ' ')" -le "$before" ]; do sleep 0.5; i=$((i+1)); done
++	after=$(win | wc -l | tr -d ' ')
++	[ "$after" -gt "$before" ] && t StartApp PASS "StartApp+$id: windows $before -> $after" || t StartApp FAIL "StartApp+$id: windows $before -> $after"
++	# VMExecGUI: xterm by qubes.VMExec's argument encoding (ASCII words joined by +)
++	if [ -x /etc/qubes-rpc/qubes.VMExec ] || [ -x /usr/local/etc/qubes-rpc/qubes.VMExec ]; then
++		before=$after
++		(cd "$home" 2>/dev/null; asuser "QREXEC_SERVICE_ARGUMENT=xterm+-title+QGUI-VMEXECGUI $R/qubes.VMExecGUI xterm+-title+QGUI-VMEXECGUI" > /dev/null 2>&1 &)
++		i=0; while [ $i -lt 20 ] && ! win | grep -q 'QGUI-VMEXECGUI'; do sleep 0.5; i=$((i+1)); done
++		win | grep -q 'QGUI-VMEXECGUI' && t VMExecGUI PASS "window QGUI-VMEXECGUI" || t VMExecGUI FAIL "no window from qubes.VMExecGUI"
++	else
++		t VMExecGUI SKIP "no qubes.VMExec in this image"
++	fi
++	# SetMonitorLayout: two monitors, then back
++	old=$(qubes-set-monitor-layout -q 2>/dev/null | sed -n 's/^screen //p')
++	if printf '1280 800 0 0\n1024 768 1280 0\n' | "$R/qubes.SetMonitorLayout" 2>&1 && \
++	    qubes-set-monitor-layout -q | grep -q 'screen 2304x800'; then
++		t SetMonitorLayout PASS "$(qubes-set-monitor-layout -q | tr '\n' ' ')"
++	else
++		t SetMonitorLayout FAIL "$(qubes-set-monitor-layout -q 2>&1 | tr '\n' ' ')"
++	fi
++	[ -n "$old" ] && echo "${old%x*} ${old#*x} 0 0" | "$R/qubes.SetMonitorLayout" > /dev/null 2>&1
++	# interactive ones: only that they put up their window, then they are closed
++	for x in ShowInTerminal SelectFile SelectDirectory; do
++		before=$(win | wc -l | tr -d ' ')
++		(sleep 30 | asuser "$R/qubes.$x" > /dev/null 2>&1 &)
++		i=0; while [ $i -lt 20 ] && [ "$(win | wc -l | tr -d ' ')" -le "$before" ]; do sleep 0.5; i=$((i+1)); done
++		after=$(win | wc -l | tr -d ' ')
++		[ "$after" -gt "$before" ] && t $x PASS "window opened ($before -> $after); input itself needs a person" || t $x FAIL "no window ($before -> $after)"
++	done
++	# close what this test opened: the user's xterms started after the test began
++	sleep 1
++	for pid in $(ps -U "$u" -o pid=,command= | awk '$2 ~ /xterm$/ && $0 !~ /qubes-gui-selftest/ {print $1}'); do
++		case " $KEEP " in *" $pid "*) ;; *) kill "$pid" 2>/dev/null ;; esac
++	done
++fi
++echo "GUI5 SELFTEST $p pass $f fail $s skip"
++[ $f = 0 ]
+diff --git a/bsd/gui5/qubes-gui-svccheck b/bsd/gui5/qubes-gui-svccheck
+new file mode 100644
+index 0000000000000000000000000000000000000000..91416064d6d172f7911b0a96427def42957825f0
+--- /dev/null
++++ b/bsd/gui5/qubes-gui-svccheck
+@@ -0,0 +1,62 @@
++#!/bin/sh
++# qubes-gui-svccheck -- BSD GUI agent gui10: run the GUI-cell services inside this qube the
++# way dom0 calls them (as gui-services.sh v0.5 does from dom0), as root, calling each service
++# as the default user. One "SVC <name> ok|bad(...)" line each; last line "SVCCHECK PASS|FAIL".
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
++export PATH
++U=$(qubesdb-read /default-user 2>/dev/null); case "$U" in ""|root|toor) U=user ;; esac
++H=$(awk -F: -v u="$U" '$1 == u {print $6}' /etc/passwd)
++R=/etc/qubes-rpc
++asu() { su "$U" -c "env -i HOME=$H USER=$U LOGNAME=$U PATH=/bin:/usr/bin $*"; }
++XL=$(command -v qgui-xwin 2>/dev/null || ls /opt/qubes/libexec/qgui-xwin /usr/local/libexec/qubes/qgui-xwin 2>/dev/null | head -n 1)
++wins() { DISPLAY=:0 $XL --list 2>/dev/null | grep -c .; }
++xp() { pgrep -x "$1" | tr '\n' ' '; }
++closenew() { for p in $(xp "$1"); do case " $2 " in *" $p "*) ;; *) kill "$p" 2>/dev/null ;; esac; done; sleep 1; }
++T=$(mktemp -d /tmp/svcchk-XXXXXX); chmod 755 $T
++bad=0; say() { echo "SVC $1 $2"; case $2 in ok*) ;; *) bad=$((bad + 1)) ;; esac; }
++rgba() { h=$(head -n 1 "$1" | tr -cd '0-9 '); set -- $h; n=$(wc -c < "$T/img"); w=${1:-0}; hh=${2:-0}
++	[ "$w" -gt 0 ] && [ "$n" -eq $(( ${#h} + 1 + w * hh * 4 )) ] && echo "ok ${w}x${hh}" || echo "bad(hdr=$h,bytes=$n)"; }
++# probe entry, as v0.5 writes it
++asu "mkdir -p $H/.local/share/applications"
++printf '[Desktop Entry]\nType=Application\nName=GS Probe\nComment=gui-services.sh v0.5 probe\nExec=xterm -title GS-PROBE\nIcon=utilities-terminal\nTerminal=false\nCategories=System;\n' > $H/.local/share/applications/gs-probe.desktop
++chown "$U" $H/.local/share/applications/gs-probe.desktop
++# GetAppmenus
++asu "$R/qubes.GetAppmenus" > $T/am < /dev/null; rc=$?
++if [ $rc = 0 ] && grep -qx 'gs-probe.desktop:Name=GS Probe' $T/am && grep -qx 'gs-probe.desktop:Exec=qubes-desktop-run gs-probe.desktop' $T/am; then
++	say appmenus "ok entries=$(cut -d: -f1 $T/am | sort -u | grep -c .) ($(cut -d: -f1 $T/am | sort -u | grep -E 'xterm|xfce4-terminal' | tr '\n' ' '))"
++else say appmenus "bad(rc=$rc,probe=$(grep -c '^gs-probe' $T/am))"; fi
++# GetImageRGBA: the xterm entry's icon, an SVG-only icon if one is installed, a PNG path
++xi=$(for d in $H/.local/share /usr/local/share /usr/share /usr/X11R6/share; do for f in $d/applications/xterm.desktop; do [ -f $f ] && sed -n 's/^Icon *= *//p' $f | head -n 1; done; done | head -n 1)
++for ic in "${xi:-xterm}" utilities-terminal org.xfce.terminal user-home; do
++	echo "xdgicon:$ic" | asu "$R/qubes.GetImageRGBA" > $T/img 2>/dev/null; rc=$?
++	[ $rc = 0 ] && say "imagergba:xdgicon:$ic" "$(rgba $T/img)" || say "imagergba:xdgicon:$ic" "bad(rc=$rc)"
++done
++png=$(find /usr/local/share/icons /usr/local/share/pixmaps /usr/X11R6/share/pixmaps -name '*.png' -size -128 2>/dev/null | head -n 1)
++echo "$png" | asu "$R/qubes.GetImageRGBA" > $T/img 2>/dev/null; rc=$?
++[ $rc = 0 ] && say "imagergba:path" "$(rgba $T/img)" || say "imagergba:path" "bad(rc=$rc,$png)"
++# an SVG sent on stdin ("svg:-"), as dom0 can send an image
++sv=$(find /usr/local/share/icons -name '*.svg' -size -64 2>/dev/null | head -n 1)
++if [ -n "$sv" ] && command -v rsvg-convert >/dev/null 2>&1; then
++	{ echo "svg:-"; cat "$sv"; } | asu "$R/qubes.GetImageRGBA" > $T/img 2>/dev/null; rc=$?
++	[ $rc = 0 ] && say "imagergba:svg-stdin" "$(rgba $T/img)" || say "imagergba:svg-stdin" "bad(rc=$rc,$sv)"
++fi
++# StartApp: the probe, and xfce4-terminal if installed (window judged; call may keep running)
++for id in gs-probe xfce4-terminal; do
++	[ $id = xfce4-terminal ] && ! [ -f /usr/local/share/applications/xfce4-terminal.desktop ] && continue
++	px=$(xp xterm); pf=$(xp xfce4-terminal); b=$(wins)
++	# the first start after boot can take well over 8 s (xfce4-terminal flaked once): poll up to ~25 s
++	( asu "$R/qubes.StartApp $id" < /dev/null > $T/sa 2>&1 & ); a=$b; i=0
++	while [ $i -lt 25 ] && [ "$a" -le "$b" ]; do sleep 1; a=$(wins); i=$((i + 1)); done
++	closenew xterm "$px"; closenew xfce4-terminal "$pf"
++	[ "$a" -gt "$b" ] && say "startapp:$id" "ok win $b->$a" || say "startapp:$id" "bad(win $b->$a $(dd if=$T/sa bs=120 count=1 2>/dev/null))"
++done
++# ShowInTerminal: a line in, a window up
++px=$(xp xterm); b=$(wins)
++( (echo "svccheck ShowInTerminal"; sleep 10) | asu "$R/qubes.ShowInTerminal" > /dev/null 2>&1 & ); sleep 6; a=$(wins); closenew xterm "$px"
++[ "$a" -gt "$b" ] && say showinterminal "ok win $b->$a" || say showinterminal "bad(win $b->$a)"
++# SetMonitorLayout as dom0 sends it, then read the screen size back
++echo "1920 1080 0 0" | asu "$R/qubes.SetMonitorLayout" > $T/ml 2>&1; rc=$?
++sz=$(DISPLAY=:0 qubes-set-monitor-layout -q 2>/dev/null | head -n 1)
++[ $rc = 0 ] && say setmonitorlayout "ok ($sz)" || say setmonitorlayout "bad(rc=$rc $(dd if=$T/ml bs=120 count=1 2>/dev/null))"
++rm -f $H/.local/share/applications/gs-probe.desktop; rm -rf $T
++[ $bad = 0 ] && echo "SVCCHECK PASS" || echo "SVCCHECK FAIL $bad"
+diff --git a/bsd/gui5/qubes-icon-sender-run b/bsd/gui5/qubes-icon-sender-run
+new file mode 100644
+index 0000000000000000000000000000000000000000..395beae58329f71062ce6d131598092ef07f42f6
+--- /dev/null
++++ b/bsd/gui5/qubes-icon-sender-run
+@@ -0,0 +1,46 @@
++#!/bin/sh
++# qubes-icon-sender-run -- BSD GUI agent gui13 (gui13c: logs rc and stderr of each try; gui13d: as a user via doas and the core's qubes-user-iconupdater): keep qubes-icon-sender's stream going into dom0's
++# qubes.WindowIconUpdater, as upstream icon-sender's IconSender.run: a connection that ends after
++# less than 5 s counts as a failure; after 5 failures in a row it gives up. Started by the GUI
++# session script as the session user.
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
++export PATH
++log() { logger -t qubes-icon-sender "$*" 2>/dev/null; }
++S=$(command -v qubes-icon-sender) || { log "no qubes-icon-sender"; exit 0; }
++# the sender only notices a closed reader when it next writes, so it runs through a FIFO and is
++# stopped as soon as qrexec-client-vm ends (a refused call would otherwise leave the loop waiting)
++D=$(mktemp -d /tmp/qubes-icon-sender.XXXXXX) || exit 1
++trap 'rm -rf "$D"' EXIT
++mkfifo "$D/f" || exit 1
++# gui13d: user qrexec calls into dom0 fail on these BSDs (/dev/xen is root-only), so as a user the
++# stream goes through the core package's root wrapper by doas; as root, straight to qrexec-client-vm.
++W=/usr/local/libexec/qubes/qubes-user-iconupdater
++case "$(uname -s)" in OpenBSD) DOAS=/usr/bin/doas ;; *) DOAS=/usr/local/bin/doas ;; esac
++if [ "$(id -u)" = 0 ]; then
++	set -- qrexec-client-vm dom0 qubes.WindowIconUpdater
++else
++	[ -x "$DOAS" ] || { log "no $DOAS: window icons not sent (doas is not active in this qube)"; exit 0; }
++	[ -x "$W" ] || { log "no $W: window icons not sent (the core package has no icon wrapper yet)"; exit 0; }
++	set -- "$DOAS" -n "$W"
++fi
++n=0
++while [ -S /tmp/.X11-unix/X0 ]; do
++	t=$(date +%s)
++	"$S" > "$D/f" &
++	sp=$!
++	"$@" < "$D/f" 2> "$D/err"
++	rc=$?
++	kill $sp 2>/dev/null; wait $sp 2>/dev/null; src=$?
++	# gui13c: say why it ended (the bench saw rc 1 with nothing logged)
++	e=$(dd if="$D/err" bs=200 count=1 2>/dev/null | tr '\n' ' ')
++	log "$(basename "$1") rc $rc, sender rc $src${e:+, stderr: $e}"
++	case $e in *"not permitted"*|*"Operation not permitted"*)
++		log "doas refused $W (no doas.conf rule): window icons not sent, not retrying"; exit 0 ;; esac
++	if [ $(( $(date +%s) - t )) -lt 5 ]; then
++		n=$((n + 1)); log "connection ended after <5 s (rc $rc), try $n of 5"
++		[ $n -ge 5 ] && { log "giving up"; exit 1; }
++		sleep 5
++	else
++		n=0; log "connection ended (rc $rc), reconnecting"
++	fi
++done
+diff --git a/bsd/gui5/qubes-icon-sender.c b/bsd/gui5/qubes-icon-sender.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9d1b856785d6cb3474d6aa314c0ba9f90b70542
+--- /dev/null
++++ b/bsd/gui5/qubes-icon-sender.c
+@@ -0,0 +1,199 @@
++/* qubes-icon-sender.c -- BSD GUI agent gui13: window icons to dom0, a C port of upstream
++ * window-icon-updater/icon-sender (Python + xcffib + asyncio, which these guests lack).
++ * Writes to stdout what icon-sender streams into qubes.WindowIconUpdater (run by
++ * qubes-icon-sender-run as "qubes-icon-sender | qrexec-client-vm dom0 qubes.WindowIconUpdater"):
++ * per window "<window id, decimal>\n<W> <H>\n" and W*H pixels as R,G,B,A bytes.
++ * Icons: _NET_WM_ICON (the preferred size 128, 96, 64, 48, 256, 512, 32, else the biggest, up to
++ * 1024), or for old X programs (xterm) the WM_HINTS icon pixmap (depth 1 or 24) with its mask.
++ * Sent for every top-level window at start, for a new window when it maps, and again when its
++ * _NET_WM_ICON changes. (Upstream's mask loop indexes rows by the height; this uses the width.)
++ * usage: qubes-icon-sender [-1]   (-1: one pass over the existing windows, then exit; for tests) */
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <X11/Xlib.h>
++#include <X11/Xutil.h>
++#include <X11/Xatom.h>
++
++#define ICON_MAX 1024
++static const int pref[][2] = { {128,128}, {96,96}, {64,64}, {48,48}, {256,256}, {512,512}, {32,32} };
++static Atom a_icon;
++static Window queue[4096];
++static int nqueue;
++
++static int
++xerr(Display *d, XErrorEvent *e)
++{
++	(void)d; (void)e;	/* windows come and go: BadWindow/BadDrawable/BadMatch are normal */
++	return 0;
++}
++
++static void
++out(const void *b, size_t n)
++{
++	const char *p = b;
++	while (n > 0) {
++		ssize_t w = write(1, p, n);
++		if (w < 0) { if (errno == EINTR) continue; exit(0); }	/* reader gone: the wrapper restarts */
++		p += w; n -= (size_t)w;
++	}
++}
++
++static void
++send_icon(Window w, unsigned iw, unsigned ih, const uint32_t *argb)
++{
++	char hdr[64];
++	size_t i, n = (size_t)iw * ih;
++	unsigned char *rgba = malloc(n * 4);
++	if (rgba == NULL) return;
++	for (i = 0; i < n; i++) {
++		uint32_t p = argb[i];
++		rgba[4 * i] = (p >> 16) & 0xff; rgba[4 * i + 1] = (p >> 8) & 0xff;
++		rgba[4 * i + 2] = p & 0xff; rgba[4 * i + 3] = p >> 24;
++	}
++	snprintf(hdr, sizeof(hdr), "%lu\n%u %u\n", (unsigned long)w, iw, ih);
++	out(hdr, strlen(hdr));
++	out(rgba, n * 4);
++	free(rgba);
++}
++
++/* _NET_WM_ICON: pairs of W H then W*H CARD32 (Xlib hands them over as longs) */
++static int
++net_wm_icon(Display *d, Window w)
++{
++	Atom t; int f; unsigned long n, after, i, best = 0, bw = 0, bh = 0;
++	unsigned char *raw = NULL; long *v;
++	int k, found = 0;
++	uint32_t *argb;
++
++	if (XGetWindowProperty(d, w, a_icon, 0, 64L * 1024 * 1024, False, XA_CARDINAL,
++	    &t, &f, &n, &after, &raw) != Success || raw == NULL)
++		return 0;
++	if (t != XA_CARDINAL || f != 32 || n < 3) { XFree(raw); return 0; }
++	v = (long *)raw;
++	for (k = 0; k < (int)(sizeof(pref) / sizeof(pref[0])) && !found; k++)
++		for (i = 0; i + 2 <= n; ) {
++			unsigned long iw = (unsigned long)v[i], ih = (unsigned long)v[i + 1];
++			if (iw == 0 || ih == 0 || i + 2 + iw * ih > n) break;
++			if ((int)iw == pref[k][0] && (int)ih == pref[k][1]) { best = i; bw = iw; bh = ih; found = 1; break; }
++			i += 2 + iw * ih;
++		}
++	if (!found)	/* the biggest acceptable one */
++		for (i = 0; i + 2 <= n; ) {
++			unsigned long iw = (unsigned long)v[i], ih = (unsigned long)v[i + 1];
++			if (iw == 0 || ih == 0 || i + 2 + iw * ih > n) break;
++			if (iw <= ICON_MAX && ih <= ICON_MAX && iw * ih > bw * bh) { best = i; bw = iw; bh = ih; found = 1; }
++			i += 2 + iw * ih;
++		}
++	if (!found) { XFree(raw); return 0; }
++	argb = malloc(bw * bh * 4);
++	if (argb) {
++		for (i = 0; i < bw * bh; i++) argb[i] = (uint32_t)v[best + 2 + i];
++		send_icon(w, (unsigned)bw, (unsigned)bh, argb);
++		free(argb);
++	}
++	XFree(raw);
++	return 1;
++}
++
++/* WM_HINTS icon pixmap (xterm and the like): depth 1 (grey) or 24, optional 1-bit mask */
++static int
++wm_hints_icon(Display *d, Window w)
++{
++	XWMHints *h = XGetWMHints(d, w);
++	Window r; int x, y; unsigned pw, ph, bw, depth, mw = 0, mh = 0, mdepth = 0, i, j;
++	XImage *img, *mimg = NULL;
++	uint32_t *argb;
++
++	if (h == NULL) return 0;
++	if (!(h->flags & IconPixmapHint) || !h->icon_pixmap ||
++	    !XGetGeometry(d, h->icon_pixmap, &r, &x, &y, &pw, &ph, &bw, &depth) ||
++	    (depth != 1 && depth != 24) || pw == 0 || ph == 0 || pw > ICON_MAX || ph > ICON_MAX) {
++		XFree(h); return 0;
++	}
++	img = XGetImage(d, h->icon_pixmap, 0, 0, pw, ph, AllPlanes, ZPixmap);
++	if (img == NULL) { XFree(h); return 0; }
++	if ((h->flags & IconMaskHint) && h->icon_mask &&
++	    XGetGeometry(d, h->icon_mask, &r, &x, &y, &mw, &mh, &bw, &mdepth) && mdepth == 1)
++		mimg = XGetImage(d, h->icon_mask, 0, 0, mw, mh, AllPlanes, ZPixmap);
++	argb = malloc((size_t)pw * ph * 4);
++	if (argb) {
++		for (j = 0; j < ph; j++)
++			for (i = 0; i < pw; i++) {
++				unsigned long p = XGetPixel(img, (int)i, (int)j);
++				uint32_t c = depth == 1 ? (p ? 0xff7f7f7fu : 0) : (uint32_t)(p & 0xffffff) | 0xff000000u;
++				if (mimg && i < mw && j < mh && !XGetPixel(mimg, (int)i, (int)j)) c &= 0x00ffffffu;
++				argb[j * pw + i] = c;
++			}
++		send_icon(w, pw, ph, argb);
++		free(argb);
++	}
++	if (mimg) XDestroyImage(mimg);
++	XDestroyImage(img);
++	XFree(h);
++	return 1;
++}
++
++static void
++describe(Display *d, Window w)
++{
++	if (!net_wm_icon(d, w)) wm_hints_icon(d, w);
++}
++
++static void
++watch(Display *d, Window w)
++{
++	XSelectInput(d, w, PropertyChangeMask);
++}
++
++int
++main(int argc, char **argv)
++{
++	Display *d = XOpenDisplay(NULL);
++	Window root, par, *kids = NULL;
++	unsigned nk, i;
++	int once = argc > 1 && strcmp(argv[1], "-1") == 0;
++
++	if (d == NULL) { fprintf(stderr, "qubes-icon-sender: cannot open display\n"); return 1; }
++	XSetErrorHandler(xerr);
++	a_icon = XInternAtom(d, "_NET_WM_ICON", False);
++	root = DefaultRootWindow(d);
++	XSelectInput(d, root, SubstructureNotifyMask);
++	if (XQueryTree(d, root, &root, &par, &kids, &nk)) {
++		for (i = 0; i < nk; i++) { watch(d, kids[i]); describe(d, kids[i]); }
++		if (kids) XFree(kids);
++	}
++	XFlush(d);
++	if (once) return 0;
++	for (;;) {
++		XEvent e;
++		int k;
++		XNextEvent(d, &e);
++		switch (e.type) {
++		case CreateNotify:
++			if (e.xcreatewindow.parent != root) break;
++			watch(d, e.xcreatewindow.window);
++			if (nqueue < (int)(sizeof(queue) / sizeof(queue[0]))) queue[nqueue++] = e.xcreatewindow.window;
++			break;
++		case MapNotify:
++			for (k = 0; k < nqueue; k++)
++				if (queue[k] == e.xmap.window) {
++					describe(d, e.xmap.window);
++					queue[k] = queue[--nqueue];
++					break;
++				}
++			break;
++		case DestroyNotify:
++			for (k = 0; k < nqueue; k++)
++				if (queue[k] == e.xdestroywindow.window) { queue[k] = queue[--nqueue]; break; }
++			break;
++		case PropertyNotify:
++			if (e.xproperty.atom == a_icon && e.xproperty.state == PropertyNewValue)
++				describe(d, e.xproperty.window);
++			break;
++		}
++	}
++}
+diff --git a/bsd/gui5/qubes-img-rgba.c b/bsd/gui5/qubes-img-rgba.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e791e739d322b2e948d8efa266d2eb6f413898dd
+--- /dev/null
++++ b/bsd/gui5/qubes-img-rgba.c
+@@ -0,0 +1,216 @@
++/* qubes-img-rgba.c -- BSD GUI agent (gui5): the image back end of qubes.GetImageRGBA.
++ * usage: qubes-img-rgba FILE [MAXSIZE]
++ * Reads a PNG (libpng) or an XPM (libXpm, no X display needed; color names
++ * other than #hex/None are looked up on :0 when it answers) and writes what
++ * upstream's "gm convert -depth 8 rgba:-" sends: a line "W H", then W*H*4
++ * bytes of RGBA. With MAXSIZE, a bigger image is scaled down (nearest
++ * neighbour) to fit MAXSIZE x MAXSIZE, keeping its aspect.  SVG is not
++ * supported (no renderer on these guests): exit 1, as upstream does for a
++ * file it can't read. */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <png.h>
++#include <X11/Xlib.h>
++#include <X11/xpm.h>
++
++static uint8_t *
++read_png(FILE *f, unsigned *w, unsigned *h)
++{
++	png_structp p;
++	png_infop i;
++	uint8_t *buf = NULL;
++	png_bytep *rows = NULL;
++	unsigned y;
++
++	if ((p = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL)) == NULL)
++		return NULL;
++	if ((i = png_create_info_struct(p)) == NULL) {
++		png_destroy_read_struct(&p, NULL, NULL);
++		return NULL;
++	}
++	if (setjmp(png_jmpbuf(p))) {
++		png_destroy_read_struct(&p, &i, NULL);
++		free(buf);
++		free(rows);
++		return NULL;
++	}
++	png_init_io(p, f);
++	png_read_info(p, i);
++	png_set_expand(p);
++	png_set_strip_16(p);
++	png_set_gray_to_rgb(p);
++	png_set_add_alpha(p, 0xff, PNG_FILLER_AFTER);
++	png_set_interlace_handling(p);
++	png_read_update_info(p, i);
++	*w = png_get_image_width(p, i);
++	*h = png_get_image_height(p, i);
++	if (*w == 0 || *h == 0 || *w > 8192 || *h > 8192 || png_get_rowbytes(p, i) != (size_t)*w * 4)
++		longjmp(png_jmpbuf(p), 1);
++	buf = malloc((size_t)*w * *h * 4);
++	rows = malloc(sizeof(*rows) * *h);
++	if (buf == NULL || rows == NULL)
++		longjmp(png_jmpbuf(p), 1);
++	for (y = 0; y < *h; y++)
++		rows[y] = buf + (size_t)y * *w * 4;
++	png_read_image(p, rows);
++	png_read_end(p, NULL);
++	png_destroy_read_struct(&p, &i, NULL);
++	free(rows);
++	return buf;
++}
++
++static int
++hexval(const char *s, int n)
++{
++	int v = 0, k;
++
++	for (k = 0; k < n; k++) {
++		char c = s[k];
++		v <<= 4;
++		if (c >= '0' && c <= '9') v |= c - '0';
++		else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
++		else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
++		else return -1;
++	}
++	return v;
++}
++
++/* "#rgb", "#rrggbb", "#rrrrggggbbbb", "None"; names through :0 if it answers */
++static uint32_t
++parse_color(const char *s, Display **dpy, int *tried)
++{
++	size_t n;
++	int k;
++
++	if (s == NULL || strcasecmp(s, "none") == 0)
++		return 0;
++	if (s[0] == '#') {
++		n = strlen(s + 1);
++		if (n == 3 || n == 6 || n == 12) {
++			int d = n / 3, c[3];
++			for (k = 0; k < 3; k++) {
++				c[k] = hexval(s + 1 + k * d, d);
++				if (c[k] < 0)
++					return 0xff000000u;
++				if (d == 1) c[k] *= 17;
++				if (d == 4) c[k] >>= 8;
++			}
++			return 0xff000000u | (uint32_t)c[0] | (uint32_t)c[1] << 8 | (uint32_t)c[2] << 16;
++		}
++		return 0xff000000u;
++	}
++	if (!*tried) {
++		*tried = 1;
++		*dpy = XOpenDisplay(getenv("DISPLAY") ? NULL : ":0");
++	}
++	if (*dpy != NULL) {
++		XColor xc;
++		if (XParseColor(*dpy, DefaultColormap(*dpy, DefaultScreen(*dpy)), s, &xc))
++			return 0xff000000u | (uint32_t)(xc.red >> 8) | (uint32_t)(xc.green >> 8) << 8 |
++			    (uint32_t)(xc.blue >> 8) << 16;
++	}
++	if (strcasecmp(s, "white") == 0) return 0xffffffffu;
++	return 0xff000000u;	/* unknown name: black */
++}
++
++static uint8_t *
++read_xpm(const char *path, unsigned *w, unsigned *h)
++{
++	XpmImage img;
++	Display *dpy = NULL;
++	int tried = 0;
++	uint32_t *pal;
++	uint8_t *buf;
++	unsigned k, n;
++
++	memset(&img, 0, sizeof(img));
++	if (XpmReadFileToXpmImage((char *)path, &img, NULL) != XpmSuccess)
++		return NULL;
++	*w = img.width;
++	*h = img.height;
++	if (*w == 0 || *h == 0 || *w > 8192 || *h > 8192 || img.ncolors == 0) {
++		XpmFreeXpmImage(&img);
++		return NULL;
++	}
++	pal = calloc(img.ncolors, sizeof(*pal));
++	buf = malloc((size_t)*w * *h * 4);
++	if (pal == NULL || buf == NULL) {
++		XpmFreeXpmImage(&img);
++		free(pal);
++		free(buf);
++		return NULL;
++	}
++	for (k = 0; k < img.ncolors; k++) {
++		XpmColor *c = &img.colorTable[k];
++		const char *s = c->c_color ? c->c_color : c->g_color ? c->g_color :
++		    c->g4_color ? c->g4_color : c->m_color;
++		pal[k] = parse_color(s, &dpy, &tried);
++	}
++	n = *w * *h;
++	for (k = 0; k < n; k++) {
++		uint32_t v = img.data[k] < img.ncolors ? pal[img.data[k]] : 0;
++		buf[k * 4 + 0] = v & 0xff;
++		buf[k * 4 + 1] = (v >> 8) & 0xff;
++		buf[k * 4 + 2] = (v >> 16) & 0xff;
++		buf[k * 4 + 3] = (v >> 24) & 0xff;
++	}
++	if (dpy)
++		XCloseDisplay(dpy);
++	free(pal);
++	XpmFreeXpmImage(&img);
++	return buf;
++}
++
++int
++main(int argc, char **argv)
++{
++	unsigned w = 0, h = 0, max = 0, ow, oh, x, y;
++	uint8_t magic[8], *buf = NULL, *out;
++	FILE *f;
++
++	if (argc < 2 || argc > 3) {
++		fprintf(stderr, "usage: qubes-img-rgba FILE [MAXSIZE]\n");
++		return 2;
++	}
++	if (argc == 3)
++		max = (unsigned)strtoul(argv[2], NULL, 10);
++	if ((f = fopen(argv[1], "rb")) == NULL)
++		return 1;
++	if (fread(magic, 1, 8, f) == 8 && png_sig_cmp(magic, 0, 8) == 0) {
++		rewind(f);
++		buf = read_png(f, &w, &h);
++		fclose(f);
++	} else {
++		fclose(f);
++		buf = read_xpm(argv[1], &w, &h);
++	}
++	if (buf == NULL) {
++		fprintf(stderr, "qubes-img-rgba: %s: not a PNG or XPM image this tool can read\n", argv[1]);
++		return 1;
++	}
++	ow = w;
++	oh = h;
++	if (max > 0 && (w > max || h > max)) {
++		if (w >= h) { ow = max; oh = (unsigned)((uint64_t)h * max / w); }
++		else { oh = max; ow = (unsigned)((uint64_t)w * max / h); }
++		if (ow == 0) ow = 1;
++		if (oh == 0) oh = 1;
++	}
++	printf("%u %u\n", ow, oh);
++	if (ow == w && oh == h) {
++		fwrite(buf, 4, (size_t)w * h, stdout);
++	} else {
++		if ((out = malloc((size_t)ow * oh * 4)) == NULL)
++			return 1;
++		for (y = 0; y < oh; y++)
++			for (x = 0; x < ow; x++)
++				memcpy(out + ((size_t)y * ow + x) * 4,
++				    buf + ((size_t)(y * h / oh) * w + (x * w / ow)) * 4, 4);
++		fwrite(out, 4, (size_t)ow * oh, stdout);
++		free(out);
++	}
++	free(buf);
++	return fflush(stdout) == 0 ? 0 : 1;
++}
+diff --git a/bsd/gui5/qubes-keymap b/bsd/gui5/qubes-keymap
+new file mode 100644
+index 0000000000000000000000000000000000000000..94e4bfa0516651edeff1b5c2133537d069f6c749
+--- /dev/null
++++ b/bsd/gui5/qubes-keymap
+@@ -0,0 +1,41 @@
++#!/bin/sh
++# qubes-keymap -- BSD GUI agent (gui12): keyboard layout from dom0, a port of upstream
++# appvm-scripts/usr/lib/qubes/qubes-keymap.sh. dom0 writes the qube's keyboard_layout property
++# to qubesdb /keyboard-layout as "layout+variant+options" (e.g. "de+nodeadkeys+", default "us++");
++# this applies it with setxkbmap on every X display at session start and again on each change
++# (qubesdb-watch), adding "us" as a second layout as upstream does (except for us and si).
++# Started by the GUI session script as the session user; ends when the X server is gone.
++PATH=/opt/qubes/bin:/usr/local/bin:/usr/X11R6/bin:/bin:/usr/bin
++export PATH
++log() { logger -t qubes-keymap "$*" 2>/dev/null; }
++command -v setxkbmap >/dev/null 2>&1 || { log "no setxkbmap: keyboard layout not applied"; exit 0; }
++
++set_keyboard_layout() {
++	KEYMAP=${1:-us}
++	KEYMAP_LAYOUT=$(echo "$KEYMAP"+ | cut -f 1 -d +)
++	KEYMAP_VARIANT=$(echo "$KEYMAP"+ | cut -f 2 -d +)
++	KEYMAP_OPTIONS=$(echo "$KEYMAP"+ | cut -f 3 -d +)
++	[ -n "$KEYMAP_LAYOUT" ] || KEYMAP_LAYOUT=us
++	if [ "$KEYMAP_LAYOUT" != us ] && [ "$KEYMAP_LAYOUT" != si ]; then
++		KEYMAP_LAYOUT="$KEYMAP_LAYOUT,us"
++		KEYMAP_VARIANT="$KEYMAP_VARIANT,"
++	fi
++	set -- -layout "$KEYMAP_LAYOUT"
++	[ -n "$KEYMAP_VARIANT" ] && set -- "$@" -variant "$KEYMAP_VARIANT"
++	# a bare -option clears earlier options; upstream only clears when new ones are given, so going
++	# back from "us++ctrl:nocaps" to "us++" kept ctrl:nocaps there
++	set -- "$@" -option
++	[ -n "$KEYMAP_OPTIONS" ] && set -- "$@" -option "$KEYMAP_OPTIONS"
++	for x in /tmp/.X11-unix/X*; do
++		[ -S "$x" ] || continue
++		d=${x##*/X}
++		if setxkbmap -display ":$d" "$@" 2>/dev/null; then log "display :$d: $KEYMAP"; else log "display :$d: setxkbmap $* failed"; fi
++	done
++}
++
++k=$(qubesdb-read /keyboard-layout 2>/dev/null)
++[ -n "$k" ] && set_keyboard_layout "$k"
++while [ -S /tmp/.X11-unix/X0 ] && qubesdb-watch /keyboard-layout >/dev/null 2>&1; do
++	k=$(qubesdb-read /keyboard-layout 2>/dev/null)
++	[ -n "$k" ] && set_keyboard_layout "$k"
++done
+diff --git a/bsd/gui5/qubes-set-monitor-layout.c b/bsd/gui5/qubes-set-monitor-layout.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a79e40cd9d03faa89aa201d76279e99bfdcb80b6
+--- /dev/null
++++ b/bsd/gui5/qubes-set-monitor-layout.c
+@@ -0,0 +1,172 @@
++/* qubes-set-monitor-layout.c -- BSD GUI agent (gui5): qubes.SetMonitorLayout.
++ * Upstream's qubes-set-monitor-layout is bash + xrandr + cvt; FreeBSD's image has
++ * no xrandr, so this does the same through libXrandr on :0.
++ * stdin: one line per dom0 monitor "W H X Y [W_MM H_MM]" (as upstream).
++ * For monitor n it makes the mode "QB<W>x<H>" if missing (timings as
++ * qubes-run-xorg's modeline: totals W+3 / H+3, about 60 Hz), adds it to
++ * output DUMMY<n>, sets the screen size to the bounding box, puts the mode on
++ * the output's CRTC at X,Y, sets WIDTH_MM/HEIGHT_MM when given, and switches
++ * the remaining DUMMY outputs off.
++ * usage: qubes-set-monitor-layout        (reads stdin)
++ *        qubes-set-monitor-layout -q     (prints "screen WxH" and each active output)
++ * Waits up to 30 s for :0. Exit 0 when the layout is set. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <X11/Xlib.h>
++#include <X11/Xatom.h>
++#include <X11/extensions/Xrandr.h>
++
++#define MAXMON 16
++
++struct mon { int w, h, x, y, wmm, hmm; };
++
++static RRMode
++find_or_make_mode(Display *d, Window root, XRRScreenResources **res, int w, int h)
++{
++	char name[64];
++	XRRModeInfo mi;
++	int k;
++
++	snprintf(name, sizeof(name), "QB%dx%d", w, h);
++	for (k = 0; k < (*res)->nmode; k++)
++		if (strcmp((*res)->modes[k].name, name) == 0)
++			return (*res)->modes[k].id;
++	memset(&mi, 0, sizeof(mi));
++	mi.width = w;
++	mi.height = h;
++	mi.hSyncStart = w + 1;
++	mi.hSyncEnd = w + 2;
++	mi.hTotal = w + 3;
++	mi.vSyncStart = h + 1;
++	mi.vSyncEnd = h + 2;
++	mi.vTotal = h + 3;
++	mi.dotClock = (unsigned long)mi.hTotal * mi.vTotal * 60;
++	if (mi.dotClock > 300000000UL)
++		mi.dotClock = 300000000UL;	/* dummyqbs' maximum */
++	mi.name = name;
++	mi.nameLength = strlen(name);
++	{
++		RRMode m = XRRCreateMode(d, root, &mi);
++		XRRFreeScreenResources(*res);
++		*res = XRRGetScreenResources(d, root);
++		return m;
++	}
++}
++
++static void
++set_mm(Display *d, RROutput o, const char *prop, int v)
++{
++	Atom a = XInternAtom(d, prop, True);
++	long val = v;
++
++	if (a != None)
++		XRRChangeOutputProperty(d, o, a, XA_INTEGER, 32, PropModeReplace,
++		    (unsigned char *)&val, 1);
++}
++
++int
++main(int argc, char **argv)
++{
++	struct mon m[MAXMON];
++	int n = 0, k, i, sw = 0, sh = 0, tries;
++	char line[256];
++	Display *d = NULL;
++	Window root;
++	XRRScreenResources *res;
++	RROutput outs[MAXMON];
++	int nouts = 0;
++
++	for (tries = 0; tries < 300 && (d = XOpenDisplay(":0")) == NULL; tries++)
++		usleep(100000);
++	if (d == NULL) {
++		fprintf(stderr, "qubes-set-monitor-layout: no display :0\n");
++		return 1;
++	}
++	root = DefaultRootWindow(d);
++	if ((res = XRRGetScreenResources(d, root)) == NULL) {
++		fprintf(stderr, "qubes-set-monitor-layout: no RandR\n");
++		return 1;
++	}
++	/* the DUMMY<n> outputs, in name order */
++	for (i = 0; i < MAXMON; i++) {
++		char want[32];
++		snprintf(want, sizeof(want), "DUMMY%d", i);
++		for (k = 0; k < res->noutput; k++) {
++			XRROutputInfo *oi = XRRGetOutputInfo(d, res, res->outputs[k]);
++			int hit = oi && strcmp(oi->name, want) == 0;
++			if (oi) XRRFreeOutputInfo(oi);
++			if (hit) { outs[nouts++] = res->outputs[k]; break; }
++		}
++		if (k == res->noutput)
++			break;
++	}
++	if (argc == 2 && strcmp(argv[1], "-q") == 0) {
++		printf("screen %dx%d\n", DisplayWidth(d, DefaultScreen(d)), DisplayHeight(d, DefaultScreen(d)));
++		for (i = 0; i < nouts; i++) {
++			XRROutputInfo *oi = XRRGetOutputInfo(d, res, outs[i]);
++			if (oi && oi->crtc) {
++				XRRCrtcInfo *ci = XRRGetCrtcInfo(d, res, oi->crtc);
++				if (ci) {
++					printf("%s %ux%u+%d+%d\n", oi->name, ci->width, ci->height, ci->x, ci->y);
++					XRRFreeCrtcInfo(ci);
++				}
++			}
++			if (oi) XRRFreeOutputInfo(oi);
++		}
++		return 0;
++	}
++	while (n < MAXMON && fgets(line, sizeof(line), stdin)) {
++		struct mon t = { 0, 0, 0, 0, 0, 0 };
++		if (sscanf(line, "%d %d %d %d %d %d", &t.w, &t.h, &t.x, &t.y, &t.wmm, &t.hmm) < 4)
++			continue;
++		if (t.w < 1 || t.h < 1 || t.w > 16384 || t.h > 16384 || t.x < 0 || t.y < 0)
++			continue;
++		m[n++] = t;
++	}
++	if (n == 0) {
++		fprintf(stderr, "qubes-set-monitor-layout: no layout on stdin\n");
++		return 1;
++	}
++	if (n > nouts) {
++		fprintf(stderr, "qubes-set-monitor-layout: %d monitors, only %d DUMMY outputs\n", n, nouts);
++		n = nouts;
++	}
++	for (i = 0; i < n; i++) {
++		if (m[i].x + m[i].w > sw) sw = m[i].x + m[i].w;
++		if (m[i].y + m[i].h > sh) sh = m[i].y + m[i].h;
++	}
++	XGrabServer(d);
++	/* switch off every CRTC first, so the screen can shrink */
++	for (k = 0; k < res->ncrtc; k++)
++		XRRSetCrtcConfig(d, res, res->crtcs[k], CurrentTime, 0, 0, None, RR_Rotate_0, NULL, 0);
++	XRRSetScreenSize(d, root, sw, sh, (int)(sw * 25.4 / 96), (int)(sh * 25.4 / 96));
++	for (i = 0; i < n; i++) {
++		RRMode mode = find_or_make_mode(d, root, &res, m[i].w, m[i].h);
++		XRROutputInfo *oi;
++		XRRAddOutputMode(d, outs[i], mode);
++		oi = XRRGetOutputInfo(d, res, outs[i]);
++		if (oi == NULL || oi->ncrtc == 0) {
++			fprintf(stderr, "qubes-set-monitor-layout: DUMMY%d has no CRTC\n", i);
++			XUngrabServer(d);
++			return 1;
++		}
++		if (XRRSetCrtcConfig(d, res, oi->crtcs[i < oi->ncrtc ? i : 0], CurrentTime, m[i].x, m[i].y,
++		    mode, RR_Rotate_0, &outs[i], 1) != RRSetConfigSuccess) {
++			fprintf(stderr, "qubes-set-monitor-layout: setting DUMMY%d failed\n", i);
++			XUngrabServer(d);
++			return 1;
++		}
++		if (m[i].wmm > 0 && m[i].hmm > 0) {
++			set_mm(d, outs[i], "WIDTH_MM", m[i].wmm);
++			set_mm(d, outs[i], "HEIGHT_MM", m[i].hmm);
++		}
++		XRRFreeOutputInfo(oi);
++	}
++	XUngrabServer(d);
++	XSync(d, False);
++	XRRFreeScreenResources(res);
++	XCloseDisplay(d);
++	return 0;
++}
+diff --git a/bsd/gui5/rpc-config/qubes.SelectDirectory b/bsd/gui5/rpc-config/qubes.SelectDirectory
+new file mode 100644
+index 0000000000000000000000000000000000000000..094e56c27ff9a901c9cffd338d1dcc454df3589d
+--- /dev/null
++++ b/bsd/gui5/rpc-config/qubes.SelectDirectory
+@@ -0,0 +1 @@
++wait-for-session=1
+diff --git a/bsd/gui5/rpc-config/qubes.SelectFile b/bsd/gui5/rpc-config/qubes.SelectFile
+new file mode 100644
+index 0000000000000000000000000000000000000000..094e56c27ff9a901c9cffd338d1dcc454df3589d
+--- /dev/null
++++ b/bsd/gui5/rpc-config/qubes.SelectFile
+@@ -0,0 +1 @@
++wait-for-session=1
+diff --git a/bsd/gui5/rpc-config/qubes.ShowInTerminal b/bsd/gui5/rpc-config/qubes.ShowInTerminal
+new file mode 100644
+index 0000000000000000000000000000000000000000..094e56c27ff9a901c9cffd338d1dcc454df3589d
+--- /dev/null
++++ b/bsd/gui5/rpc-config/qubes.ShowInTerminal
+@@ -0,0 +1 @@
++wait-for-session=1
+diff --git a/bsd/gui5/rpc-config/qubes.StartApp b/bsd/gui5/rpc-config/qubes.StartApp
+new file mode 100644
+index 0000000000000000000000000000000000000000..094e56c27ff9a901c9cffd338d1dcc454df3589d
+--- /dev/null
++++ b/bsd/gui5/rpc-config/qubes.StartApp
+@@ -0,0 +1 @@
++wait-for-session=1
+diff --git a/bsd/gui5/rpc-config/qubes.VMExecGUI b/bsd/gui5/rpc-config/qubes.VMExecGUI
+new file mode 100644
+index 0000000000000000000000000000000000000000..094e56c27ff9a901c9cffd338d1dcc454df3589d
+--- /dev/null
++++ b/bsd/gui5/rpc-config/qubes.VMExecGUI
+@@ -0,0 +1 @@
++wait-for-session=1
+diff --git a/bsd/gui5/rpc/qubes-desktop-run b/bsd/gui5/rpc/qubes-desktop-run
+new file mode 100755
+index 0000000000000000000000000000000000000000..2078d61649fe76c29bc602817db662f75a83e386
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes-desktop-run
+@@ -0,0 +1,56 @@
++#!/bin/sh
++# qubes-desktop-run ID|FILE -- BSD GUI agent (gui10c): start a .desktop entry on :0,
++# as upstream's qubesagent.xdg launch does for qubes.StartApp: the Exec line
++# without its field codes (%f %F %u %U and the like; %% stays a %), in an
++# xterm when Terminal=true, detached from the caller. Run as the session user.
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin
++export PATH
++# gui10c: the agent may start the service without a usable HOME (the bench's FreeBSD StartApp
++# searched only XDG_DATA_DIRS). Take the user's home from passwd, so ~/.local/share/applications
++# (XDG_DATA_HOME) is searched first, as upstream's pyxdg lookup does.
++pwhome=$(awk -F: -v u="$(id -un)" '$1 == u {print $6}' /etc/passwd)
++if [ -n "$pwhome" ] && [ "${HOME:-}" != "$pwhome" ] && [ ! -d "${HOME:-/nonexistent}/.local/share/applications" ]; then
++	HOME=$pwhome; export HOME
++fi
++[ -n "${DISPLAY:-}" ] || DISPLAY=:0
++export DISPLAY
++[ -n "${XAUTHORITY:-}" ] || { [ -f "$HOME/.Xauthority" ] && XAUTHORITY=$HOME/.Xauthority && export XAUTHORITY; }
++arg=${1:?usage: qubes-desktop-run ID|FILE}
++file=
++case $arg in
++/*) [ -f "$arg" ] && file=$arg ;;
++*)
++	id=${arg%.desktop}
++	oldifs=$IFS; IFS=:
++	set -- "${XDG_DATA_HOME:-$HOME/.local/share}" ${XDG_DATA_DIRS:-/usr/local/share/:/usr/share/:/usr/X11R6/share/}
++	IFS=$oldifs
++	for dir in "$@"; do
++		apps=${dir%/}/applications
++		[ -d "$apps" ] || continue
++		f=$( (cd "$apps" && find . -name '*.desktop' -type f) | while IFS= read -r rel; do
++			r=${rel#./}; c=$(printf '%s' "${r%.desktop}" | tr / -)
++			[ "$c" = "$id" ] && { echo "$apps/$r"; break; }
++		done)
++		[ -n "$f" ] && { file=$f; break; }
++	done ;;
++esac
++if [ -z "$file" ]; then
++	echo "$arg not found in ${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share/:/usr/share/:/usr/X11R6/share/}" >&2
++	exit 1
++fi
++eval "$(awk '
++/^\[/ { g = (tolower($0) == "[desktop entry]"); next }
++!g { next }
++/^Exec *=/ && !e { sub(/^Exec *= */, ""); e = $0 }
++/^Terminal *= *true/ { t = 1 }
++/^Path *=/ && !p { sub(/^Path *= */, ""); p = $0 }
++END {
++	gsub(/%[fFuUdDnNickvm]/, "", e); gsub(/%%/, "%", e)
++	gsub(/\047/, "\047\\\047\047", e); gsub(/\047/, "\047\\\047\047", p)
++	printf "EXEC=\047%s\047 TERM_=%d WD=\047%s\047\n", e, t, p
++}' "$file")"
++[ -n "$EXEC" ] || { echo "$file has no Exec line" >&2; exit 1; }
++[ -n "$WD" ] && cd "$WD" 2>/dev/null
++if [ "$TERM_" = 1 ]; then EXEC="xterm -e $EXEC"; fi
++nohup /bin/sh -c "exec $EXEC" > /dev/null 2>&1 < /dev/null &
++exit 0
+diff --git a/bsd/gui5/rpc/qubes-gui-ask b/bsd/gui5/rpc/qubes-gui-ask
+new file mode 100755
+index 0000000000000000000000000000000000000000..c905727e92d5a648c3537a44c9f8d8a83f33cd96
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes-gui-ask
+@@ -0,0 +1,28 @@
++#!/bin/sh
++# qubes-gui-ask file|directory -- BSD GUI agent (gui5): the chooser behind
++# qubes.SelectFile / qubes.SelectDirectory. Upstream runs zenity --file-selection;
++# these guests have no GTK, so an xterm asks for a path (with ls to look around)
++# until an existing one of the right kind is given, and prints it. Empty input
++# or closing the window cancels (exit 1, as zenity on cancel).
++PATH=/usr/local/bin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
++export PATH
++[ -n "${DISPLAY:-}" ] || DISPLAY=:0
++export DISPLAY
++kind=${1:-file}
++umask 077
++d=$(mktemp -d /tmp/qsel-XXXXXXXX) || exit 1
++trap 'rm -rf -- "$d"' EXIT
++xterm -title "Qubes: select a $kind" -geometry 90x24 -e /bin/sh -c '
++	cd "$HOME" 2>/dev/null
++	while :; do
++		printf "Qubes: type the path of a %s (empty to cancel; ls DIR to look):\n> " "$1"
++		IFS= read -r p || exit 0
++		[ -n "$p" ] || exit 0
++		case $p in "ls "*) ls -la "${p#ls }"; continue ;; ls) ls -la; continue ;; esac
++		case $p in "~/"*) p=$HOME/${p#\~/} ;; /*) ;; *) p=$PWD/$p ;; esac
++		if [ "$1" = directory ] && [ -d "$p" ]; then printf "%s\n" "$p" > "$2/answer"; exit 0; fi
++		if [ "$1" = file ] && [ -f "$p" ]; then printf "%s\n" "$p" > "$2/answer"; exit 0; fi
++		echo "not an existing $1: $p"
++	done' qubes-gui-ask "$kind" "$d"
++[ -s "$d/answer" ] || exit 1
++cat "$d/answer"
+diff --git a/bsd/gui5/rpc/qubes-xdg-icon b/bsd/gui5/rpc/qubes-xdg-icon
+new file mode 100755
+index 0000000000000000000000000000000000000000..2ef1d8add5916f71010932ed5e1a41e9dae074fc
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes-xdg-icon
+@@ -0,0 +1,41 @@
++#!/bin/sh
++# qubes-xdg-icon NAME -- BSD GUI agent (gui10): print the file of an icon theme icon (or an
++# absolute path), as upstream's /usr/lib/qubes/xdg-icon does with pyxdg at size 512.
++# Themes: Adwaita, gnome, hicolor first, then every other installed theme (AdwaitaLegacy and
++# the like), then the pixmaps dirs. In a theme a scalable SVG wins when rsvg-convert is
++# there to render it (it fits any size, as in pyxdg); otherwise the biggest PNG/XPM.
++# gui5 looked only in hicolor/Adwaita at fixed sizes and missed e.g. utilities-terminal,
++# which these guests have only in AdwaitaLegacy.
++n=$1
++[ -n "$n" ] || exit 1
++case $n in */*|.*) case $n in /*) [ -r "$n" ] && { echo "$n"; exit 0; } ;; esac; exit 1 ;; esac
++svg=; command -v rsvg-convert >/dev/null 2>&1 && svg=1
++bases="${HOME:-/nonexistent}/.local/share/icons ${HOME:-/nonexistent}/.icons /usr/local/share/icons /usr/share/icons /usr/X11R6/share/icons"
++pick() { # theme dir -> best file for $n, or nothing
++	find "$1" \( -name "$n.png" -o -name "$n.xpm" -o -name "$n.svg" \) 2>/dev/null | awk -v svg="$svg" -v t="$1" '
++	{ rel = substr($0, length(t) + 2); split(rel, p, "/"); d = p[1]; s = 0
++	  if ($0 ~ /\.svg$/) { if (svg == "") next; s = 100000 }
++	  else if (d ~ /^[0-9]+x[0-9]+(@[0-9]+x?)?$/) { split(d, q, "x"); s = q[1] + 0 }
++	  else if (d ~ /^[0-9]+$/) s = d + 0
++	  if (s > best) { best = s; f = $0 } }
++	END { if (f != "") print f }'
++}
++for th in Adwaita gnome hicolor; do
++	for b in $bases; do [ -d "$b/$th" ] || continue; f=$(pick "$b/$th"); [ -n "$f" ] && { echo "$f"; exit 0; }; done
++done
++for b in $bases; do
++	[ -d "$b" ] || continue
++	for t in $(ls "$b" 2>/dev/null | sort); do
++		case $t in Adwaita|gnome|hicolor) continue ;; esac
++		[ -d "$b/$t" ] || continue
++		f=$(pick "$b/$t"); [ -n "$f" ] && { echo "$f"; exit 0; }
++	done
++done
++for d in /usr/local/share/pixmaps /usr/share/pixmaps /usr/X11R6/share/pixmaps /usr/X11R6/include/X11/pixmaps; do
++	for ext in png xpm ${svg:+svg}; do [ -r "$d/$n.$ext" ] && { echo "$d/$n.$ext"; exit 0; }; done
++	# xterm's icons come in sizes: name_48x48.xpm and the like
++	for size in 48x48 32x32 16x16; do
++		for ext in png xpm; do [ -r "$d/${n}_$size.$ext" ] && { echo "$d/${n}_$size.$ext"; exit 0; }; done
++	done
++done
++exit 1
+diff --git a/bsd/gui5/rpc/qubes.GetAppmenus b/bsd/gui5/rpc/qubes.GetAppmenus
+new file mode 100755
+index 0000000000000000000000000000000000000000..43ea1bfa9ecfc95649c8985d1083a372034ead45
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.GetAppmenus
+@@ -0,0 +1,62 @@
++#!/bin/sh
++# qubes.GetAppmenus -- BSD GUI agent (gui10b); port of core-agent-linux v4.3.48's (bash + gawk).
++# Sends the .desktop entries of the directories that persist across restarts:
++# every one with full persistence (template, standalone), only those on /rw's
++# device with rw-only (app qube), none otherwise. One line per key:
++# "<id>:<Key>=<Value>", Exec rewritten to "Exec=qubes-desktop-run <id>"; the
++# <id> is the path below applications/ with / turned into -. Entries with
++# NoDisplay=true or Categories=Screensaver; are left out; only the
++# [Desktop Entry] group is read.
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin
++export PATH
++qdb() { qubesdb-read "$1" 2>/dev/null; }
++if [ -z "${XDG_DATA_HOME:-}" ]; then
++	user=$(id -un)
++	if [ "$user" = root ]; then
++		user=$(qdb /default-user); [ -n "$user" ] || user=user
++		case "$user" in root|toor) user=user ;; esac
++	fi
++	home=$(awk -F: -v u="$user" '$1 == u {print $6}' /etc/passwd)
++	XDG_DATA_HOME="${home:-/nonexistent}/.local/share"
++fi
++[ -n "${XDG_DATA_DIRS:-}" ] || XDG_DATA_DIRS=/usr/local/share/:/usr/share/:/usr/X11R6/share/
++persistence=$(qdb /qubes-vm-persistence); [ -n "$persistence" ] || persistence=full
++rwdev=$(stat -f %d /rw 2>/dev/null)
++# gui10b: on /rw? Linux compares device numbers only; here /home can be a nullfs mount of
++# /rw/home (FreeBSD app qubes: its own device number) or a link into /rw, so also accept a
++# dir that df shows mounted from under /rw, or whose real path is under /rw.
++onrw() {
++	[ -n "$rwdev" ] || return 1
++	[ "$(stat -f %d "$1" 2>/dev/null)" = "$rwdev" ] && return 0
++	src=$(df -P "$1" 2>/dev/null | awk 'NR == 2 {print $1}')
++	case $src in /rw|/rw/*) return 0 ;; esac
++	r=$(cd "$1" 2>/dev/null && pwd -P)
++	case $r in /rw|/rw/*) return 0 ;; esac
++	return 1
++}
++oldifs=$IFS; IFS=:
++set -- "$XDG_DATA_HOME" $XDG_DATA_DIRS
++IFS=$oldifs
++for dir in "$@"; do
++	case $dir in /*) ;; *) continue ;; esac
++	apps=${dir%/}/applications
++	[ -d "$apps" ] || continue
++	case $persistence in
++	full) ;;
++	rw-only) onrw "$dir" || continue ;;
++	*) continue ;;
++	esac
++	(cd "$apps" && find . -name '*.desktop' -type f) | while IFS= read -r rel; do
++		id=${rel#./}; id=$(printf '%s' "$id" | tr / -)
++		awk -v id="$id" '
++		/^\[/ { if (tolower($0) == "[desktop entry]" && !ingroup) { ingroup = 1; next } exit }
++		!ingroup { next }
++		/^Exec *=/ { entry = entry id ":Exec=qubes-desktop-run " id "\n"; next }
++		/^NoDisplay *= *true$/ { drop = 1; exit }
++		/^Categories *= *Screensaver;$/ { drop = 1; exit }
++		/=/ { entry = entry id ":" $0 "\n" }
++		END { if (!drop) print entry }
++		' "$apps/$rel" 2>/dev/null
++	done
++done
++exit 0
+diff --git a/bsd/gui5/rpc/qubes.GetImageRGBA b/bsd/gui5/rpc/qubes.GetImageRGBA
+new file mode 100755
+index 0000000000000000000000000000000000000000..c8d2e541c308ffde26b6cc551075c042ed4baa82
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.GetImageRGBA
+@@ -0,0 +1,39 @@
++#!/bin/sh
++# qubes.GetImageRGBA -- BSD GUI agent (gui10); as core-agent-linux v4.3.48's, with
++# qubes-img-rgba (libpng + libXpm) in place of GraphicsMagick: PNG and XPM, and SVG
++# through rsvg-convert when it is installed (rendered at its own size, as upstream).
++# stdin: a file name, "xdgicon:<name>", or "-" / "<type>:-" followed by the image.
++# stdout: "W H", then W*H*4 bytes of RGBA. Exit 1 when the image can't be read.
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin
++export PATH
++set -e
++read -r filename
++ICON_MAXSIZE=512
++max=
++tmp=
++case $filename in
++xdgicon:*)
++	filename=$(qubes-xdg-icon "${filename#xdgicon:}")
++	[ -n "$filename" ]
++	max=$ICON_MAXSIZE ;;
++-|*:-)
++	tmp=$(mktemp /tmp/qimg-XXXXXXXX)
++	trap 'rm -f "$tmp" "${png:-}"' EXIT
++	cat > "$tmp"
++	filename=$tmp ;;
++*)
++	if [ ! -r "$filename" ] && [ -r "${filename#*:}" ]; then filename=${filename#*:}; fi
++	[ -r "$filename" ] || exit 1 ;;
++esac
++isvg=
++case $filename in *.svg|*.SVG|*.svgz) isvg=1 ;;
++*) dd if="$filename" bs=512 count=1 2>/dev/null | grep -q '<svg' && isvg=1 ;; esac
++case $isvg in
++1)
++	command -v rsvg-convert >/dev/null 2>&1 || exit 1
++	png=$(mktemp /tmp/qimg-XXXXXXXX)
++	trap 'rm -f "$tmp" "$png"' EXIT
++	rsvg-convert -f png -o "$png" "$filename" 2>/dev/null || exit 1
++	filename=$png ;;
++esac
++qubes-img-rgba "$filename" $max
+diff --git a/bsd/gui5/rpc/qubes.SelectDirectory b/bsd/gui5/rpc/qubes.SelectDirectory
+new file mode 100755
+index 0000000000000000000000000000000000000000..9f6822e43cd414046fc5730f4e53ab896e083637
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.SelectDirectory
+@@ -0,0 +1,4 @@
++#!/bin/sh
++# qubes.SelectDirectory -- BSD GUI agent (gui5); upstream: zenity --file-selection --directory.
++PATH=/opt/qubes/libexec:/usr/local/libexec/qubes:/usr/local/bin:/bin:/usr/bin; export PATH
++exec qubes-gui-ask directory
+diff --git a/bsd/gui5/rpc/qubes.SelectFile b/bsd/gui5/rpc/qubes.SelectFile
+new file mode 100755
+index 0000000000000000000000000000000000000000..a2fabafdb2e76073741bbd7f9c3c4ccfcde92ba8
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.SelectFile
+@@ -0,0 +1,4 @@
++#!/bin/sh
++# qubes.SelectFile -- BSD GUI agent (gui5); upstream: zenity --file-selection.
++PATH=/opt/qubes/libexec:/usr/local/libexec/qubes:/usr/local/bin:/bin:/usr/bin; export PATH
++exec qubes-gui-ask file
+diff --git a/bsd/gui5/rpc/qubes.SetMonitorLayout b/bsd/gui5/rpc/qubes.SetMonitorLayout
+new file mode 100755
+index 0000000000000000000000000000000000000000..659c2099ca707cccc546437e28deb1f5d49aaa85
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.SetMonitorLayout
+@@ -0,0 +1,5 @@
++#!/bin/sh
++# qubes.SetMonitorLayout -- BSD GUI agent (gui5); upstream: qubes-set-monitor-layout (bash + xrandr + cvt).
++# stdin: "W H X Y [W_MM H_MM]" per monitor; done through libXrandr on :0.
++PATH=/opt/qubes/libexec:/usr/local/libexec/qubes:/usr/local/bin:/bin:/usr/bin; export PATH
++exec qubes-set-monitor-layout
+diff --git a/bsd/gui5/rpc/qubes.ShowInTerminal b/bsd/gui5/rpc/qubes.ShowInTerminal
+new file mode 100755
+index 0000000000000000000000000000000000000000..b8c615c807527e1efe5157910a6ee6126f079294
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.ShowInTerminal
+@@ -0,0 +1,22 @@
++#!/bin/sh
++# qubes.ShowInTerminal -- BSD GUI agent (gui5). Upstream (bash + socat) puts the
++# service's stdin/stdout on the tty of a new 80x24 xterm, raw. These guests have no
++# socat: a FIFO pair carries the bytes, and the xterm side runs "stty raw -echo"
++# and copies its tty to and from them.
++PATH=/usr/local/bin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
++export PATH
++[ -n "${DISPLAY:-}" ] || DISPLAY=:0
++export DISPLAY
++umask 077
++d=$(mktemp -d /tmp/qsit-XXXXXXXX) || exit 1
++case $d in /tmp/qsit-*) ;; *) echo 'Error: unexpected temp dir.' >&2; exit 1 ;; esac
++trap 'rm -rf -- "$d"' EXIT
++mkfifo "$d/in" "$d/out" || exit 1
++xterm -geometry 80x24 -e /bin/sh -c "stty raw -echo; cat < '$d/out' & cat > '$d/in'; kill \$! 2>/dev/null" &
++xt=$!
++cat < "$d/in" &
++rd=$!
++cat > "$d/out"
++wait $xt
++kill $rd 2>/dev/null
++exit 0
+diff --git a/bsd/gui5/rpc/qubes.StartApp b/bsd/gui5/rpc/qubes.StartApp
+new file mode 100755
+index 0000000000000000000000000000000000000000..1b39aae14ba2f4954389ddf41f4d56aa83fe5a24
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.StartApp
+@@ -0,0 +1,10 @@
++#!/bin/sh
++# qubes.StartApp+<id> -- BSD GUI agent (gui5); as core-agent-linux v4.3.48's (python):
++# starts the .desktop entry <id> found in the XDG data dirs, as the user.
++# Not ported: the app-dispvm override (/hash-app-dispvm, /qubes-service/app-dispvm.*,
++# /usr/share/qubes/xdg-override), which needs the DispVM xdg overrides these guests lack.
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin
++export PATH
++arg=${1:-${QREXEC_SERVICE_ARGUMENT:-}}
++if [ -z "$arg" ]; then echo 'This service requires an argument' >&2; exit 1; fi
++exec qubes-desktop-run "$arg"
+diff --git a/bsd/gui5/rpc/qubes.VMExecGUI b/bsd/gui5/rpc/qubes.VMExecGUI
+new file mode 100755
+index 0000000000000000000000000000000000000000..3051e12f2c328fbfa9e1aa946095e98085c8744e
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.VMExecGUI
+@@ -0,0 +1,14 @@
++#!/bin/sh
++# qubes.VMExecGUI -- BSD GUI agent (gui5). Upstream links it to qubes.VMExec and only adds
++# rpc-config wait-for-session=1. On these guests a call doesn't inherit the GUI
++# session's environment (no fork server), so this sets DISPLAY (and XAUTHORITY) and
++# then runs the same qubes.VMExec.
++[ -n "${DISPLAY:-}" ] || DISPLAY=:0
++PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/X11R6/bin:/usr/local/bin:/usr/local/sbin:/opt/qubes/bin
++export DISPLAY PATH
++[ -n "${XAUTHORITY:-}" ] || { [ -f "${HOME:-/nonexistent}/.Xauthority" ] && XAUTHORITY=$HOME/.Xauthority && export XAUTHORITY; }
++for s in /usr/local/etc/qubes-rpc/qubes.VMExec /etc/qubes-rpc/qubes.VMExec; do
++	[ -x "$s" ] && exec "$s" "$@"
++done
++echo "qubes.VMExecGUI: no qubes.VMExec in this qube" >&2
++exit 1
+diff --git a/bsd/gui5/rpc/qubes.VMShell.gui b/bsd/gui5/rpc/qubes.VMShell.gui
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a31e154eb6818e865df24e9fc94785b8de6d26d
+--- /dev/null
++++ b/bsd/gui5/rpc/qubes.VMShell.gui
+@@ -0,0 +1,28 @@
++#!/bin/sh
++# qubes.VMShell (BSD GUI agent, gui8): what qvm-run uses for 'CMD' (the command comes on
++# stdin). As the shipped one (exec the shell), plus the environment a Linux qube's GUI
++# session gives its commands: the X11 and local bin dirs in PATH, and DISPLAY=:0 while
++# the GUI's X server runs. Without this, qvm-run 'xterm' as the user got 127 (xterm not
++# in the agent's PATH) and GUI programs had no display (no fork server here).
++PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/X11R6/bin:/usr/local/bin:/usr/local/sbin:/opt/qubes/bin
++export PATH
++if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X0 ]; then DISPLAY=:0; export DISPLAY; fi
++# gui8: one D-Bus session bus per user, started on first use and ending with the X server
++# (dbus-launch --exit-with-x11), so GTK/xfce programs (xfconf, xfce4-terminal's
++# single-process mode) find a session bus as in a Linux qube's GUI session.
++if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${DISPLAY:-}" ] && command -v dbus-launch >/dev/null 2>&1; then
++	f=/tmp/.qubes-dbus-session.$(id -u)
++	if [ -f "$f" ] && [ -O "$f" ]; then
++		. "$f"
++		kill -0 "${DBUS_SESSION_BUS_PID:-0}" 2>/dev/null || { DBUS_SESSION_BUS_ADDRESS=; rm -f "$f"; }
++	fi
++	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
++		(umask 077; dbus-launch --sh-syntax --exit-with-x11 </dev/null >"$f.$$" 2>/dev/null) \
++			&& mv -f "$f.$$" "$f" && . "$f" || rm -f "$f.$$"
++	fi
++	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
++fi
++# the shell the shipped one runs: ksh on OpenBSD, bash on FreeBSD
++case "$(uname -s)" in OpenBSD) s=/bin/ksh ;; *) s=/usr/local/bin/bash ;; esac
++[ -x "$s" ] || s=/bin/sh
++exec "$s"
+diff --git a/bsd/gui5/xterm.desktop b/bsd/gui5/xterm.desktop
+new file mode 100644
+index 0000000000000000000000000000000000000000..5445249995d484740919aff267a022a19c1ddeb5
+--- /dev/null
++++ b/bsd/gui5/xterm.desktop
+@@ -0,0 +1,9 @@
++[Desktop Entry]
++Type=Application
++Name=XTerm
++GenericName=Terminal
++Comment=standard terminal emulator for the X window system
++Exec=xterm
++Icon=xterm-color
++Categories=System;TerminalEmulator;
++Terminal=false
+diff --git a/bsd/openbsd/conshim-test.c b/bsd/openbsd/conshim-test.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0471dd0670f5cafc5d6a3a6f9c6b6de6a9b24ef
+--- /dev/null
++++ b/bsd/openbsd/conshim-test.c
+@@ -0,0 +1,39 @@
++/* conshim-test.c -- check conshim.so (run with LD_PRELOAD): the /dev/ttyC0
++ * stand-in must open, take console ioctls, never poll readable, swallow
++ * writes, return EAGAIN on read and close cleanly.  Last line PASS or FAIL. */
++#include <sys/types.h>
++#include <sys/time.h>
++#include <sys/ioctl.h>
++#include <dev/wscons/wsconsio.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++int
++main(void)
++{
++	struct pollfd p;
++	char big[65536], c;
++	int fd, i, t, bad = 0;
++
++	fd = open("/dev/ttyC0", O_RDWR);
++	if (fd < 0) { printf("FAIL open %s\n", strerror(errno)); return 1; }
++	if (ioctl(fd, WSDISPLAYIO_GTYPE, &t) != 0) { printf("ioctl GTYPE failed\n"); bad++; }
++	p.fd = fd; p.events = POLLIN; p.revents = 0;
++	i = poll(&p, 1, 300);
++	printf("poll=%d revents=0x%x\n", i, p.revents);
++	if (i != 0) bad++;
++	memset(big, 'x', sizeof big);
++	for (i = 0; i < 64; i++)
++		if (write(fd, big, sizeof big) != (ssize_t)sizeof big) { printf("write %d short\n", i); bad++; break; }
++	printf("wrote 4 MiB\n");
++	p.revents = 0;
++	if (poll(&p, 1, 100) != 0) { printf("readable after writes\n"); bad++; }
++	if (read(fd, &c, 1) != -1 || errno != EAGAIN) { printf("read not EAGAIN\n"); bad++; }
++	if (close(fd) != 0) { printf("close failed\n"); bad++; }
++	printf(bad ? "FAIL %d\n" : "PASS\n", bad);
++	return bad != 0;
++}
+diff --git a/bsd/openbsd/conshim.c b/bsd/openbsd/conshim.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d9eb536a94d02288dd0432020f8014f2f616aba
+--- /dev/null
++++ b/bsd/openbsd/conshim.c
+@@ -0,0 +1,131 @@
++/* conshim.c -- BSD GUI agent, OpenBSD: LD_PRELOAD for Xorg in a guest with no
++ * wsdisplay (PVH, xencons only). xf86OpenConsole needs a wscons /dev/ttyC*;
++ * this makes /dev/ttyC* opens return a stand-in fd and answers the console
++ * ioctls on it with success and zeroed output.
++ *
++ * gui7: the stand-in is one end of an AF_UNIX socketpair whose peer stays open
++ * in the shim, so it never polls readable.  The gui1-gui6 stand-in was
++ * /dev/null: always readable, read() == 0, so Xorg spun at ~180% CPU in
++ * poll -> read 0 -> wake input thread.  Writes to the stand-in are swallowed
++ * (the peer is never read, so its buffer must not fill); reads return EAGAIN;
++ * close() closes the peer too.  Opens and closes are logged to stderr. */
++#include <sys/types.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#define NFD 256
++static int peer[NFD];	/* peer fd + 1 for a stand-in fd, 0 otherwise */
++
++static int
++fake(int fd)
++{
++	return fd >= 0 && fd < NFD && peer[fd] != 0;
++}
++
++static int
++istty(const char *p)
++{
++	return p != NULL && strncmp(p, "/dev/ttyC", 9) == 0;
++}
++
++int
++open(const char *path, int flags, ...)
++{
++	static int (*real)(const char *, int, ...);
++	va_list ap;
++	int mode = 0, sv[2];
++
++	if (real == NULL)
++		real = dlsym(RTLD_NEXT, "open");
++	va_start(ap, flags);
++	if (flags & O_CREAT)
++		mode = va_arg(ap, int);
++	va_end(ap);
++	if (!istty(path))
++		return real(path, flags, mode);
++	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == -1) {
++		fprintf(stderr, "conshim: open %s: socketpair: %s\n", path, strerror(errno));
++		return -1;
++	}
++	if (sv[0] >= NFD) {
++		close(sv[0]); close(sv[1]);
++		errno = EMFILE;
++		return -1;
++	}
++	fcntl(sv[0], F_SETFL, O_NONBLOCK);
++	if (flags & O_CLOEXEC)
++		fcntl(sv[0], F_SETFD, FD_CLOEXEC);
++	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
++	peer[sv[0]] = sv[1] + 1;
++	fprintf(stderr, "conshim: open %s -> socketpair fd %d (peer %d)\n", path, sv[0], sv[1]);
++	return sv[0];
++}
++
++int
++ioctl(int fd, unsigned long req, ...)
++{
++	static int (*real)(int, unsigned long, ...);
++	va_list ap;
++	void *arg;
++
++	if (real == NULL)
++		real = dlsym(RTLD_NEXT, "ioctl");
++	va_start(ap, req);
++	arg = va_arg(ap, void *);
++	va_end(ap);
++	if (fake(fd)) {
++		if ((req & IOC_OUT) && arg != NULL)
++			memset(arg, 0, IOCPARM_LEN(req));
++		return 0;
++	}
++	return real(fd, req, arg);
++}
++
++ssize_t
++write(int fd, const void *buf, size_t n)
++{
++	static ssize_t (*real)(int, const void *, size_t);
++
++	if (real == NULL)
++		real = dlsym(RTLD_NEXT, "write");
++	if (fake(fd))
++		return (ssize_t)n;
++	return real(fd, buf, n);
++}
++
++ssize_t
++read(int fd, void *buf, size_t n)
++{
++	static ssize_t (*real)(int, void *, size_t);
++
++	if (real == NULL)
++		real = dlsym(RTLD_NEXT, "read");
++	if (fake(fd)) {
++		errno = EAGAIN;
++		return -1;
++	}
++	return real(fd, buf, n);
++}
++
++int
++close(int fd)
++{
++	static int (*real)(int);
++
++	if (real == NULL)
++		real = dlsym(RTLD_NEXT, "close");
++	if (fake(fd)) {
++		int p = peer[fd] - 1;
++		peer[fd] = 0;
++		real(p);
++		fprintf(stderr, "conshim: close fd %d (peer %d)\n", fd, p);
++	}
++	return real(fd);
++}
+diff --git a/bsd/openbsd/gntshr-fd.patch b/bsd/openbsd/gntshr-fd.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c827252d97093ec7f35aa98491cf76f008be7e8
+--- /dev/null
++++ b/bsd/openbsd/gntshr-fd.patch
+@@ -0,0 +1,22 @@
++--- openbsd.c
+++++ openbsd.c
++@@ -96,6 +96,19 @@
++ 
++ int osdep_gntshr_open(xengntshr_handle *xgs)
++ {
+++    /* gui-1 (OpenBSD): Xorg drops root (privsep, setuid _x11) before any driver
+++     * loads, and xendev opens are root-only, so qubes-run-xorg opens gntdev as
+++     * root and passes the fd number in QUBES_XENGNT_FD. */
+++    const char *e = getenv("QUBES_XENGNT_FD");
+++    if ( e != NULL && *e != 0 )
+++    {
+++        int fd0 = atoi(e), fdd = fcntl(fd0, F_DUPFD_CLOEXEC, 3);
+++        if ( fdd != -1 )
+++        {
+++            xgs->fd = fdd;
+++            return 0;
+++        }
+++    }
++     int fd = open(DEVXEN, O_RDWR|O_CLOEXEC);
++ 
++     if ( fd == -1 )
+diff --git a/bsd/qubes-rpc/qubes.WaitForSession b/bsd/qubes-rpc/qubes.WaitForSession
+new file mode 100644
+index 0000000000000000000000000000000000000000..2488f9d1813e4c6eeb6a451efe69b84e5706ecd4
+--- /dev/null
++++ b/bsd/qubes-rpc/qubes.WaitForSession
+@@ -0,0 +1,35 @@
++#!/bin/sh
++# qubes.WaitForSession -- BSD first pass of the Qubes GUI agent (FreeBSD and OpenBSD).
++# Returns once the user's GUI session is up. Upstream waits for
++# /var/run/qubes/qrexec-server.<user>.sock (the user's qrexec-fork-server); these
++# guests run no fork server (wfs2: /dev/xen/* is root-only, so a user fork server
++# breaks every user call), so it also accepts X :0 + qubes-gui running + the
++# marker /var/run/qubes/gui-session-up.<user> that qubes-run-xorg writes as root
++# once the session program runs (or the root window property _QUBES_SESSION_UP = 1). Exits 0 at once when
++# qubesdb says the GUI is off. dom0 bounds the wait (qvm-run's timeout).
++set -eu
++PATH=/opt/qubes/bin:/usr/local/bin:/usr/local/sbin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
++export PATH
++if [ -n "${QREXEC_SERVICE_ARGUMENT-}" ]; then echo "No argument is allowed" >&2; exit 1; fi
++gui=$(qubesdb-read /qubes-gui-enabled 2>/dev/null || echo True)
++[ -n "$gui" ] || gui=True
++[ "$gui" = True ] || exit 0
++user=$(qubesdb-read /default-user 2>/dev/null || echo user)
++# as qubes-run-xorg (wfs4): the GUI session never runs as root
++case "$user" in ""|root|toor) user=user ;; esac
++sock="/var/run/qubes/qrexec-server.$user.sock"
++xup() {
++	if [ "$(id -un)" = "$user" ]; then
++		DISPLAY=:0 xprop -root _QUBES_SESSION_UP 2>/dev/null
++	else
++		su -m "$user" -c 'DISPLAY=:0 xprop -root _QUBES_SESSION_UP' 2>/dev/null
++	fi | grep -q '= 1'
++}
++while :; do
++	[ -S "$sock" ] && exit 0
++	if [ -S /tmp/.X11-unix/X0 ] && pgrep -x qubes-gui >/dev/null 2>&1 && \
++	    { [ -f "/var/run/qubes/gui-session-up.$user" ] || { command -v xprop >/dev/null 2>&1 && xup; }; }; then
++		exit 0
++	fi
++	sleep 0.1
++done
+diff --git a/bsd/qubes-run-xorg b/bsd/qubes-run-xorg
+new file mode 100755
+index 0000000000000000000000000000000000000000..268715ba435c9d1d205e439339615b694b78b97b
+--- /dev/null
++++ b/bsd/qubes-run-xorg
+@@ -0,0 +1,135 @@
++#!/bin/sh
++# qubes-run-xorg -- BSD first pass of the Qubes GUI agent (FreeBSD and OpenBSD).
++# qubes-gui (root) runs this and watches its pid as the X server's.  It fills
++# the Xorg template from qubesdb as the Linux qubes-run-xorg does, starts the
++# default user's session (an xterm) with su -l once :0 answers, and then
++# becomes Xorg (as root: no PAM, systemd or Xorg wrapper on these guests).
++PATH=/opt/qubes/bin:/usr/local/bin:/usr/local/sbin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
++export PATH
++OS=$(uname -s)
++case "$OS" in
++FreeBSD) ETC=/usr/local/etc/X11; FONTS=/usr/local/share/fonts ;;
++*)       ETC=/etc/X11; FONTS=/usr/X11R6/lib/X11/fonts ;;
++esac
++# wfs4: core fonts from the installed misc/75dpi/100dpi dirs (xterm's default
++# font was not found on FreeBSD); fonts.dir made where a package left none
++FP=
++for d in misc 75dpi 100dpi; do
++	[ -d "$FONTS/$d" ] || continue
++	[ -f "$FONTS/$d/fonts.dir" ] || mkfontdir "$FONTS/$d" 2>/dev/null
++	FP="${FP:+$FP,}$FONTS/$d/"
++done
++[ -n "$FP" ] || FP=built-ins
++SHARE=/usr/local/share/qubes-gui
++[ -n "$W" ] || W=1920
++[ -n "$H" ] || H=1080
++[ -n "$MEM" ] || MEM=$(( W * H * 4 / 1024 ))
++[ -n "$DEPTH" ] || DEPTH=24
++DUMMY_MAX_CLOCK=300
++PREFERRED_HSYNC=50
++RES="$W"x"$H"
++HTOTAL=$((W+3)); VTOTAL=$((H+3))
++CLOCK=$((PREFERRED_HSYNC*HTOTAL/1000))
++[ $CLOCK -gt $DUMMY_MAX_CLOCK ] && CLOCK=$DUMMY_MAX_CLOCK
++MODELINE="$CLOCK $W $((W+1)) $((W+2)) $HTOTAL $H $((H+1)) $((H+2)) $VTOTAL"
++HSYNC_START=$((CLOCK*1000/HTOTAL)); HSYNC_END=$((HSYNC_START+1))
++VREFR_START=$((CLOCK*1000000/HTOTAL/VTOTAL)); VREFR_END=$((VREFR_START+1))
++MEM_MIN="$(qubesdb-read /qubes-gui-videoram-min 2>/dev/null)"
++MEM_OVERHEAD="$(qubesdb-read /qubes-gui-videoram-overhead 2>/dev/null)"
++: "${MEM_MIN:=0}"
++: "${MEM_OVERHEAD:=$((1920 * 1080 * 4 / 1024))}"
++MEM=$((MEM + MEM_OVERHEAD))
++[ $MEM -lt $MEM_MIN ] && MEM=$MEM_MIN
++mkdir -p "$ETC"
++sed -e s/%MEM%/$MEM/ -e s/%DEPTH%/"$DEPTH"/ -e s/%MODELINE%/"$MODELINE"/ \
++    -e s/%HSYNC_START%/"$HSYNC_START"/ -e s/%HSYNC_END%/"$HSYNC_END"/ \
++    -e s/%VREFR_START%/"$VREFR_START"/ -e s/%VREFR_END%/"$VREFR_END"/ \
++    -e s/%RES%/"QB$RES"/ -e s/%GUI_DOMID%/"$GUI_DOMID"/ -e "s|%FONTPATH%|$FP|" \
++    < "$SHARE/xorg-qubes.conf.template" > "$ETC/xorg-qubes.conf"
++# wfs4: the session never runs as root: qubesdb /default-user, else "user"
++DEFAULT_USER="$(qubesdb-read /default-user 2>/dev/null)"
++case "$DEFAULT_USER" in ""|root|toor) DEFAULT_USER=user ;; esac
++id "$DEFAULT_USER" >/dev/null 2>&1 || DEFAULT_USER=
++# the qubes input driver inside Xorg connects to this socket: Xorg runs as root
++# on FreeBSD; OpenBSD's Xorg drops to _x11 (privsep) before drivers load
++chown "${DEFAULT_USER:-root}" /var/run/xf86-qubes-socket 2>/dev/null
++[ "$OS" = OpenBSD ] && chgrp _x11 /var/run/xf86-qubes-socket 2>/dev/null
++chmod 770 /var/run/xf86-qubes-socket 2>/dev/null
++# The session: wait for :0, then as the user ~/.xsession if it exists, else an
++# xterm. No qrexec-fork-server (wfs2): on these guests /dev/xen/* is root-only,
++# so a fork server run as the user cannot open the vchan, and the agent would
++# hand every user call to it (they all timed out on the bench). Instead, once
++# the session program has run for a second, root writes the marker
++# /var/run/qubes/gui-session-up.<user> that qubes.WaitForSession waits for, and
++# the root window gets _QUBES_SESSION_UP = 1 (if xprop is there).
++mkdir -p /var/run/qubes /var/log/qubes
++MARK=/var/run/qubes/gui-session-up.${DEFAULT_USER:-none}
++rm -f /var/run/qubes/gui-session-up.*
++SL=/var/log/qubes/gui-session.log
++# the session program, run by su -l as a command so the user's shell does not matter
++SS=/var/run/qubes/gui-session.sh
++cat > "$SS" <<'EOS'
++#!/bin/sh
++DISPLAY=:0; XAUTHORITY="$HOME/.Xauthority"; export DISPLAY XAUTHORITY
++# wc56: a UTF-8 locale when the login gives none (OpenBSD's default class sets no LANG, so
++# apps ran in US-ASCII: non-ASCII titles and pastes were mangled); Linux has locale.conf
++[ -n "${LC_ALL:-}${LC_CTYPE:-}${LANG:-}" ] || { LANG=C.UTF-8; export LANG; }
++( sleep 1; command -v xprop >/dev/null 2>&1 && xprop -root -f _QUBES_SESSION_UP 32c -set _QUBES_SESSION_UP 1 ) &
++# gui12: keyboard layout from dom0 (qubesdb /keyboard-layout), as upstream's qubes-keymap autostart
++for k in /opt/qubes/libexec/qubes-keymap /usr/local/libexec/qubes/qubes-keymap; do [ -x "$k" ] && { "$k" </dev/null >/dev/null 2>&1 & break; }; done
++# gui13: window icons to dom0 (qubes.WindowIconUpdater), as upstream's qubes-icon-sender autostart
++for k in /opt/qubes/libexec/qubes-icon-sender-run /usr/local/libexec/qubes/qubes-icon-sender-run; do [ -x "$k" ] && { "$k" </dev/null >/dev/null 2>&1 & break; }; done
++if [ -x "$HOME/.xsession" ]; then exec "$HOME/.xsession"; fi
++exec xterm -fn fixed
++EOS
++chmod 755 "$SS"
++# wfs3: start the session only when :0 really answers (until wfs2 it started
++# after 20 s even with no X server, which made qubes.WaitForSession pass with no
++# GUI), and log why when it doesn't. The marker needs X up and the session alive.
++(
++	exec 9>&-	# not the gntdev fd (OpenBSD)
++	if [ -z "$DEFAULT_USER" ]; then
++		echo "$(date) qubes-run-xorg: no session user (default-user missing, no account \"user\"); no session" >> "$SL"
++		exit 1
++	fi
++	i=0
++	while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done
++	if [ ! -S /tmp/.X11-unix/X0 ]; then
++		echo "$(date) qubes-run-xorg: no X socket /tmp/.X11-unix/X0 after 30 s; no session (see /var/log/Xorg.qubes.log, /var/log/qubes/xorg-start.log)" >> "$SL"
++		exit 1
++	fi
++	# wfs5: the session is restarted when it ends, at most 5 starts in all, with
++	# a growing pause; each start may log at most 1000 lines (head closes the
++	# pipe, so a session that floods its output dies and counts as one start).
++	# A failing xterm wrote ~790,000 lines in seconds in a test chroot.
++	n=0
++	while [ $n -lt 5 ] && [ -S /tmp/.X11-unix/X0 ]; do
++		n=$((n + 1))
++		echo "$(date) qubes-run-xorg: session as $DEFAULT_USER (start $n of 5)" >> "$SL"
++		su -l "$DEFAULT_USER" -c "$SS" 2>&1 < /dev/null | head -n 1000 >> "$SL" &
++		sp=$!
++		sleep 1
++		if kill -0 $sp 2>/dev/null && [ -S /tmp/.X11-unix/X0 ]; then : > "$MARK"; fi
++		wait $sp
++		rm -f "$MARK"
++		sleep $((n * 2))
++	done
++	echo "$(date) qubes-run-xorg: session started $n times; not restarting it again" >> "$SL"
++) < /dev/null &
++XFLAGS="-nolisten tcp -noreset -novtswitch"
++if [ "$OS" = OpenBSD ]; then
++	# wfs4, OpenBSD (tried in a chroot on the build machine 2026-12-11):
++	# - "-sharevt is not supported with wscons": no -sharevts
++	# - a PVH guest has no wsdisplay, and xf86OpenConsole then stops with "No
++	#   console driver found"; conshim.so (LD_PRELOAD) answers its /dev/ttyC*
++	#   open and ioctls with /dev/null and success. Used only when ttyC0 can't be opened.
++	# - Xorg drops root (privsep, _x11) before drivers load, and xendev opens are
++	#   root-only: open gntdev here as root and pass the fd (dummyqbs's gntshr
++	#   takes QUBES_XENGNT_FD). Xorg as _x11 can then share pages through it.
++	( : < /dev/ttyC0 ) 2>/dev/null || { LD_PRELOAD=/usr/local/lib/qubes-gui/conshim.so; export LD_PRELOAD; }
++	exec 9<>/dev/xen/gntdev && QUBES_XENGNT_FD=9 && export QUBES_XENGNT_FD
++else
++	XFLAGS="$XFLAGS -sharevts"
++fi
++# Xorg's own stderr (e.g. a fatal error before its log file is open) goes here
++exec Xorg :0 $XFLAGS -config xorg-qubes.conf -logfile /var/log/Xorg.qubes.log 2>> /var/log/qubes/xorg-start.log
+diff --git a/bsd/rc.d/qubes_gui.openbsd b/bsd/rc.d/qubes_gui.openbsd
+new file mode 100644
+index 0000000000000000000000000000000000000000..631e4c5297c58b7d14b2bee6232190120a77dc59
+--- /dev/null
++++ b/bsd/rc.d/qubes_gui.openbsd
+@@ -0,0 +1,30 @@
++#!/bin/ksh
++#
++# qubes_gui -- BSD first pass of the Qubes GUI agent (OpenBSD rc.d).
++# Starts /usr/local/bin/qubes-gui when qubesdb says /qubes-gui-enabled is
++# True; qubes-gui starts Xorg and the session through qubes-run-xorg.
++# Enable with rcctl enable qubes_gui (after the qubes agents in rc.local,
++# so start it from rc.local's end: rcctl start qubes_gui).
++daemon="/usr/local/bin/qubes-gui"
++daemon_flags=""
++. /etc/rc.d/rc.subr
++rc_bg=YES
++rc_reload=NO
++rc_pre() {
++	mkdir -p /var/run/qubes /var/log/qubes
++	# qubesdb comes up in the background from rc.local: wait up to 30 s
++	i=0; while ! /usr/local/bin/qubesdb-read /name >/dev/null 2>&1 && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
++	en=$(/usr/local/bin/qubesdb-read /qubes-gui-enabled 2>/dev/null || echo True)
++	[ -n "$en" ] || en=True
++	# gui5: qvm-service switches the agent reads (vmside.c: QUBES_SERVICE_DIR,
++	# /var/run/qubes-service on the BSDs), from qubesdb /qubes-service/<name>
++	mkdir -p /var/run/qubes-service
++	for s in gui-agent-clipboard-wipe gui-agent-virtual-input-device; do
++		if [ "$(/usr/local/bin/qubesdb-read /qubes-service/$s 2>/dev/null)" = 1 ]; then : > /var/run/qubes-service/$s; else rm -f /var/run/qubes-service/$s; fi
++	done
++	[ "$en" = True ] || { echo "qubes_gui: /qubes-gui-enabled is $en"; return 1; }
++}
++rc_start() {
++	rc_exec "DISPLAY=:0 ${daemon} ${daemon_flags} >> /var/log/qubes/gui-agent.log 2>&1"
++}
++rc_cmd $1
+diff --git a/bsd/windraw/qgui-windraw b/bsd/windraw/qgui-windraw
+new file mode 100755
+index 0000000000000000000000000000000000000000..52e7c04edfae6fa50adb5ebed2c618e1d717af0a
+--- /dev/null
++++ b/bsd/windraw/qgui-windraw
+@@ -0,0 +1,75 @@
++#!/bin/sh
++# qgui-windraw -- BSD GUI first pass: guest-side window check, run as ROOT by dom0
++# (qvm-run -u root -p <qube> qgui-windraw). No user-level qrexec is used.
++# "qgui-windraw --list" only lists the mapped top-level windows (see qgui-xwin --list).
++# As the GUI user (qubesdb /default-user), with DISPLAY=:0 and the user's
++# XAUTHORITY if there is one, it starts two xterms (80x24 "QGUI-PROBE-S" and
++# 400x120 "QGUI-PROBE-L"), waits up to 10 s for each to be mapped, reports them
++# through qgui-xwin, counts grant/dump errors the GUI agent logged since the
++# start, kills both xterms and checks they are gone. Plain lines only:
++#   S=<mapped|unmapped|none> WxH
++#   L=<mapped|unmapped|none> WxH
++#   AGENTERR=<n>
++#   LEFT=<n>
++#   WINDRAW PASS|FAIL <reason>
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/libexec/qubes:/usr/local/bin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
++export PATH
++LOG=/var/log/qubes/gui-agent.log
++for X in /opt/qubes/libexec/qgui-xwin /usr/local/libexec/qubes/qgui-xwin; do [ -x "$X" ] && break; done
++[ "$(id -u)" = 0 ] || { echo "WINDRAW FAIL not root"; exit 1; }
++[ -x "$X" ] || { echo "WINDRAW FAIL no qgui-xwin"; exit 1; }
++u=$(qubesdb-read /default-user 2>/dev/null); [ -n "$u" ] || u=user
++home=$(awk -F: -v u="$u" '$1 == u {print $6}' /etc/passwd)
++[ -n "$home" ] || { echo "WINDRAW FAIL no user $u"; exit 1; }
++xa=; [ -f "$home/.Xauthority" ] && xa=$home/.Xauthority
++[ -S /tmp/.X11-unix/X0 ] || { echo "S=none 0x0"; echo "L=none 0x0"; echo "AGENTERR=0"; echo "LEFT=0"; echo "WINDRAW FAIL no X server on :0"; exit 1; }
++# qgui-windraw --list: the mapped top-level windows on :0, "0xID WxH class title" per line
++if [ "${1:-}" = --list ]; then
++	exec env DISPLAY=:0 ${xa:+XAUTHORITY=$xa} "$X" --list
++fi
++n0=0; [ -f "$LOG" ] && n0=$(wc -l < "$LOG" | tr -d ' ')
++XT=$(command -v xterm); [ -n "$XT" ] || { echo "WINDRAW FAIL no xterm"; exit 1; }
++# as the user without a login shell: su -m keeps this environment, -c runs /bin/sh
++asuser() {
++	env -i SHELL=/bin/sh PATH="$PATH" HOME="$home" USER="$u" LOGNAME="$u" DISPLAY=:0 ${xa:+XAUTHORITY=$xa} \
++	    su -m "$u" -c "$1" < /dev/null > /dev/null 2>&1
++}
++# background with every fd redirected, so a caller reading this script's output
++# (dev.Shell, qvm-run -p) is not held open by the xterms
++asuser "exec $XT -geometry 80x24 -title QGUI-PROBE-S" < /dev/null > /dev/null 2>&1 &
++asuser "exec $XT -geometry 400x120 -title QGUI-PROBE-L" < /dev/null > /dev/null 2>&1 &
++look() {	# look TITLE -> waits up to 10 s for "mapped", prints the last state
++	i=0; r="none 0x0"
++	while [ $i -lt 20 ]; do
++		r=$(env DISPLAY=:0 ${xa:+XAUTHORITY=$xa} "$X" "$1" 2>/dev/null); [ -n "$r" ] || r="none 0x0"
++		case $r in mapped*) break;; esac
++		sleep 0.5; i=$((i+1))
++	done
++	echo "$r"
++}
++S=$(look QGUI-PROBE-S)
++L=$(look QGUI-PROBE-L)
++echo "S=$S"
++echo "L=$L"
++sleep 1
++e=0
++[ -f "$LOG" ] && e=$(tail -n +$((n0 + 1)) "$LOG" | grep -ciE 'grant|dump|share_pages|refused|failed to allocate|xengnt')
++echo "AGENTERR=$e"
++# close them by window (OpenBSD's xterm rewrites its argv, so pkill -f can't match the title)
++for t in QGUI-PROBE-S QGUI-PROBE-L; do env DISPLAY=:0 ${xa:+XAUTHORITY=$xa} "$X" --kill "$t" > /dev/null 2>&1; done
++i=0
++while [ $i -lt 10 ]; do
++	left=0
++	for t in QGUI-PROBE-S QGUI-PROBE-L; do
++		case $(env DISPLAY=:0 ${xa:+XAUTHORITY=$xa} "$X" "$t" 2>/dev/null) in none*) ;; *) left=$((left + 1)) ;; esac
++	done
++	[ $left = 0 ] && break
++	sleep 0.5; i=$((i+1))
++done
++echo "LEFT=$left"
++why=
++case $S in mapped*) ;; *) why="$why S-not-mapped";; esac
++case $L in mapped*) ;; *) why="$why L-not-mapped";; esac
++[ "$e" = 0 ] || why="$why agent-errors=$e"
++[ "$left" = 0 ] || why="$why left=$left"
++if [ -z "$why" ]; then echo "WINDRAW PASS both windows mapped"; else echo "WINDRAW FAIL${why}"; exit 1; fi
+diff --git a/bsd/windraw/qgui-xwin.c b/bsd/windraw/qgui-xwin.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d215da1c220e085be08f83ab4c8d7771e1e834fe
+--- /dev/null
++++ b/bsd/windraw/qgui-xwin.c
+@@ -0,0 +1,168 @@
++/* qgui-xwin.c -- BSD GUI first pass: report one top-level window by title.
++ * usage: qgui-xwin TITLE   (DISPLAY from the environment)
++ * Prints one line: "mapped WxH", "unmapped WxH" or "none 0x0" for the first
++ * window whose WM_NAME equals TITLE (searched through the whole tree, so it
++ * works with and without a window manager).  Exit 0, or 2 if X can't be opened.
++ *        qgui-xwin --kill TITLE   (XKillClient on every window named TITLE; prints "killed N")
++ *        qgui-xwin --list
++ * Prints every mapped top-level window (a child of the root, or with a window
++ * manager the first descendant with a name) as "0xID WxH class title", one per
++ * line; class and title are "-" when missing, spaces in them become "_".
++ * Small on purpose: images may lack xwininfo/xprop. */
++#include <stdio.h>
++#include <string.h>
++#include <X11/Xlib.h>
++#include <X11/Xutil.h>
++
++static Window
++find(Display *d, Window w, const char *title, int depth)
++{
++	Window root, parent, *kids = NULL, hit = None;
++	unsigned int n = 0, i;
++	char *name = NULL;
++
++	if (XFetchName(d, w, &name) && name != NULL) {
++		int eq = strcmp(name, title) == 0;
++		XFree(name);
++		if (eq)
++			return w;
++	}
++	if (depth > 8 || !XQueryTree(d, w, &root, &parent, &kids, &n))
++		return None;
++	for (i = 0; i < n && hit == None; i++)
++		hit = find(d, kids[i], title, depth + 1);
++	if (kids)
++		XFree(kids);
++	return hit;
++}
++
++static void
++clean(char *s)
++{
++	for (; s && *s; s++)
++		if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')
++			*s = '_';
++}
++
++/* the window itself, or (with a WM frame) the first descendant that has WM_NAME */
++static Window
++named(Display *d, Window w, int depth)
++{
++	Window root, parent, *kids = NULL, hit = None;
++	unsigned int n = 0, i;
++	char *name = NULL;
++
++	if (XFetchName(d, w, &name) && name != NULL) {
++		XFree(name);
++		return w;
++	}
++	if (depth > 3 || !XQueryTree(d, w, &root, &parent, &kids, &n))
++		return None;
++	for (i = 0; i < n && hit == None; i++)
++		hit = named(d, kids[i], depth + 1);
++	if (kids)
++		XFree(kids);
++	return hit;
++}
++
++static int
++list(Display *d)
++{
++	Window root, parent, *kids = NULL;
++	unsigned int n = 0, i;
++
++	if (!XQueryTree(d, DefaultRootWindow(d), &root, &parent, &kids, &n))
++		return 1;
++	for (i = 0; i < n; i++) {
++		XWindowAttributes a;
++		XClassHint ch = { NULL, NULL };
++		char *name = NULL;
++		Window w;
++
++		if (!XGetWindowAttributes(d, kids[i], &a) || a.map_state != IsViewable || a.override_redirect)
++			continue;
++		w = named(d, kids[i], 0);
++		if (w == None)
++			w = kids[i];
++		XFetchName(d, w, &name);
++		XGetClassHint(d, w, &ch);
++		clean(name);
++		clean(ch.res_class);
++		printf("0x%lx %dx%d %s %s\n", (unsigned long)w, a.width, a.height,
++		    ch.res_class ? ch.res_class : "-", name ? name : "-");
++		if (name) XFree(name);
++		if (ch.res_name) XFree(ch.res_name);
++		if (ch.res_class) XFree(ch.res_class);
++	}
++	if (kids)
++		XFree(kids);
++	return 0;
++}
++
++static int
++killall(Display *d, Window w, const char *title, int depth)
++{
++	Window root, parent, *kids = NULL;
++	unsigned int n = 0, i;
++	char *name = NULL;
++	int k = 0;
++
++	if (XFetchName(d, w, &name) && name != NULL) {
++		if (strcmp(name, title) == 0) {
++			XKillClient(d, w);
++			k++;
++		}
++		XFree(name);
++		if (k)
++			return k;
++	}
++	if (depth > 8 || !XQueryTree(d, w, &root, &parent, &kids, &n))
++		return k;
++	for (i = 0; i < n; i++)
++		k += killall(d, kids[i], title, depth + 1);
++	if (kids)
++		XFree(kids);
++	return k;
++}
++
++int
++main(int argc, char **argv)
++{
++	Display *d;
++	Window w;
++	XWindowAttributes a;
++
++	if (argc == 3 && strcmp(argv[1], "--kill") == 0) {
++		int k;
++		if ((d = XOpenDisplay(NULL)) == NULL)
++			return 2;
++		k = killall(d, DefaultRootWindow(d), argv[2], 0);
++		XSync(d, False);
++		XCloseDisplay(d);
++		printf("killed %d\n", k);
++		return 0;
++	}
++	if (argc != 2) {
++		fprintf(stderr, "usage: qgui-xwin TITLE | qgui-xwin --list | qgui-xwin --kill TITLE\n");
++		return 1;
++	}
++	if ((d = XOpenDisplay(NULL)) == NULL) {
++		if (strcmp(argv[1], "--list") != 0)
++			printf("none 0x0\n");
++		return 2;
++	}
++	if (strcmp(argv[1], "--list") == 0) {
++		int r = list(d);
++		XCloseDisplay(d);
++		return r;
++	}
++	w = find(d, DefaultRootWindow(d), argv[1], 0);
++	if (w == None || !XGetWindowAttributes(d, w, &a))
++		printf("none 0x0\n");
++	else
++		printf("%s %dx%d\n", a.map_state == IsViewable ? "mapped" :
++		    a.map_state == IsUnviewable ? "unmapped" : "unmapped",
++		    a.width, a.height);
++	XCloseDisplay(d);
++	return 0;
++}
+diff --git a/bsd/xorg-qubes.conf.template b/bsd/xorg-qubes.conf.template
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a07dd811a4c93d8579a11fbf1f0fe728c54031a
+--- /dev/null
++++ b/bsd/xorg-qubes.conf.template
+@@ -0,0 +1,52 @@
++# Qubes GUI agent, BSD first pass: as the Linux template, without glamor.
++Section "Module"
++        Load "fb"
++EndSection
++
++Section "Files"
++        FontPath "%FONTPATH%"
++EndSection
++
++Section "ServerFlags"
++        Option "AutoAddDevices" "false"
++        Option "AutoEnableDevices" "false"
++        Option "DontVTSwitch" "true"
++EndSection
++
++Section "ServerLayout"
++        Identifier     "Default Layout"
++        Screen      0  "Screen0" 0 0
++        InputDevice "qubesdev pointer"
++EndSection
++
++Section "Device"
++        Identifier  "Videocard0"
++        Driver      "dummyqbs"
++        VideoRam %MEM%
++        Option "GUIDomID" "%GUI_DOMID%"
++        Option "Render" "/nonexistent"
++EndSection
++
++Section "Monitor"
++        Identifier "Monitor0"
++        HorizSync %HSYNC_START%-%HSYNC_END%
++        VertRefresh %VREFR_START%-%VREFR_END%
++        Modeline "%RES%" %MODELINE%
++EndSection
++
++Section "Screen"
++        Identifier "Screen0"
++        Device     "Videocard0"
++        Monitor    "Monitor0"
++        DefaultDepth     %DEPTH%
++        SubSection "Display"
++                Viewport   0 0
++                Depth     %DEPTH%
++                Modes "%RES%"
++        EndSubSection
++EndSection
++
++Section "InputDevice"
++        Identifier  "qubesdev pointer"
++        Driver      "qubes"
++EndSection

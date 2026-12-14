@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:30 -0800
+Subject: [PATCH 15/33] xenstore: take the xs_intr lock
+
+Upstream-Status: Inappropriate [lab]
+
+xendev step 7: take the xs_intr lock (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xenstore.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/sys/dev/pv/xenstore.c b/sys/dev/pv/xenstore.c
+index 4eb61c3..9cac759 100644
+--- a/sys/dev/pv/xenstore.c
++++ b/sys/dev/pv/xenstore.c
+@@ -172,6 +172,7 @@ struct xs_softc {
+ 
+ 	TAILQ_HEAD(, xs_watch)	 xs_watches;
+ 	struct mutex		 xs_watchlck;
++	struct mutex		 xs_intrlck;	/* one ring reader at a time */
+ 	struct xs_msg		 xs_emsg;
+ 	struct taskq		*xs_watchtq;
+ 
+@@ -184,6 +185,7 @@ void	xs_put_msg(struct xs_softc *, struct xs_msg *);
+ int	xs_ring_get(struct xs_softc *, void *, size_t);
+ int	xs_ring_put(struct xs_softc *, void *, size_t);
+ void	xs_intr(void *);
++void	xs_intr_locked(void *);
+ void	xs_poll(struct xs_softc *, int);
+ int	xs_output(struct xs_transaction *, uint8_t *, int);
+ int	xs_start(struct xs_transaction *, struct xs_msg *, struct iovec *, int);
+@@ -258,6 +260,7 @@ xs_attach(struct xen_softc *sc)
+ 	xs->xs_watchtq = taskq_create("xenwatch", 1, IPL_NET, 0);
+ 
+ 	mtx_init(&xs->xs_watchlck, IPL_NET);
++	mtx_init(&xs->xs_intrlck, IPL_NET);
+ 	TAILQ_INIT(&xs->xs_watches);
+ 
+ 	xs->xs_emsg.xsm_data = malloc(XS_MAX_PAYLOAD, M_DEVBUF,
+@@ -506,8 +509,24 @@ xs_ring_get(struct xs_softc *xs, void *dst, size_t size)
+ 	return (size);
+ }
+ 
++/*
++ * The ring is read from the interrupt task and, when the request ring is
++ * full, from writers through xs_poll().  Both used to run unlocked, so
++ * two readers could consume the ring and share xs_emsg at once, losing
++ * replies and watch events under load.
++ */
+ void
+ xs_intr(void *arg)
++{
++	struct xs_softc *xs = arg;
++
++	mtx_enter(&xs->xs_intrlck);
++	xs_intr_locked(arg);
++	mtx_leave(&xs->xs_intrlck);
++}
++
++void
++xs_intr_locked(void *arg)
+ {
+ 	struct xs_softc *xs = arg;
+ 	struct xs_ring *xsr = xs->xs_ring;

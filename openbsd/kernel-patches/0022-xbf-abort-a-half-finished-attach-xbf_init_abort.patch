@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:54:56 -0800
+Subject: [PATCH 22/33] xbf: abort a half-finished attach (xbf_init_abort)
+
+Upstream-Status: Pending [lab]
+
+Linux blkback maps the ring as soon as the frontend writes Initialised, also during a removal; xbf_init_abort tears down a ring the backend may already hold in the right order. 1000/1000 attach/detach cycles per virtualization mode on the test bench; in everyday use since 2026-11-26.
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xbf.c | 32 ++++++++++++++++++++++++++++++--
+ 1 file changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/sys/dev/pv/xbf.c b/sys/dev/pv/xbf.c
+index 33ef147..af30242 100644
+--- a/sys/dev/pv/xbf.c
++++ b/sys/dev/pv/xbf.c
+@@ -246,6 +246,7 @@ int	xbf_get_type(struct xbf_softc *);
+ int	xbf_init(struct xbf_softc *);
+ int	xbf_ring_create(struct xbf_softc *);
+ void	xbf_ring_destroy(struct xbf_softc *);
++void	xbf_init_abort(struct xbf_softc *);
+ void	xbf_stop(struct xbf_softc *);
+ void	xbf_backend_changed(void *);
+ 
+@@ -955,6 +956,7 @@ xbf_get_type(struct xbf_softc *sc)
+ int
+ xbf_init(struct xbf_softc *sc)
+ {
++	int published = 0;
+ 	unsigned long long res;
+ 	const char *action, *prop;
+ 	char pbuf[sizeof("ring-refXX")];
+@@ -1046,10 +1048,11 @@ xbf_init(struct xbf_softc *sc)
+ 	    XEN_STATE_CONNECTED, 10000)) {
+ 		printf("%s: timed out waiting for backend to connect\n",
+ 		    sc->sc_dev.dv_xname);
+-		xbf_ring_destroy(sc);
++		xbf_init_abort(sc);
+ 		return (-1);
+ 	}
+ 
++	published = 1;
+ 	action = "read";
+ 
+ 	prop = "sectors";
+@@ -1113,7 +1116,10 @@ xbf_init(struct xbf_softc *sc)
+  errout:
+ 	printf("%s: failed to %s \"%s\" property (%d)\n", sc->sc_dev.dv_xname,
+ 	    action, prop, error);
+-	xbf_ring_destroy(sc);
++	if (published)
++		xbf_init_abort(sc);
++	else
++		xbf_ring_destroy(sc);
+ 	return (-1);
+ }
+ 
+@@ -1229,6 +1235,28 @@ xbf_ring_create(struct xbf_softc *sc)
+ 	return (0);
+ }
+ 
++/*
++ * Attach failed after the ring was published (state Initialised): the backend
++ * may already have mapped the ring and its grants (Linux blkback maps on
++ * Initialised, even while the toolstack is removing the device).  Report
++ * Closed and free the ring only once the backend reads Closed, i.e. it has
++ * unmapped everything.  If it doesn't, keep the ring: a few leaked pages are
++ * better than freeing grants dom0 holds (t13).
++ */
++void
++xbf_init_abort(struct xbf_softc *sc)
++{
++	if (xs_setprop(sc->sc_parent, sc->sc_node, "state", XEN_STATE_CLOSED,
++	    strlen(XEN_STATE_CLOSED)) == 0 &&
++	    xs_await_transition(sc->sc_parent, sc->sc_backend, "state",
++	    XEN_STATE_CLOSED, 15000) == 0) {
++		xbf_ring_destroy(sc);
++		return;
++	}
++	printf("%s: backend did not close, keeping the ring\n",
++	    sc->sc_dev.dv_xname);
++}
++
+ void
+ xbf_ring_destroy(struct xbf_softc *sc)
+ {

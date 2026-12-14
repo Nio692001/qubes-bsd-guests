@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:29:46 -0800
+Subject: [PATCH 26/33] xengnt: arm the deferred-release retry only when it is
+ not pending
+
+Upstream-Status: Pending [lab]
+
+timeout_add_sec() on a pending timeout moves it later, so a steady stream of deferrals (more than one a second) kept postponing the retry until the grant pool ran dry and outgoing qrexec calls failed in bursts. On the test machine: 0/2700 failed calls where the kernel without this patch failed 86/71/91 of 900 (2026-12-05); 2000/2000 beside a Linux control qube (2026-12-06).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xengnt.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/pv/xengnt.c b/sys/dev/pv/xengnt.c
+index f29ba32..7ac8682 100644
+--- a/sys/dev/pv/xengnt.c
++++ b/sys/dev/pv/xengnt.c
+@@ -468,10 +468,17 @@ xengnt_teardown(struct xengnt_obj *go)
+ 		if (go->go_tries++ == 0)
+ 			printf("xengnt: domain %u holds %d pages, "
+ 			    "deferring release\n", go->go_domid, busy);
++		/*
++		 * Arm the retry only when it is not already
++		 * pending.  timeout_add_sec() on a pending timeout moves it
++		 * later, so a steady stream of deferrals (more than one a
++		 * second) kept postponing the retry until the pool ran dry.
++		 */
+ 		mtx_enter(&xengnt_mtx);
+ 		TAILQ_INSERT_TAIL(&xengnt_held, go, go_entry);
++		if (!timeout_pending(&xengnt_tmo))
++			timeout_add_sec(&xengnt_tmo, 1);
+ 		mtx_leave(&xengnt_mtx);
+-		timeout_add_sec(&xengnt_tmo, 1);
+ 		return;
+ 	}
+ 	if (go->go_tries > 0)

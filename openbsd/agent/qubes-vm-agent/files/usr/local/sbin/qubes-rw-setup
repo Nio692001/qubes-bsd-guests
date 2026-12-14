@@ -1,0 +1,51 @@
+#!/bin/ksh
+# qubes-rw-setup v2 (2026-11-29, S1 grow 2026-12-01; LAB): per-qube state on the private disk, as a Linux app qube keeps it.
+# Run from the top of /etc/rc.local, before the Qubes agents. The private disk is sd1 (Qubes' xvdb). On first start it is
+# formatted only if its first 64 KiB are all zero (a fresh Qubes volume); a disk with anything else on it is never touched.
+# Mounts sd1a on /rw (nodev,nosuid); /home is a symlink to /rw/home in the template (OpenBSD has no bind mount);
+# on the first format the template's home (/home.tmpl) is copied in. /var/log stays on the reset root, as on Linux.
+# If /rw can't be mounted, /rw is made on the root disk (lost at restart) so /home still works, and the reason is logged.
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+D=sd1; M=/rw; log() { echo "qubes-rw-setup: $*"; logger -t qubes-rw-setup "$*"; }
+fallback() { log "fallback: $* (/rw on the root disk, not kept)"; mkdir -p $M/home $M/config; [ -d $M/home/user ] || { cp -Rp /home.tmpl/. $M/home/ 2>/dev/null; }; exit 0; }
+sysctl -n hw.disknames | tr ',' '\n' | grep -q "^$D:" || fallback "no $D"
+mkdir -p $M
+if ! disklabel $D 2>/dev/null | grep -qE '^ +a: .*4\.2BSD'; then
+  # r18 L4: no files in /tmp (a user's symlink there would take root's writes); count non-zero bytes instead
+  nz=$(dd if=/dev/r${D}c bs=64k count=1 2>/dev/null | tr -d '\000' | wc -c | tr -d ' ')
+  [ "$nz" -eq 0 ] || fallback "refused to format $D: not empty and no 4.2BSD a partition"
+  log "first start: formatting $D"
+  fdisk -iy $D >/dev/null 2>&1 || fallback "fdisk failed"
+  printf 'a a\n\n\n4.2BSD\nw\nq\n' | disklabel -E $D >/dev/null 2>&1 || fallback "disklabel failed"
+  newfs -q /dev/r${D}a >/dev/null 2>&1 || fallback "newfs failed"
+  mount -o nodev,nosuid /dev/${D}a $M || fallback "mount after newfs failed"
+  mkdir -p $M/home $M/config; cp -Rp /home.tmpl/. $M/home/ 2>/dev/null
+  # as Linux setup-rw.sh on a virgin /rw: an empty per-qube rc.local, run by /etc/rc.local at every start (S1 v2, 2026-12-01)
+  printf '#!/bin/sh\n\n# Commands for this qube only, run at every start from /etc/rc.local (as /rw/config/rc.local on a Linux qube).\n' > $M/config/rc.local && chmod 755 $M/config/rc.local
+  echo "qubes-rw v1 $(date -u +%Y-%m-%dT%H:%M:%SZ)" > $M/.qubes-rw
+  log "formatted and mounted $D on $M"; exit 0
+fi
+# v2 (2026-12-01; LAB): a first start also writes an empty /rw/config/rc.local (as Linux).
+# Grow /rw at start when dom0 has grown the private disk (qubes.ResizeDisk sets
+# /var/run/qubes-resize-private; the size is also checked on every start). The disk must be unmounted to grow (growfs(8)).
+# Steps: MBR partition 3 to the disk's end (fdisk -iy keeps start 64), OpenBSD bounds to the end, partition a to the end,
+# growfs, fsck. Any failure: logged, and /rw is mounted as before without growing (no data is touched before growfs).
+grow() {
+  t=$(disklabel $D 2>/dev/null | awk '/^total sectors:/{print $3}')
+  set -- $(disklabel $D 2>/dev/null | awk '$1=="a:"{print $2, $3}'); as=$1; ao=$2
+  [ -n "$t" ] && [ -n "$as" ] && [ -n "$ao" ] || { log "grow: can't read the label"; return; }
+  free=$((t - ao - as)); [ $free -gt 4096 ] || { [ -f /var/run/qubes-resize-private ] && log "grow: flag set but only $free sectors free"; return; }
+  log "grow: $D has $t sectors, a ends at $((ao + as)): growing by $free"
+  fsck -p /dev/r${D}a >/dev/null 2>&1 || { log "grow: fsck before grow failed, not growing"; return; }
+  fdisk -iy $D >/dev/null 2>&1 || { log "grow: fdisk failed"; return; }
+  printf 'b\n\n*\nc a\n*\nw\nq\n' | disklabel -E $D >/dev/null 2>&1 || { log "grow: disklabel failed"; return; }
+  n=$(disklabel $D 2>/dev/null | awk '$1=="a:"{print $2}'); [ "${n:-0}" -gt "$as" ] || { log "grow: partition a still $n"; return; }
+  growfs -yq /dev/r${D}a >/dev/null 2>&1 || growfs -y /dev/r${D}a >/dev/null 2>&1 || { log "grow: growfs failed (a is $n, file system unchanged)"; return; }
+  fsck -p /dev/r${D}a >/dev/null 2>&1 || fsck -y /dev/r${D}a >/dev/null 2>&1
+  rm -f /var/run/qubes-resize-private; log "grow: a now $n sectors, file system grown"
+}
+grow
+fsck -p /dev/r${D}a >/dev/null 2>&1 || fsck -y /dev/r${D}a >/dev/null 2>&1
+mount -o nodev,nosuid /dev/${D}a $M || fallback "mount failed"
+[ -f $M/.qubes-rw ] || log "warning: $M has no .qubes-rw marker"
+mkdir -p $M/home $M/config; log "mounted $D on $M"

@@ -1,0 +1,5 @@
+kind: release (signify)
+release: OpenBSD 8.0 amd64
+sys.tar.gz sha256 964b1aed7839b86f4e010a0fdd03dcd409e6f569e69fe85f95e5fceb740c2aaf (the base of openbsd/kernel-patches); its signed list files/openbsd-80-sys-SHA256.sig
+install80.img sha256 f64311b5bb1078a47fe62f1dca269061906d7318c7f0a2db36b4c0171993d7df
+verified: 2026-11-20 by signify through OpenBSD's key chain (7.8 key from Debian's signify-openbsd-keys -> base78 -> 7.9 key -> base79 -> 8.0 key -> install80.img and sys.tar.gz). Hashes of the downloads in files/PINS-SEEN.sha256.

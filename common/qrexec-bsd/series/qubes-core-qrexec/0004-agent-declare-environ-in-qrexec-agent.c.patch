@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 02:14:22 -0800
+Subject: [PATCH 4/7] agent: declare environ in qrexec-agent.c
+
+POSIX leaves the declaration of environ to the application; glibc
+provides one only with _GNU_SOURCE. qrexec-fork-server.c already
+declares it; do the same here.
+
+Assisted-by: Claude (Anthropic)
+---
+ agent/qrexec-agent.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
+index 94fa05c..2df8e71 100644
+--- a/agent/qrexec-agent.c
++++ b/agent/qrexec-agent.c
+@@ -47,6 +47,8 @@
+ #include "libqrexec-utils.h"
+ #include "qrexec-agent.h"
+ 
++extern char **environ;
++
+ struct connection_info {
+     int pid; /* pid of child process handling the data */
+     int fd;  /* socket to the process handling the data (wait for EOF here) */
+-- 
+2.43.0
+

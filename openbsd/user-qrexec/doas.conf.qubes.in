@@ -1,0 +1,18 @@
+# Qubes model A (bd-23, owner 2026-11-25), version 2 (r06, designs F3 and V1, owner's "f3 go" 2026-12-11):
+# the outgoing qrexec calls a normal user may make, one line each. Generated from doas.conf.qubes.in.
+# doas(1) takes the LAST matching rule, so this file must be the whole doas.conf (review finding 4):
+# install it as @DOASCONF@, root:wheel 0600, and check it with: doas -C @DOASCONF@
+# Never install it in a qube that provides network (the root wrappers also refuse there).
+#
+# A fixed call: exactly this command line and nothing else (no other service, no -l, no other target).
+permit nopass user as root cmd @QCV@ args @default qubes.GetDate
+# F3, file copy (qvm-copy, qvm-move): qfile-agent runs as the user; the root wrapper only carries
+# its stream to @default. One line per service name, arguments fixed.
+permit nopass user as root cmd @LX@/qubes-user-filecopy args qubes.Filecopy
+permit nopass user as root cmd @LX@/qubes-user-filecopy args qubes.Filecopy+allow-all-names
+# V1, one reviewed wrapper per service; no args here, so doas passes the user's TARGET and the
+# wrapper checks it (a qube name, @default, @dispvm or @dispvm:NAME).
+permit nopass user as root cmd @LX@/qubes-user-openinvm
+permit nopass user as root cmd @LX@/qubes-user-openurl
+# Fixed, no arguments at all (an empty args list): the GUI keeper's window icons to dom0 (qubes.WindowIconUpdater).
+permit nopass user as root cmd @LX@/qubes-user-iconupdater args

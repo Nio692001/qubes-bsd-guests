@@ -1,0 +1,34 @@
+--- a/qubes-rpc/qfile-agent.c	2026-12-11 17:55:12.820384807 -0800
++++ b/qubes-rpc/qfile-agent.c	2026-12-11 17:55:25.992384449 -0800
+@@ -6,12 +6,19 @@
+ #include <sys/stat.h>
+ #include <signal.h>
+ #include <fcntl.h>
++#ifdef __linux__
+ #include <malloc.h>
++#endif
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <errno.h>
+ #include <stdbool.h>
+ #include <gui-fatal.h>
++
++#ifndef O_PATH
++/* not in every libc (e.g. OpenBSD): a read-only open is enough for fchdir() */
++#define O_PATH O_RDONLY
++#endif
+ #include <libqubes-rpc-filecopy.h>
+ 
+ enum {
+--- a/qubes-rpc/qopen-in-vm.c	2026-12-11 17:55:12.821427587 -0800
++++ b/qubes-rpc/qopen-in-vm.c	2026-12-11 17:55:25.994075602 -0800
+@@ -5,7 +5,9 @@
+ #include <sys/stat.h>
+ #include <signal.h>
+ #include <fcntl.h>
++#ifdef __linux__
+ #include <malloc.h>
++#endif
+ #include <stdlib.h>
+ #include <libqubes-rpc-filecopy.h>
+ #include <unistd.h>

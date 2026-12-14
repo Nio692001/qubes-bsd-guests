@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 04:44:38 -0800
+Subject: [PATCH] agent: run services as the target user without PAM; find su
+ on the BSDs
+
+Without PAM (the OpenBSD build), qrexec-agent's do_exec() ran a
+qubes-rpc service as root whatever user was asked for, and the shell
+path called /bin/su, which the BSDs keep in /usr/bin.
+
+Switch to the target user before exec_qubes_rpc2() (setusercontext()
+on OpenBSD, initgroups/setgid/setuid elsewhere), set HOME, USER,
+LOGNAME and SHELL and change to the home directory, as su - would;
+treat an unknown user as a qrexec error on both paths; fall back to
+/usr/bin/su.
+
+The OpenBSD port's two agent patches, rebased onto 0001-0007.
+Everything else the port needed is in 0001-0007,
+including the sockaddr_un length fix (0007) that outgoing calls need.
+
+Upstream-Status: Pending [not yet submitted upstream]
+---
+ agent/qrexec-agent.c | 40 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
+index ae3aa0c..1802a3a 100644
+--- a/agent/qrexec-agent.c
++++ b/agent/qrexec-agent.c
+@@ -34,6 +34,9 @@
+ #include <string.h>
+ #include <getopt.h>
+ #include <pwd.h>
++#ifdef __OpenBSD__
++#include <login_cap.h>
++#endif
+ #include <grp.h>
+ #include <sys/stat.h>
+ #include <assert.h>
+@@ -354,11 +357,44 @@ error:
+ #else
+     /* call QUBESRPC if requested */
+     if (prog) {
++        /*
++         * Without PAM nothing has switched to the target user yet (the PAM
++         * path does it in its child above): switch here, as su - would.
++         */
++        struct passwd *pw = getpwnam(user);
++
++        if (pw == NULL) {
++            LOG(ERROR, "user %s does not exist", user);
++            exit(QREXEC_EXIT_PROBLEM);
++        }
++        if (pw->pw_uid != getuid()) {
++#ifdef __OpenBSD__
++            if (setusercontext(NULL, pw, pw->pw_uid, LOGIN_SETALL) != 0) {
++#else
++            if (initgroups(pw->pw_name, pw->pw_gid) != 0 ||
++                setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
++#endif
++                PERROR("switching to the target user");
++                exit(QREXEC_EXIT_PROBLEM);
++            }
++        }
++        setenv("HOME", pw->pw_dir, 1);
++        setenv("USER", pw->pw_name, 1);
++        setenv("LOGNAME", pw->pw_name, 1);
++        setenv("SHELL", pw->pw_shell, 1);
++        if (chdir(pw->pw_dir) != 0 && chdir("/") != 0)
++            exit(QREXEC_EXIT_PROBLEM);
+         /* Set up environment variables for a login session. */
+         exec_qubes_rpc2(prog, cmd, environ, true);
+     }
+-    /* otherwise exec shell */
+-    execl("/bin/su", "su", "-", user, "-c", cmd, NULL);
++    /* otherwise exec shell; as with PAM, an unknown user is a qrexec error */
++    if (getpwnam(user) == NULL) {
++        LOG(ERROR, "user %s does not exist", user);
++        exit(QREXEC_EXIT_PROBLEM);
++    }
++    /* su is in /usr/bin on the BSDs */
++    execl(access("/bin/su", X_OK) == 0 ? "/bin/su" : "/usr/bin/su",
++          "su", "-", user, "-c", cmd, NULL);
+     PERROR("execl");
+     exit(QREXEC_EXIT_PROBLEM);
+ #endif
+-- 
+2.56.1
+

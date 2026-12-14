@@ -1,0 +1,35 @@
+#!/bin/sh
+# qubes.USBAttach for OpenBSD guests (qvhci(4); the USB thread's v3, 158c8b7a, packaged in qubes-vm-agent 0.1.6.5):
+# same contract as qubes-usb-proxy's Linux service: stdin "BACKEND BUSID"; exits 0 once qvhci-import has plugged the
+# device in (it waits for the bridge's state file, no SIGHUP), logs the bridge's stderr next to it and reports it on
+# failure. /dev/qvhci's character major comes from the kernel package (qubes-vm-kernel-xen 8.0.35.2+,
+# /usr/local/share/qubes/kernel/QVHCI_MAJOR; 104 in our kernel, after xencons 102 and xendev 103).
+set -u
+PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
+trap '' HUP
+read domain busid
+case "$domain$busid" in *[!A-Za-z0-9_.:-]*) echo "bad argument" >&2; exit 1;; esac
+mkdir -p /var/run/qubes
+statefile="/var/run/qubes/usb-import-${domain}-${busid}.state"
+log="/var/run/qubes/usb-import-${domain}-${busid}.log"
+rm -f "$statefile"
+if [ ! -c /dev/qvhci ]; then
+    m=$(cat /usr/local/share/qubes/kernel/QVHCI_MAJOR 2>/dev/null)
+    case "$m" in [0-9]*) mknod -m 600 /dev/qvhci c $m 0 ;; *) echo "no /dev/qvhci and no QVHCI_MAJOR (kernel package without qvhci)" >&2; exit 1 ;; esac
+fi
+qrexec-client-vm "$domain" "qubes.USB+$busid" /usr/local/libexec/qubes/qvhci-import "$statefile" \
+    </dev/null >/dev/null 2>"$log" &
+pid=$!
+n=0
+while [ $n -lt 150 ]; do
+    [ -s "$statefile" ] && exit 0
+    if ! kill -0 $pid 2>/dev/null; then
+        wait $pid; rc=$?; [ $rc = 0 ] && rc=1
+        echo "qrexec-client-vm/qvhci-import ended (rc $rc): $(tail -3 "$log" | tr '\n' ' ' | tr -cd '[:print:]')" >&2
+        exit $rc
+    fi
+    sleep 0.2; n=$((n+1))
+done
+echo "attach timeout: $(tail -3 "$log" | tr '\n' ' ' | tr -cd '[:print:]')" >&2
+kill $pid 2>/dev/null
+exit 1

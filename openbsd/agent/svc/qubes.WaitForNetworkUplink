@@ -1,0 +1,18 @@
+#!/bin/sh
+# OpenBSD port of core-agent-linux v4.3.48 qubes.WaitForNetworkUplink: no qubes-managed
+# interface -> 0; else up to 10 tries 0.3 s apart for the interface carrying qubesdb's
+# /qubes-ip and a default route; 3 if not there.
+mac=$(/usr/local/bin/qubesdb-read /qubes-mac 2>/dev/null) || exit 0
+[ -n "$mac" ] || exit 0
+ip=$(/usr/local/bin/qubesdb-read /qubes-ip 2>/dev/null) || ip=
+iface=$(ifconfig | awk -v m="$mac" '/^[a-z]/{i=$1; sub(":$","",i)} $1=="lladdr" && tolower($2)==tolower(m){print i; exit}')
+[ -n "$iface" ] || { echo "no interface with lladdr $mac" >&2; exit 3; }
+i=0
+while [ "$i" -le 10 ]; do
+  if [ -n "$ip" ] && ifconfig "$iface" | grep -q "inet $ip " && route -n get default >/dev/null 2>&1; then
+    exit 0
+  fi
+  sleep 0.3; i=$((i+1))
+done
+ifconfig "$iface" >&2
+exit 3

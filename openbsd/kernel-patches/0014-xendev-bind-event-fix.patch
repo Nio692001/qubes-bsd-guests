@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:30 -0800
+Subject: [PATCH 14/33] xendev: bind event fix
+
+Upstream-Status: Inappropriate [lab]
+
+xendev step 6: event channel bind fix (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xendev.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
+index c5523de..9384360 100644
+--- a/sys/dev/pv/xendev.c
++++ b/sys/dev/pv/xendev.c
+@@ -370,6 +370,15 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
+ 			    &ec);
+ 			break;
+ 		}
++		/*
++		 * Xen marks the new port pending at bind time, which can
++		 * arrive before xen(4) knows the port and is then dropped
++		 * as unhandled.  Deliver one event ourselves so the user
++		 * cannot miss the peer's first notification; a spurious
++		 * event is harmless to evtchn users, a lost one is not.
++		 */
++		if ((xp = xenevt_lookup_port(xu, port)) != NULL)
++			xen_intr_schedule(xp->xp_xih);
+ 		bi->port = port;
+ 		break;
+ 	case IOCTL_EVTCHN_UNBIND:

@@ -1,0 +1,38 @@
+#!/bin/sh
+# upgrades-installed-check for OpenBSD qubes (LAB, 2026-12-11); same contract as upstream v4.3.48
+# package-managers/upgrades-installed-check: prints 'true' if all updates are installed, 'false' if some are
+# pending, nothing if it can't tell (the exit code is then the failing tool's). 'skip-refresh' is accepted and
+# changes nothing (syspatch and pkg_add read the mirror each time).
+# Pending = a base patch listed by 'syspatch -c', or a package 'pkg_add -u -n' would update.
+. /usr/local/libexec/qubes/qubes-update-env
+sp=$(syspatch -c 2>&1); rc=$?
+echo "$sp" >&2
+[ $rc = 0 ] || exit $rc
+th=$(qubes_theirs); pk=; prc=0
+[ -n "$th" ] && { pk=$(pkg_add -u -n -I $th 2>&1); prc=$?; }
+echo "$pk" >&2
+[ $prc = 0 ] || exit $prc
+if [ -n "$QUBES_PKG_REPO" ]; then
+	pq=$(PKG_PATH=$QUBES_PKG_PATH pkg_add -u -n -I $(qubes_ours) 2>&1); qrc=$?
+	echo "$pq" >&2
+	# 0.1.6.9: a collision on files the runner's pre-adopt moves aside is not a failure: the update is pending
+	if [ $qrc != 0 ] && ! echo "$pq" | qubes_dep_miss_only; then
+		pa=$(/usr/local/libexec/qubes/qubes-preadopt list 2>/dev/null)
+		[ -n "$pa" ] && echo "$pq" | grep -q 'Collision' || exit $qrc
+		echo "pre-adopt will move: $(echo "$pa" | tr '\n' ' ')" >&2; pq="$pq
+Update candidates: pre-adopt"
+	fi
+	pk="$pk
+$pq"
+fi
+# 0.1.6.9 (r18 L3): a package that failed its signature check (pkg_add skips it and exits 0) is not "up to date": no answer
+if echo "$pk" | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt'; then
+	echo "a package failed its signature check" >&2; exit 1
+fi
+ke=$(/usr/local/libexec/qubes/qubes-kernel-errata pending) && echo "kernel errata waiting for a rebuilt bsd.xen: $ke" >&2
+if [ -n "$ke" ] || [ -n "$sp" ] || echo "$pk" | grep -Eq -- '->|^Update candidates:.*[^ ]$'; then
+	echo false
+else
+	echo true
+fi
+exit 0

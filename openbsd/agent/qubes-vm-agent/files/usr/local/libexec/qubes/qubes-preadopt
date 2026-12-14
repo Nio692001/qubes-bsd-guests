@@ -1,0 +1,87 @@
+#!/bin/ksh
+# qubes-preadopt targets|list|move|restore DIR (LAB, 2026-12-12; qubes-vm-agent 0.1.6.9): the update runner's pre-adopt
+# step. A Salt-kept or image-made template can carry, unowned, a file that a newer package of ours now ships (Salt put
+# /usr/local/sbin/qubes-rw-setup there before 0.1.6.5 owned it; 0.1.6.9 owns four more of Salt's files). pkg_add -u
+# stops on such a file ("Collision ... (same checksum)" or a plain collision), so before the repository pass:
+#   targets  the versions of our installed packages (every qubes-vm-*) that pkg_add -u would install from our
+#            repository (its own -n answer), one full name per line;
+#   list     for each target, every path its packing list holds that exists and no package owns, as
+#            "same|differs|link PATH" against the target's checksum (changes nothing);
+#   move     the same paths moved (not copied) to /var/backups/qubes-adopt/<UTC time>-<pid>/root/<path>, MANIFEST
+#            as qubes-adopt writes it; prints that directory (nothing when there was nothing to move). A move that
+#            fails puts every moved file back and exits 1;
+#   restore DIR  puts the files of DIR back (the runner, when the repository pass fails afterwards).
+# Never -D repair or -D installed: a file is taken over only by moving it aside, kept, with its checksum noted.
+# Restore by hand: cd /var/backups/qubes-adopt/<time>/root && tar cf - . | (cd / && tar xpf -)
+# Exit: 0 done, 1 a move or restore failed, 2 usage, not root, or a packing list could not be read.
+set -u
+P=/usr/local/libexec/qubes
+. $P/qubes-update-env
+cmd=${1:-}
+case "$cmd" in targets|list|move) ;; restore) [ -n "${2:-}" ] && [ -f "$2/MANIFEST" ] || { echo "usage: qubes-preadopt restore DIR" >&2; exit 2; } ;;
+*) echo "usage: qubes-preadopt targets|list|move|restore DIR" >&2; exit 2 ;; esac
+[ "$(id -u)" = 0 ] || { echo "qubes-preadopt: run as root" >&2; exit 2; }
+restore() {	# $1 = backup dir
+	_rc=0
+	while read -r st f; do
+		[ "$st" = FAILED ] && continue
+		mkdir -p "${f%/*}" && mv "$1/root$f" "$f" || { echo "qubes-preadopt: could not put back $f (it is in $1/root)" >&2; _rc=1; }
+	done < $1/MANIFEST
+	return $_rc
+}
+[ $cmd = restore ] && { restore "$2"; exit $?; }
+[ -n "$QUBES_PKG_REPO" ] || exit 0
+ours=$(qubes_ours); [ -n "$ours" ] || exit 0
+# pkg_add -n prints each update as "old->new" (a name, then the new version: qubes-vm-agent-0.1.6.8->0.1.6.9); the
+# target's full name is the stem plus the new version
+# 0.1.6.11: pkg_add names an update that comes in as a dependency of another one in a context
+# prefix, "qubes-vm-agent-0.1.6.10:qubes-vm-kernel-xen-8.0.35.3->8.0.35.4: ok" (agent and kernel updated together);
+# split on ':' too, so each "name-old->new" is read on its own (0.1.6.9/0.1.6.10 paired the agent's name with the
+# kernel's version, "qubes-vm-agent-8.0.35.4", found no such package and stopped the runner with 24)
+targets=$(env PKG_PATH=$QUBES_PKG_PATH pkg_add -u -n -I $ours 2>&1 | tr ' :' '\n\n' |
+	sed -n 's/^\(qubes-vm-[a-z0-9-]*[a-z]\)-[0-9][^>]*->\([0-9][^ ]*\)$/\1-\2/p' | sort -u)
+[ $cmd = targets ] && { [ -n "$targets" ] && echo "$targets"; exit 0; }
+[ -n "$targets" ] || exit 0
+W=$(mktemp -d /tmp/qubes-preadopt.XXXXXX) || exit 2
+trap 'rm -rf $W' EXIT
+u=$(qubes_repo_url); u=${u%/}
+: > $W/cand
+for t in $targets; do
+	mkdir -p $W/$t
+	case "$u" in
+	file://*) pk=${u#file://}/$t.tgz ;;
+	*) pk=$W/$t.tgz; ftp -V -o $pk "$u/$t.tgz" >/dev/null 2>&1 || { echo "qubes-preadopt: cannot fetch $t" >&2; exit 2; } ;;
+	esac
+	(cd $W/$t && tar xzf "$pk" +CONTENTS 2>/dev/null)
+	[ -s $W/$t/+CONTENTS ] || { echo "qubes-preadopt: no packing list in $t" >&2; exit 2; }
+	# packing list -> "path base64-sha256" (empty for links), as qubes-adopt reads it
+	awk '
+		BEGIN { cwd = "/" }
+		/^@cwd / { cwd = $2; next }
+		/^@sha / { if (last != "") sha[last] = $2; next }
+		/^@/ { next }
+		/\/$/ { next }
+		{ p = cwd "/" $0; gsub("/+", "/", p); last = p; order[++n] = p }
+		END { for (i = 1; i <= n; i++) print order[i], sha[order[i]] }' $W/$t/+CONTENTS >> $W/cand
+	[ "$pk" = $W/$t.tgz ] && rm -f $pk
+done
+: > $W/list
+while read -r f want; do
+	[ -e "$f" ] || [ -L "$f" ] || continue
+	[ -d "$f" ] && [ ! -L "$f" ] && continue
+	pkg_info -q -E "$f" >/dev/null 2>&1 && continue          # owned by some package: pkg_add's business
+	if [ -L "$f" ]; then st=link; elif [ "$(sha256 -b -q "$f")" = "$want" ]; then st=same; else st=differs; fi
+	awk -v f="$f" '$2 == f { x = 1 } END { exit !x }' $W/list || echo "$st $f" >> $W/list
+done < $W/cand
+[ $cmd = list ] && { cat $W/list; exit 0; }
+[ -s $W/list ] || exit 0
+mkdir -p -m 700 /var/backups/qubes-adopt || exit 1
+B=/var/backups/qubes-adopt/$(date -u +%Y%m%d%H%M%S)-$$; mkdir -m 700 $B $B/root || exit 1
+: > $B/MANIFEST
+echo "$targets" > $B/TARGETS
+while read -r st f; do
+	if mkdir -p "$B/root${f%/*}" && mv "$f" "$B/root$f"; then echo "$st $f" >> $B/MANIFEST
+	else echo "FAILED $f" >> $B/MANIFEST; echo "qubes-preadopt: cannot move $f" >&2; restore $B; exit 1; fi
+done < $W/list
+echo $B
+exit 0

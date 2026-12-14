@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:01:28 -0800
+Subject: [PATCH 27/33] xen: watch the frontend types that did not exist at
+ boot
+
+Upstream-Status: Pending [lab]
+
+Also watch device/vif and device/vbd when the domain booted without them, so a network or disk frontend added while the domain runs (a netvm set on a running qube) is attached by xen_hotplug(). Shown: netvm attach while running, on the test bench and the test machine, within 30 s (2026-12-06).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xen.c | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
+index 112b20b..f424c9a 100644
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -1473,8 +1473,10 @@ xen_probe_devices(struct xen_softc *sc)
+ 	struct xen_devlist *xdl;
+ 	struct xs_transaction xst;
+ 	struct iovec *iovp1 = NULL, *iovp2 = NULL;
+-	int i, j, error, iov1_cnt = 0, iov2_cnt = 0;
++	int i, j, k, have, error, iov1_cnt = 0, iov2_cnt = 0;
+ 	char path[256];
++	/* frontend types a domain may be given while it runs */
++	static const char *late[] = { "vif", "vbd" };
+ 
+ 	memset(&xst, 0, sizeof(xst));
+ 	xst.xst_id = 0;
+@@ -1521,6 +1523,33 @@ xen_probe_devices(struct xen_softc *sc)
+ 		iov2_cnt = 0;
+ 	}
+ 
++	/*
++	 * Also watch the frontend types that did not exist at boot, so a
++	 * network or disk frontend added while the domain runs is attached
++	 * by xen_hotplug() when its subtree appears.
++	 */
++	for (k = 0; k < nitems(late); k++) {
++		have = 0;
++		SLIST_FOREACH(xdl, &sc->sc_devlists, dl_entry)
++			if (strcmp(xdl->dl_node, late[k]) == 0)
++				have = 1;
++		if (have)
++			continue;
++		if ((xdl = malloc(sizeof(*xdl), M_DEVBUF,
++		    M_ZERO | M_NOWAIT)) == NULL)
++			break;
++		xdl->dl_xen = sc;
++		strlcpy(xdl->dl_node, late[k], XEN_MAX_NODE_LEN);
++		if (xs_watch(sc, "device", (char *)late[k], &xdl->dl_task,
++		    xen_hotplug, xdl)) {
++			printf("%s: failed to setup hotplug watch for \"%s\"\n",
++			    sc->sc_dev.dv_xname, late[k]);
++			free(xdl, M_DEVBUF, sizeof(*xdl));
++			continue;
++		}
++		SLIST_INSERT_HEAD(&sc->sc_devlists, xdl, dl_entry);
++	}
++
+  out:
+ 	if (iovp2)
+ 		xs_resfree(&xst, iovp2, iov2_cnt);

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 02:14:23 -0800
+Subject: [PATCH 5/7] agent: cast the sd_notify address to struct sockaddr *
+
+my_sd_notify() passed a struct sockaddr_un * to connect() without the
+cast. glibc's transparent-union prototype accepts it; elsewhere it is
+an incompatible pointer type, an error with -Werror.
+
+Assisted-by: Claude (Anthropic)
+---
+ agent/qrexec-agent.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
+index 2df8e71..1e0e4c2 100644
+--- a/agent/qrexec-agent.c
++++ b/agent/qrexec-agent.c
+@@ -390,7 +390,7 @@ static int my_sd_notify(int unset_environment, const char *state) {
+         return -1;
+     }
+ 
+-    if (connect(fd, &addr, sizeof(addr)) == -1) {
++    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
+         PERROR("sd_notify connect");
+         goto out;
+     }
+-- 
+2.43.0
+

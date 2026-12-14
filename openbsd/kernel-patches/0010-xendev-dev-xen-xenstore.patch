@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 10/33] xendev: /dev/xen/xenstore
+
+Upstream-Status: Inappropriate [lab]
+
+xendev step 2: xenstore access for userland (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xendev.c   | 163 +++++++++++++++++++++++++++++++++++++++++-
+ sys/dev/pv/xenstore.c |  50 +++++++++++++
+ sys/dev/pv/xenvar.h   |   2 +
+ 3 files changed, 214 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
+index cf95f70..fd6c48c 100644
+--- a/sys/dev/pv/xendev.c
++++ b/sys/dev/pv/xendev.c
+@@ -17,7 +17,8 @@
+  */
+ 
+ /*
+- * Xen devices for programs: /dev/xen/evtchn (event channels).
++ * Xen devices for programs: /dev/xen/evtchn (event channels) and
++ * /dev/xen/xenstore (the xenstore wire protocol, without watches).
+  *
+  * LAB DIAGNOSTIC DRIVER, written with an AI assistant (Claude) in
+  * 2026-11 so that the Qubes agents (libxenvchan, qubesdb, qrexec) can
+@@ -53,6 +54,7 @@
+ #include <dev/pv/xenvar.h>
+ 
+ #define XENDEV_EVTCHN		0
++#define XENDEV_XENSTORE		1
+ #define XENDEV_TYPE(dev)	(minor(dev) & ((1 << CLONE_SHIFT) - 1))
+ 
+ /* The libxenevtchn FreeBSD interface. */
+@@ -122,6 +124,23 @@ struct xenevt_user {
+ };
+ 
+ LIST_HEAD(, xenevt_user) xenevt_users = LIST_HEAD_INITIALIZER(xenevt_users);
++
++/* xenstore: one request at a time; the reply is kept until read. */
++#define XENXS_HDRLEN		16	/* type, req_id, tx_id, len */
++#define XENXS_MAXLEN		1024	/* xenstore.c's XS_MAX_PAYLOAD */
++
++struct xenxs_user {
++	LIST_ENTRY(xenxs_user)	 xx_entry;
++	dev_t			 xx_dev;
++	struct rwlock		 xx_lock;	/* one request at a time */
++	uint8_t			 xx_req[XENXS_HDRLEN + XENXS_MAXLEN];
++	u_int			 xx_reqlen;
++	uint8_t			 xx_rep[XENXS_HDRLEN + XENXS_MAXLEN];
++	u_int			 xx_replen;
++	u_int			 xx_repoff;
++};
++
++LIST_HEAD(, xenxs_user) xenxs_users = LIST_HEAD_INITIALIZER(xenxs_users);
+ struct rwlock xendev_lock = RWLOCK_INITIALIZER("xendev");
+ 
+ cdev_decl(xendev);
+@@ -133,6 +152,8 @@ void	xenevt_unbind(struct xenevt_port *);
+ struct xenevt_port *xenevt_lookup_port(struct xenevt_user *, evtchn_port_t);
+ struct xenevt_user *xenevt_lookup(dev_t);
+ int	xenevt_ioctl(struct xenevt_user *, u_long, caddr_t);
++struct xenxs_user *xenxs_lookup(dev_t);
++int	xenxs_request(struct xenxs_user *);
+ 
+ void	filt_xenevtrdetach(struct knote *);
+ int	filt_xenevtread(struct knote *, long);
+@@ -327,6 +348,53 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
+ 	return (error);
+ }
+ 
++struct xenxs_user *
++xenxs_lookup(dev_t dev)
++{
++	struct xenxs_user *xx;
++
++	LIST_FOREACH(xx, &xenxs_users, xx_entry)
++		if (xx->xx_dev == dev)
++			return (xx);
++	return (NULL);
++}
++
++/*
++ * Send the complete request in xx_req, keep the reply in xx_rep with the
++ * caller's request and transaction ids.  Called with xx_lock held.
++ */
++int
++xenxs_request(struct xenxs_user *xx)
++{
++	struct xs_transaction xst;
++	uint32_t hdr[4], rhdr[4], replen, reptype;
++	static const char einval[] = "EINVAL";
++	int error;
++
++	memcpy(hdr, xx->xx_req, sizeof(hdr));
++	memset(&xst, 0, sizeof(xst));
++	xst.xst_id = hdr[2];
++	xst.xst_cookie = xen_sc->sc_xs;
++	replen = XENXS_MAXLEN;
++	error = xs_raw(&xst, hdr[0], xx->xx_req + XENXS_HDRLEN, hdr[3],
++	    xx->xx_rep + XENXS_HDRLEN, &replen, &reptype);
++	if (error == EINVAL) {
++		/* Unsupported request (a watch): answer as xenstored would. */
++		reptype = XS_ERROR;
++		replen = sizeof(einval);
++		memcpy(xx->xx_rep + XENXS_HDRLEN, einval, replen);
++	} else if (error)
++		return (error);
++	rhdr[0] = reptype;
++	rhdr[1] = hdr[1];
++	rhdr[2] = hdr[2];
++	rhdr[3] = replen;
++	memcpy(xx->xx_rep, rhdr, sizeof(rhdr));
++	xx->xx_replen = XENXS_HDRLEN + replen;
++	xx->xx_repoff = 0;
++	return (0);
++}
++
+ int
+ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
+ {
+@@ -337,6 +405,22 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
+ 		return (ENXIO);
+ 	if ((error = suser(p)) != 0)
+ 		return (error);
++	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
++		struct xenxs_user *xx;
++
++		xx = malloc(sizeof(*xx), M_DEVBUF, M_WAITOK | M_ZERO);
++		xx->xx_dev = dev;
++		rw_init(&xx->xx_lock, "xenxs");
++		rw_enter_write(&xendev_lock);
++		if (xenxs_lookup(dev) != NULL) {
++			rw_exit_write(&xendev_lock);
++			free(xx, M_DEVBUF, sizeof(*xx));
++			return (EBUSY);
++		}
++		LIST_INSERT_HEAD(&xenxs_users, xx, xx_entry);
++		rw_exit_write(&xendev_lock);
++		return (0);
++	}
+ 	if (XENDEV_TYPE(dev) != XENDEV_EVTCHN)
+ 		return (ENXIO);
+ 
+@@ -364,6 +448,16 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
+ 	struct xenevt_port *xp;
+ 
+ 	rw_enter_write(&xendev_lock);
++	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
++		struct xenxs_user *xx;
++
++		if ((xx = xenxs_lookup(dev)) != NULL) {
++			LIST_REMOVE(xx, xx_entry);
++			free(xx, M_DEVBUF, sizeof(*xx));
++		}
++		rw_exit_write(&xendev_lock);
++		return (0);
++	}
+ 	if ((xu = xenevt_lookup(dev)) == NULL) {
+ 		rw_exit_write(&xendev_lock);
+ 		return (ENXIO);
+@@ -387,6 +481,23 @@ xendevread(dev_t dev, struct uio *uio, int flag)
+ 	u_int n, i;
+ 	int error;
+ 
++	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
++		struct xenxs_user *xx;
++
++		rw_enter_read(&xendev_lock);
++		xx = xenxs_lookup(dev);
++		rw_exit_read(&xendev_lock);
++		if (xx == NULL)
++			return (ENXIO);
++		rw_enter_write(&xx->xx_lock);
++		n = MIN(xx->xx_replen - xx->xx_repoff, uio->uio_resid);
++		error = uiomove(xx->xx_rep + xx->xx_repoff, n, uio);
++		if (error == 0)
++			xx->xx_repoff += n;
++		rw_exit_write(&xx->xx_lock);
++		return (error);
++	}
++
+ 	rw_enter_read(&xendev_lock);
+ 	xu = xenevt_lookup(dev);
+ 	rw_exit_read(&xendev_lock);
+@@ -432,6 +543,52 @@ xendevwrite(dev_t dev, struct uio *uio, int flag)
+ 	evtchn_port_t port;
+ 	int error;
+ 
++	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
++		struct xenxs_user *xx;
++		uint32_t hdr[4];
++		u_int n;
++
++		rw_enter_read(&xendev_lock);
++		xx = xenxs_lookup(dev);
++		rw_exit_read(&xendev_lock);
++		if (xx == NULL)
++			return (ENXIO);
++		rw_enter_write(&xx->xx_lock);
++		error = 0;
++		while (uio->uio_resid > 0 && error == 0) {
++			if (xx->xx_reqlen < XENXS_HDRLEN)
++				n = XENXS_HDRLEN - xx->xx_reqlen;
++			else {
++				memcpy(hdr, xx->xx_req, sizeof(hdr));
++				if (hdr[3] > XENXS_MAXLEN) {
++					xx->xx_reqlen = 0;
++					error = EINVAL;
++					break;
++				}
++				n = XENXS_HDRLEN + hdr[3] - xx->xx_reqlen;
++			}
++			n = MIN(n, uio->uio_resid);
++			error = uiomove(xx->xx_req + xx->xx_reqlen, n, uio);
++			if (error)
++				break;
++			xx->xx_reqlen += n;
++			if (xx->xx_reqlen < XENXS_HDRLEN)
++				continue;
++			memcpy(hdr, xx->xx_req, sizeof(hdr));
++			if (hdr[3] > XENXS_MAXLEN) {
++				xx->xx_reqlen = 0;
++				error = EINVAL;
++				break;
++			}
++			if (xx->xx_reqlen == XENXS_HDRLEN + hdr[3]) {
++				error = xenxs_request(xx);
++				xx->xx_reqlen = 0;
++			}
++		}
++		rw_exit_write(&xx->xx_lock);
++		return (error);
++	}
++
+ 	rw_enter_read(&xendev_lock);
+ 	xu = xenevt_lookup(dev);
+ 	rw_exit_read(&xendev_lock);
+@@ -454,6 +611,8 @@ xendevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ {
+ 	struct xenevt_user *xu;
+ 
++	if (XENDEV_TYPE(dev) != XENDEV_EVTCHN)
++		return (ENOTTY);
+ 	rw_enter_read(&xendev_lock);
+ 	xu = xenevt_lookup(dev);
+ 	rw_exit_read(&xendev_lock);
+@@ -467,6 +626,8 @@ xendevkqfilter(dev_t dev, struct knote *kn)
+ {
+ 	struct xenevt_user *xu;
+ 
++	if (XENDEV_TYPE(dev) != XENDEV_EVTCHN)
++		return (EINVAL);	/* xenstore replies are synchronous */
+ 	rw_enter_read(&xendev_lock);
+ 	xu = xenevt_lookup(dev);
+ 	rw_exit_read(&xendev_lock);
+diff --git a/sys/dev/pv/xenstore.c b/sys/dev/pv/xenstore.c
+index 0c00dbf..0bebb1f 100644
+--- a/sys/dev/pv/xenstore.c
++++ b/sys/dev/pv/xenstore.c
+@@ -1133,3 +1133,53 @@ xs_kvop(void *xsc, int op, char *key, char *value, size_t valuelen)
+ 
+ 	return (error);
+ }
++
++/*
++ * Lab: send one request with its payload as given and return the reply
++ * as received, for /dev/xen/xenstore.  Watches are not supported.
++ */
++int
++xs_raw(struct xs_transaction *xst, uint32_t type, void *req, uint32_t reqlen,
++    void *rep, uint32_t *replen, uint32_t *reptype)
++{
++	struct xs_softc *xs = xst->xst_cookie;
++	struct xs_msg *xsm;
++	struct iovec ov;
++	uint32_t len;
++
++	if (type >= XS_MAX || type == XS_WATCH || type == XS_EVENT ||
++	    reqlen > XS_MAX_PAYLOAD)
++		return (EINVAL);
++
++	xsm = xs_get_msg(xs, 1);
++	if (xs_get_buf(xst, xsm, XS_MAX_PAYLOAD)) {
++		xs_put_msg(xs, xsm);
++		return (ENOMEM);
++	}
++	xsm->xsm_hdr.xmh_tid = xst->xst_id;
++	xsm->xsm_hdr.xmh_type = type;
++	xsm->xsm_hdr.xmh_rid = atomic_inc_int_nv(&xs->xs_rid);
++	xsm->xsm_hdr.xmh_len = reqlen;
++	ov.iov_base = req;
++	ov.iov_len = reqlen;
++	if (xs_start(xst, xsm, &ov, reqlen > 0 ? 1 : 0)) {
++		xs_put_buf(xst, xsm);
++		xs_put_msg(xs, xsm);
++		return (EIO);
++	}
++	xsm = xs_reply(xst, xsm->xsm_hdr.xmh_rid);
++	if (xsm->xsm_error != 0) {
++		len = xsm->xsm_error;
++		xs_put_buf(xst, xsm);
++		xs_put_msg(xs, xsm);
++		return (len);
++	}
++	len = MIN(xsm->xsm_hdr.xmh_len, xsm->xsm_dlen);
++	len = MIN(len, *replen);
++	memcpy(rep, xsm->xsm_data, len);
++	*replen = len;
++	*reptype = xsm->xsm_hdr.xmh_type;
++	xs_put_buf(xst, xsm);
++	xs_put_msg(xs, xsm);
++	return (0);
++}
+diff --git a/sys/dev/pv/xenvar.h b/sys/dev/pv/xenvar.h
+index c79f0b8..944586d 100644
+--- a/sys/dev/pv/xenvar.h
++++ b/sys/dev/pv/xenvar.h
+@@ -187,6 +187,8 @@ struct xs_transaction {
+ int	xs_cmd(struct xs_transaction *, int, const char *, struct iovec **,
+ 	    int *);
+ void	xs_resfree(struct xs_transaction *, struct iovec *, int);
++int	xs_raw(struct xs_transaction *, uint32_t, void *, uint32_t, void *,
++	    uint32_t *, uint32_t *);
+ int	xs_watch(void *, const char *, const char *, struct task *,
+ 	    void (*)(void *), void *);
+ int	xs_getnum(void *, const char *, const char *, unsigned long long *);

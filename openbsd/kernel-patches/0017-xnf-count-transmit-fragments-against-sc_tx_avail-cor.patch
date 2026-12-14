@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:31 -0800
+Subject: [PATCH 17/33] xnf: count transmit fragments against sc_tx_avail
+ correctly
+
+Upstream-Status: Inappropriate [lab]; reported to bugs@openbsd.org (the panic xnb exposed in stock xnf)
+
+Stop when fewer free slots than fragments remain, and allow using the last one (KASSERT >=).
+
+xnb step 8, xnf part (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/if_xnf.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sys/dev/pv/if_xnf.c b/sys/dev/pv/if_xnf.c
+index 3c423ae..096402d 100644
+--- a/sys/dev/pv/if_xnf.c
++++ b/sys/dev/pv/if_xnf.c
+@@ -497,7 +497,7 @@ xnf_start(struct ifqueue *ifq)
+ 
+ 	for (;;) {
+ 		if (((XNF_TX_DESC - (prod - sc->sc_tx_cons)) <
+-		    sc->sc_tx_frags) || !sc->sc_tx_avail) {
++		    sc->sc_tx_frags) || sc->sc_tx_avail < sc->sc_tx_frags) {
+ 			/* transient */
+ 			ifq_set_oactive(ifq);
+ 			break;
+@@ -639,7 +639,7 @@ xnf_encap(struct xnf_softc *sc, struct mbuf *m_head, uint32_t *prod)
+ 	bus_dmamap_sync(sc->sc_dmat, sc->sc_tx_rmap, 0, 0,
+ 	    BUS_DMASYNC_PREWRITE);
+ 
+-	KASSERT(sc->sc_tx_avail > used);
++	KASSERT(sc->sc_tx_avail >= used);
+ 	atomic_sub_int(&sc->sc_tx_avail, used);
+ 
+ 	return (0);

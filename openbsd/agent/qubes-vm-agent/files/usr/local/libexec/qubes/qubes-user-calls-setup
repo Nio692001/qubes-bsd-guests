@@ -1,0 +1,61 @@
+#!/bin/sh
+# qubes-user-calls-setup (qubes-vm-agent, OpenBSD 0.1.6.13 draft, 2026-12-13): doas for user-level qrexec calls (GUI icons,
+# qvm-copy, qvm-open-in-vm) in BSD GUI app qubes only, never in a netvm (owner's yes 2026-12-12 22:21 PST). Base: the
+# user-level qrexec thread's qubes-user-calls-setup.in v1 (dfe50135), plus the gui-on check and the marker rule.
+# Run as root at boot once qubesdb answers, before the GUI session: qubes-late-start calls it first thing.
+#
+# Per-qube switch, set in dom0:  qvm-service QUBE qubes-user-doas on   (qubesdb /qubes-service/qubes-user-doas = 1)
+#   ON only if all hold: the service is on; /qubes-netvm-gateway read exits 2 (exit 0 = a netvm, any other exit =
+#   role unknown: off); /qubes-vm-type is AppVM or DispVM (templates never); /qubes-gui-enabled is True (unreadable =
+#   off); doas is installed. Then the reference REF becomes the WHOLE doas.conf, root:wheel 0600: written to a temp file
+#   in the same directory, checked with doas -C, then moved over; never appended or merged.
+#   Otherwise OFF: removes the doas.conf only if it is ours; a foreign doas.conf is reported and left alone.
+# "Ours": byte-identical to REF, or to a reference an earlier package shipped (KNOWN), or its first line is our marker (an older reference generation:
+#   "# Qubes model A (bd-23, ..."). Anything else is foreign: never merged, overwritten or removed.
+# Last line: "qubes-user-calls: on|off|left (reason)". Exit 0, or 1 when the switch could not be applied.
+set -u
+PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin; export PATH
+QDB=/usr/local/bin/qubesdb-read
+DOAS=/usr/bin/doas
+DC=/etc/doas.conf
+REF=/usr/local/share/qubes/doas.conf.qubes
+MARK='# Qubes model A (bd-23,'
+# the references earlier packages shipped (sha256 of /usr/local/share/qubes/doas.conf.qubes): 0.1.6.6-0.1.6.8,
+# 0.1.6.9-0.1.6.11, and 0.1.6.12 (v3 plus the L5 note); a doas.conf identical to one of them is ours too
+KNOWN="2c250be2545ab7a82b82bf3628dde47d11b338ef59bc202396c15e8100c5280d 60e5832b52504c29e08365bebd1c99e202d9e21b98c64139913e85aa7e7fdfa6 0fae0dee72a3400c79058a59da556a58cfb506c636109f7727d94a99864afc09"
+say() { echo "qubes-user-calls: $*"; logger -t qubes-user-calls "$*" 2>/dev/null; }
+ours() { [ -f "$1" ] && { cmp -s "$1" "$REF" || case " $KNOWN " in *" $(sha256 -q "$1" 2>/dev/null) "*) true ;; *) false ;; esac || [ "$(head -1 "$1" 2>/dev/null | cut -c1-${#MARK})" = "$MARK" ]; }; }
+
+off() {   # take our copy away, leave anything else
+	if [ -e "$DC" ] || [ -L "$DC" ]; then
+		if [ ! -L "$DC" ] && ours "$DC"; then rm -f "$DC" && say "off ($1; our doas.conf removed)" || { say "left ($1; could not remove $DC)"; exit 1; }
+		else say "left ($1; $DC is not ours, not touched)"; fi
+	else say "off ($1)"; fi
+	exit 0
+}
+
+[ "$(id -u)" = 0 ] || { echo "qubes-user-calls: must run as root"; exit 1; }
+[ -f "$REF" ] || off "no $REF"
+/usr/bin/timeout 3 "$QDB" /name >/dev/null 2>&1 || off "qubesdb not answering"
+/usr/bin/timeout 3 "$QDB" /qubes-netvm-gateway >/dev/null 2>&1; r=$?
+case $r in
+	0) off "this qube provides network";;
+	2) ;;
+	*) off "netvm role unknown (qubesdb-read exit $r)";;
+esac
+t0=$(/usr/bin/timeout 3 "$QDB" /qubes-vm-type 2>/dev/null)
+case $t0 in AppVM|DispVM) ;; *) off "vm type ${t0:-unknown} (only AppVM/DispVM)";; esac
+g=$(/usr/bin/timeout 3 "$QDB" /qubes-gui-enabled 2>/dev/null)
+[ "$g" = True ] || off "gui not on (/qubes-gui-enabled ${g:-unreadable})"
+v=$(/usr/bin/timeout 3 "$QDB" /qubes-service/qubes-user-doas 2>/dev/null)
+[ "$v" = 1 ] || off "service qubes-user-doas not on"
+[ -x "$DOAS" ] || off "service on but $DOAS is not installed"
+if [ -L "$DC" ] || { [ -e "$DC" ] && ! ours "$DC"; }; then
+	say "left (service on, but $DC exists and is not ours: not merged)"; exit 1
+fi
+cmp -s "$DC" "$REF" 2>/dev/null && [ "$(stat -f %Lp:%Su:%Sg "$DC")" = 600:root:wheel ] && { say "on ($DC = $REF, unchanged)"; exit 0; }
+t=$(mktemp "$DC.qubes.XXXXXX") || { say "left (no temp file next to $DC)"; exit 1; }
+cp "$REF" "$t" && chown root:wheel "$t" && chmod 0600 "$t" && "$DOAS" -C "$t" && mv -f "$t" "$DC" \
+	|| { rm -f "$t"; say "left (could not install $DC: copy or doas -C failed; the old file, if any, is unchanged)"; exit 1; }
+say "on ($DC = $REF)"
+exit 0

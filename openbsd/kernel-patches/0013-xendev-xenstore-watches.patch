@@ -1,0 +1,489 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:30 -0800
+Subject: [PATCH 13/33] xendev: xenstore watches
+
+Upstream-Status: Inappropriate [lab]
+
+xendev step 5: xenstore watches (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xendev.c   | 301 +++++++++++++++++++++++++++++++++++++++---
+ sys/dev/pv/xenstore.c |  25 +++-
+ sys/dev/pv/xenvar.h   |   5 +
+ 3 files changed, 314 insertions(+), 17 deletions(-)
+
+diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
+index d80a827..c5523de 100644
+--- a/sys/dev/pv/xendev.c
++++ b/sys/dev/pv/xendev.c
+@@ -134,22 +134,58 @@ struct xenevt_user {
+ 
+ LIST_HEAD(, xenevt_user) xenevt_users = LIST_HEAD_INITIALIZER(xenevt_users);
+ 
+-/* xenstore: one request at a time; the reply is kept until read. */
++/*
++ * xenstore: one request at a time; the reply is kept until read.  Watch
++ * events are queued per open and handed out between replies, the way
++ * libxenstore's reader thread expects them.  Each open's watch tokens are
++ * rewritten into its own namespace ("xendev/<id>/<token>"), so opens
++ * cannot see or remove each other's watches or the kernel's.
++ */
+ #define XENXS_HDRLEN		16	/* type, req_id, tx_id, len */
+ #define XENXS_MAXLEN		1024	/* xenstore.c's XS_MAX_PAYLOAD */
++#define XENXS_MAXWATCH		128	/* per open */
++#define XENXS_MAXEV		256	/* queued events per open */
++
++struct xenxs_watch {
++	LIST_ENTRY(xenxs_watch)	 xw_entry;
++	u_int			 xw_len;
++	char			 xw_req[XENXS_MAXLEN];	/* path\0token\0 */
++};
++
++struct xenxs_ev {
++	SIMPLEQ_ENTRY(xenxs_ev)	 xe_entry;
++	u_int			 xe_len;		/* header + payload */
++	uint8_t			 xe_msg[XENXS_HDRLEN + XENXS_MAXLEN];
++};
+ 
+ struct xenxs_user {
+-	LIST_ENTRY(xenxs_user)	 xx_entry;
++	LIST_ENTRY(xenxs_user)	 xx_entry;	/* [xendev_lock, xenxs_mtx] */
+ 	dev_t			 xx_dev;
++	u_int			 xx_id;
+ 	struct rwlock		 xx_lock;	/* one request at a time */
++	struct rwlock		 xx_rlock;	/* one reader at a time */
+ 	uint8_t			 xx_req[XENXS_HDRLEN + XENXS_MAXLEN];
+ 	u_int			 xx_reqlen;
++	uint8_t			 xx_wreq[XENXS_MAXLEN];	/* rewritten */
++	uint8_t			 xx_bounce[XENXS_HDRLEN + XENXS_MAXLEN];
++	LIST_HEAD(, xenxs_watch) xx_watches;	/* [xx_lock] */
++	u_int			 xx_nwatch;	/* [xx_lock] */
++	/* [xenxs_mtx] */
+ 	uint8_t			 xx_rep[XENXS_HDRLEN + XENXS_MAXLEN];
+ 	u_int			 xx_replen;
+ 	u_int			 xx_repoff;
++	SIMPLEQ_HEAD(, xenxs_ev) xx_evq;
++	u_int			 xx_nev;
++	u_int			 xx_evoff;
++	int			 xx_cur;	/* message being read */
++#define XENXS_CUR_NONE		0
++#define XENXS_CUR_REP		1
++#define XENXS_CUR_EV		2
+ };
+ 
+ LIST_HEAD(, xenxs_user) xenxs_users = LIST_HEAD_INITIALIZER(xenxs_users);
++struct mutex xenxs_mtx = MUTEX_INITIALIZER(IPL_NET);
++u_int xenxs_nextid;
+ struct rwlock xendev_lock = RWLOCK_INITIALIZER("xendev");
+ 
+ cdev_decl(xendev);
+@@ -166,6 +202,11 @@ struct xenevt_user *xenevt_lookup(dev_t);
+ int	xenevt_ioctl(struct xenevt_user *, u_long, caddr_t);
+ struct xenxs_user *xenxs_lookup(dev_t);
+ int	xenxs_request(struct xenxs_user *);
++int	xenxs_rewrite(struct xenxs_user *, const uint8_t *, u_int, uint8_t *,
++	    u_int *);
++void	xenxs_event(const char *, u_int);
++void	xenxs_unwatch_all(struct xenxs_user *);
++int	xenxs_read(struct xenxs_user *, struct uio *, int);
+ 
+ void	filt_xenevtrdetach(struct knote *);
+ int	filt_xenevtread(struct knote *, long);
+@@ -185,6 +226,7 @@ void
+ xendevattach(int n)
+ {
+ 	xengnt_init();
++	xs_raw_event = xenxs_event;
+ }
+ 
+ struct xenevt_user *
+@@ -395,30 +437,242 @@ xenxs_request(struct xenxs_user *xx)
+ 	static const char einval[] = "EINVAL";
+ 	int error;
+ 
++	uint8_t *req = xx->xx_req + XENXS_HDRLEN;
++	uint8_t rep[XENXS_MAXLEN];
++	struct xenxs_watch *xw = NULL;
++	u_int reqlen;
++
+ 	memcpy(hdr, xx->xx_req, sizeof(hdr));
++	reqlen = hdr[3];
++	if (hdr[0] == XS_WATCH || hdr[0] == XS_UNWATCH) {
++		if (hdr[0] == XS_WATCH && xx->xx_nwatch >= XENXS_MAXWATCH)
++			error = EINVAL;
++		else
++			error = xenxs_rewrite(xx, req, reqlen, xx->xx_wreq,
++			    &reqlen);
++		if (error)
++			goto reply_einval;
++		req = xx->xx_wreq;
++	}
+ 	memset(&xst, 0, sizeof(xst));
+ 	xst.xst_id = hdr[2];
+ 	xst.xst_cookie = xen_sc->sc_xs;
+-	replen = XENXS_MAXLEN;
+-	error = xs_raw(&xst, hdr[0], xx->xx_req + XENXS_HDRLEN, hdr[3],
+-	    xx->xx_rep + XENXS_HDRLEN, &replen, &reptype);
++	replen = sizeof(rep);
++	error = xs_raw(&xst, hdr[0], req, reqlen, rep, &replen, &reptype);
+ 	if (error == EINVAL) {
+-		/* Unsupported request (a watch): answer as xenstored would. */
++ reply_einval:
++		/* Unsupported request: answer as xenstored would. */
+ 		reptype = XS_ERROR;
+ 		replen = sizeof(einval);
+-		memcpy(xx->xx_rep + XENXS_HDRLEN, einval, replen);
++		memcpy(rep, einval, replen);
+ 	} else if (error)
+ 		return (error);
++
++	if (reptype != XS_ERROR && hdr[0] == XS_WATCH) {
++		xw = malloc(sizeof(*xw), M_DEVBUF, M_WAITOK | M_ZERO);
++		memcpy(xw->xw_req, req, reqlen);
++		xw->xw_len = reqlen;
++		LIST_INSERT_HEAD(&xx->xx_watches, xw, xw_entry);
++		xx->xx_nwatch++;
++	} else if (hdr[0] == XS_UNWATCH && req == xx->xx_wreq) {
++		LIST_FOREACH(xw, &xx->xx_watches, xw_entry)
++			if (xw->xw_len == reqlen &&
++			    memcmp(xw->xw_req, req, reqlen) == 0)
++				break;
++		if (xw != NULL) {
++			LIST_REMOVE(xw, xw_entry);
++			xx->xx_nwatch--;
++			free(xw, M_DEVBUF, sizeof(*xw));
++		}
++	}
++
+ 	rhdr[0] = reptype;
+ 	rhdr[1] = hdr[1];
+ 	rhdr[2] = hdr[2];
+ 	rhdr[3] = replen;
++	mtx_enter(&xenxs_mtx);
+ 	memcpy(xx->xx_rep, rhdr, sizeof(rhdr));
++	memcpy(xx->xx_rep + XENXS_HDRLEN, rep, replen);
+ 	xx->xx_replen = XENXS_HDRLEN + replen;
+ 	xx->xx_repoff = 0;
++	wakeup(xx);
++	mtx_leave(&xenxs_mtx);
+ 	return (0);
+ }
+ 
++/*
++ * "path\0token\0" -> "path\0xendev/<id>/token\0".
++ */
++int
++xenxs_rewrite(struct xenxs_user *xx, const uint8_t *in, u_int inlen,
++    uint8_t *out, u_int *outlen)
++{
++	char pfx[32];
++	const char *path = (const char *)in, *tok;
++	u_int plen, tlen, pfxlen;
++
++	if (inlen < 2 || in[inlen - 1] != '\0')
++		return (EINVAL);
++	plen = strnlen(path, inlen);
++	if (plen + 1 >= inlen)
++		return (EINVAL);
++	tok = path + plen + 1;
++	tlen = inlen - plen - 2;
++	if (strnlen(tok, tlen + 1) != tlen)
++		return (EINVAL);
++	pfxlen = snprintf(pfx, sizeof(pfx), "%s%u/", XS_RAW_TOKPFX,
++	    xx->xx_id);
++	if (plen + 1 + pfxlen + tlen + 1 > XENXS_MAXLEN)
++		return (EINVAL);
++	memcpy(out, path, plen + 1);
++	memcpy(out + plen + 1, pfx, pfxlen);
++	memcpy(out + plen + 1 + pfxlen, tok, tlen + 1);
++	*outlen = plen + 1 + pfxlen + tlen + 1;
++	return (0);
++}
++
++/*
++ * Called by xenstore.c for events on raw-namespace tokens: give the event
++ * to its open with the caller's own token back.  Unknown or closed opens,
++ * and a full queue, drop the event.
++ */
++void
++xenxs_event(const char *data, u_int len)
++{
++	struct xenxs_user *xx;
++	struct xenxs_ev *xe;
++	const char *tok, *p, *utok;
++	uint32_t hdr[4];
++	u_int plen, tlen, utlen, id = 0;
++
++	plen = strnlen(data, len);
++	if (plen + 1 >= len)
++		return;
++	tok = data + plen + 1;
++	tlen = strnlen(tok, len - plen - 1);
++	if (plen + 1 + tlen >= len)
++		return;
++	p = tok + sizeof(XS_RAW_TOKPFX) - 1;
++	if (tlen < sizeof(XS_RAW_TOKPFX) ||
++	    strncmp(tok, XS_RAW_TOKPFX, sizeof(XS_RAW_TOKPFX) - 1) != 0)
++		return;
++	for (; *p >= '0' && *p <= '9' && id < 100000000; p++)
++		id = id * 10 + (*p - '0');
++	if (*p != '/')
++		return;
++	utok = p + 1;
++	utlen = tlen - (utok - tok);
++
++	xe = malloc(sizeof(*xe), M_DEVBUF, M_NOWAIT);
++	if (xe == NULL)
++		return;
++	hdr[0] = XS_EVENT;
++	hdr[1] = 0;
++	hdr[2] = 0;
++	hdr[3] = plen + 1 + utlen + 1;
++	memcpy(xe->xe_msg, hdr, sizeof(hdr));
++	memcpy(xe->xe_msg + XENXS_HDRLEN, data, plen + 1);
++	memcpy(xe->xe_msg + XENXS_HDRLEN + plen + 1, utok, utlen + 1);
++	xe->xe_len = XENXS_HDRLEN + hdr[3];
++
++	mtx_enter(&xenxs_mtx);
++	LIST_FOREACH(xx, &xenxs_users, xx_entry)
++		if (xx->xx_id == id)
++			break;
++	if (xx == NULL || xx->xx_nev >= XENXS_MAXEV) {
++		mtx_leave(&xenxs_mtx);
++		free(xe, M_DEVBUF, sizeof(*xe));
++		return;
++	}
++	SIMPLEQ_INSERT_TAIL(&xx->xx_evq, xe, xe_entry);
++	xx->xx_nev++;
++	wakeup(xx);
++	mtx_leave(&xenxs_mtx);
++}
++
++void
++xenxs_unwatch_all(struct xenxs_user *xx)
++{
++	struct xs_transaction xst;
++	struct xenxs_watch *xw;
++	uint8_t rep[64];
++	uint32_t replen, reptype;
++
++	memset(&xst, 0, sizeof(xst));
++	xst.xst_cookie = xen_sc->sc_xs;
++	while ((xw = LIST_FIRST(&xx->xx_watches)) != NULL) {
++		replen = sizeof(rep);
++		(void)xs_raw(&xst, XS_UNWATCH, xw->xw_req, xw->xw_len, rep,
++		    &replen, &reptype);
++		LIST_REMOVE(xw, xw_entry);
++		free(xw, M_DEVBUF, sizeof(*xw));
++	}
++	xx->xx_nwatch = 0;
++}
++
++/*
++ * Hand out whole messages: the rest of the one being read, else the
++ * pending reply, else the oldest event.  Blocks unless non-blocking.
++ */
++int
++xenxs_read(struct xenxs_user *xx, struct uio *uio, int flag)
++{
++	struct xenxs_ev *xe, *done = NULL;
++	u_int n;
++	int error = 0;
++
++	rw_enter_write(&xx->xx_rlock);
++	mtx_enter(&xenxs_mtx);
++	for (;;) {
++		if (xx->xx_cur == XENXS_CUR_NONE) {
++			if (xx->xx_repoff < xx->xx_replen)
++				xx->xx_cur = XENXS_CUR_REP;
++			else if (!SIMPLEQ_EMPTY(&xx->xx_evq)) {
++				xx->xx_cur = XENXS_CUR_EV;
++				xx->xx_evoff = 0;
++			}
++		}
++		if (xx->xx_cur != XENXS_CUR_NONE)
++			break;
++		if (flag & IO_NDELAY) {
++			error = EAGAIN;
++			goto out;
++		}
++		error = msleep_nsec(xx, &xenxs_mtx, PCATCH, "xenxsrd",
++		    INFSLP);
++		if (error)
++			goto out;
++	}
++	if (xx->xx_cur == XENXS_CUR_REP) {
++		n = MIN(xx->xx_replen - xx->xx_repoff, uio->uio_resid);
++		memcpy(xx->xx_bounce, xx->xx_rep + xx->xx_repoff, n);
++		xx->xx_repoff += n;
++		if (xx->xx_repoff == xx->xx_replen)
++			xx->xx_cur = XENXS_CUR_NONE;
++	} else {
++		xe = SIMPLEQ_FIRST(&xx->xx_evq);
++		n = MIN(xe->xe_len - xx->xx_evoff, uio->uio_resid);
++		memcpy(xx->xx_bounce, xe->xe_msg + xx->xx_evoff, n);
++		xx->xx_evoff += n;
++		if (xx->xx_evoff == xe->xe_len) {
++			SIMPLEQ_REMOVE_HEAD(&xx->xx_evq, xe_entry);
++			xx->xx_nev--;
++			xx->xx_cur = XENXS_CUR_NONE;
++			done = xe;
++		}
++	}
++	mtx_leave(&xenxs_mtx);
++	if (done != NULL)
++		free(done, M_DEVBUF, sizeof(*done));
++	error = uiomove(xx->xx_bounce, n, uio);
++	rw_exit_write(&xx->xx_rlock);
++	return (error);
++ out:
++	mtx_leave(&xenxs_mtx);
++	rw_exit_write(&xx->xx_rlock);
++	return (error);
++}
++
+ int
+ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
+ {
+@@ -437,13 +691,19 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
+ 		xx = malloc(sizeof(*xx), M_DEVBUF, M_WAITOK | M_ZERO);
+ 		xx->xx_dev = dev;
+ 		rw_init(&xx->xx_lock, "xenxs");
++		rw_init(&xx->xx_rlock, "xenxsr");
++		LIST_INIT(&xx->xx_watches);
++		SIMPLEQ_INIT(&xx->xx_evq);
+ 		rw_enter_write(&xendev_lock);
+ 		if (xenxs_lookup(dev) != NULL) {
+ 			rw_exit_write(&xendev_lock);
+ 			free(xx, M_DEVBUF, sizeof(*xx));
+ 			return (EBUSY);
+ 		}
++		mtx_enter(&xenxs_mtx);
++		xx->xx_id = ++xenxs_nextid;
+ 		LIST_INSERT_HEAD(&xenxs_users, xx, xx_entry);
++		mtx_leave(&xenxs_mtx);
+ 		rw_exit_write(&xendev_lock);
+ 		return (0);
+ 	}
+@@ -479,11 +739,28 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
+ 	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
+ 		struct xenxs_user *xx;
+ 
++		struct xenxs_ev *xe;
++
+ 		if ((xx = xenxs_lookup(dev)) != NULL) {
++			mtx_enter(&xenxs_mtx);
+ 			LIST_REMOVE(xx, xx_entry);
+-			free(xx, M_DEVBUF, sizeof(*xx));
++			mtx_leave(&xenxs_mtx);
+ 		}
+ 		rw_exit_write(&xendev_lock);
++		if (xx == NULL)
++			return (0);
++		rw_enter_write(&xx->xx_lock);
++		xenxs_unwatch_all(xx);
++		rw_exit_write(&xx->xx_lock);
++		mtx_enter(&xenxs_mtx);
++		while ((xe = SIMPLEQ_FIRST(&xx->xx_evq)) != NULL) {
++			SIMPLEQ_REMOVE_HEAD(&xx->xx_evq, xe_entry);
++			mtx_leave(&xenxs_mtx);
++			free(xe, M_DEVBUF, sizeof(*xe));
++			mtx_enter(&xenxs_mtx);
++		}
++		mtx_leave(&xenxs_mtx);
++		free(xx, M_DEVBUF, sizeof(*xx));
+ 		return (0);
+ 	}
+ 	if ((xu = xenevt_lookup(dev)) == NULL) {
+@@ -517,13 +794,7 @@ xendevread(dev_t dev, struct uio *uio, int flag)
+ 		rw_exit_read(&xendev_lock);
+ 		if (xx == NULL)
+ 			return (ENXIO);
+-		rw_enter_write(&xx->xx_lock);
+-		n = MIN(xx->xx_replen - xx->xx_repoff, uio->uio_resid);
+-		error = uiomove(xx->xx_rep + xx->xx_repoff, n, uio);
+-		if (error == 0)
+-			xx->xx_repoff += n;
+-		rw_exit_write(&xx->xx_lock);
+-		return (error);
++		return (xenxs_read(xx, uio, flag));
+ 	}
+ 
+ 	rw_enter_read(&xendev_lock);
+diff --git a/sys/dev/pv/xenstore.c b/sys/dev/pv/xenstore.c
+index 0bebb1f..4eb61c3 100644
+--- a/sys/dev/pv/xenstore.c
++++ b/sys/dev/pv/xenstore.c
+@@ -700,6 +700,14 @@ xs_event(struct xs_softc *xs, struct xs_msg *xsm)
+ 		return (-1);
+ 	}
+ 
++	/* Events for watches set through /dev/xen/xenstore. */
++	if (xs_raw_event != NULL &&
++	    xsm->xsm_read - (i + 1) >= sizeof(XS_RAW_TOKPFX) &&
++	    strncmp(token, XS_RAW_TOKPFX, sizeof(XS_RAW_TOKPFX) - 1) == 0) {
++		(*xs_raw_event)(xsm->xsm_data, xsm->xsm_read);
++		return (0);
++	}
++
+ 	mtx_enter(&xs->xs_watchlck);
+ 	TAILQ_FOREACH(xsw, &xs->xs_watches, xsw_entry) {
+ 		if (strcmp(xsw->xsw_token, token))
+@@ -1138,6 +1146,8 @@ xs_kvop(void *xsc, int op, char *key, char *value, size_t valuelen)
+  * Lab: send one request with its payload as given and return the reply
+  * as received, for /dev/xen/xenstore.  Watches are not supported.
+  */
++void	(*xs_raw_event)(const char *, u_int);
++
+ int
+ xs_raw(struct xs_transaction *xst, uint32_t type, void *req, uint32_t reqlen,
+     void *rep, uint32_t *replen, uint32_t *reptype)
+@@ -1147,9 +1157,20 @@ xs_raw(struct xs_transaction *xst, uint32_t type, void *req, uint32_t reqlen,
+ 	struct iovec ov;
+ 	uint32_t len;
+ 
+-	if (type >= XS_MAX || type == XS_WATCH || type == XS_EVENT ||
+-	    reqlen > XS_MAX_PAYLOAD)
++	if (type >= XS_MAX || type == XS_EVENT || reqlen > XS_MAX_PAYLOAD)
+ 		return (EINVAL);
++	if (type == XS_WATCH || type == XS_UNWATCH) {
++		const char *p = req, *t;
++
++		/* Only tokens in the raw namespace: kernel watches stay private. */
++		if ((t = memchr(p, '\0', reqlen)) == NULL)
++			return (EINVAL);
++		t++;
++		if (p + reqlen - t < (long)sizeof(XS_RAW_TOKPFX) ||
++		    strncmp(t, XS_RAW_TOKPFX, sizeof(XS_RAW_TOKPFX) - 1) != 0 ||
++		    p[reqlen - 1] != '\0')
++			return (EINVAL);
++	}
+ 
+ 	xsm = xs_get_msg(xs, 1);
+ 	if (xs_get_buf(xst, xsm, XS_MAX_PAYLOAD)) {
+diff --git a/sys/dev/pv/xenvar.h b/sys/dev/pv/xenvar.h
+index f2542ec..27b0a60 100644
+--- a/sys/dev/pv/xenvar.h
++++ b/sys/dev/pv/xenvar.h
+@@ -177,6 +177,7 @@ void	xen_unplug_emulated(void *, int);
+ #define XS_LIST			0x01
+ #define XS_READ			0x02
+ #define XS_WATCH		0x04
++#define XS_UNWATCH		0x05
+ #define XS_TOPEN		0x06
+ #define XS_TCLOSE		0x07
+ #define XS_WRITE		0x0b
+@@ -195,6 +196,10 @@ int	xs_cmd(struct xs_transaction *, int, const char *, struct iovec **,
+ void	xs_resfree(struct xs_transaction *, struct iovec *, int);
+ int	xs_raw(struct xs_transaction *, uint32_t, void *, uint32_t, void *,
+ 	    uint32_t *, uint32_t *);
++
++/* Watches owned by /dev/xen/xenstore users carry tokens in this namespace. */
++#define XS_RAW_TOKPFX		"xendev/"
++extern void (*xs_raw_event)(const char *, u_int);
+ int	xs_watch(void *, const char *, const char *, struct task *,
+ 	    void (*)(void *), void *);
+ int	xs_getnum(void *, const char *, const char *, unsigned long long *);

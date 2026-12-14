@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 02:14:11 -0800
+Subject: [PATCH 1/7] libqrexec: use faccessat(AT_EACCESS) instead of
+ euidaccess()
+
+euidaccess() is a GNU extension. faccessat() with AT_EACCESS is the
+POSIX way to check access with the effective IDs, and it is what glibc's
+euidaccess() calls, so the check is the same on Linux and also builds
+on the BSDs.
+
+Assisted-by: Claude (Anthropic)
+---
+ libqrexec/exec.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libqrexec/exec.c b/libqrexec/exec.c
+index 01ebe17..68e6d15 100644
+--- a/libqrexec/exec.c
++++ b/libqrexec/exec.c
+@@ -896,7 +896,7 @@ int find_qrexec_service(
+         return 0;
+     }
+ 
+-    if (euidaccess(path_buffer->data, X_OK) == 0) {
++    if (faccessat(AT_FDCWD, path_buffer->data, X_OK, AT_EACCESS) == 0) {
+         /* Executable-based service. */
+         if (!cmd->send_service_descriptor) {
+             LOG(WARNING, "Warning: ignoring skip-service-descriptor=true "
+-- 
+2.43.0
+

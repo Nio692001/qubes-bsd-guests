@@ -1,0 +1,24 @@
+#!/bin/ksh
+#
+# qubes_audio: the Qubes audio agent (sndiod built with the qubes/ device).
+# Replaces base sndiod in a Qubes guest: rcctl disable sndiod first.
+# qubes/mic: playback, plus the microphone, asked from the audio VM only
+# while a program records (dom0 still decides if it is attached).
+# Playback only: rcctl set qubes_audio flags -f qubes/0
+
+daemon="/usr/local/libexec/qubes/qubes-audio-agent"
+daemon_flags="-f qubes/mic"
+
+. /etc/rc.d/rc.subr
+
+rc_reload=NO
+
+rc_pre() {
+	# base sndiod would take /tmp/sndio/sock0 first
+	if pgrep -qxf /usr/bin/sndiod; then
+		echo "qubes_audio: base sndiod is running; rcctl disable sndiod" >&2
+		return 1
+	fi
+}
+
+rc_cmd $1

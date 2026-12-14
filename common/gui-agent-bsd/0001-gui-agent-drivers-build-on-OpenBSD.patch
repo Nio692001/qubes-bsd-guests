@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:00:00 -0800
+Subject: [PATCH 1/3] gui-agent, drivers: build on OpenBSD
+
+Portability changes to upstream files so the GUI agent and its two Xorg drivers
+build and run on OpenBSD: BSD input key codes (gui-agent/bsd-input-compat.h),
+the sockaddr_un length (include/unix-addr.h), list.c and vmside.c fixes, and
+the dummy video driver without glamor. Linux behaviour is unchanged.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/gui-agent/bsd-input-compat.h b/gui-agent/bsd-input-compat.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a9e10d0e19fdf869091a48f7432ea3c961916cf
+--- /dev/null
++++ b/gui-agent/bsd-input-compat.h
+@@ -0,0 +1,22 @@
++/* bsd-input-compat.h -- BSD first pass of the Qubes GUI agent.
++ * The few Linux input constants vmside.c and the qubes input driver name.
++ * Values are the Linux evdev ABI (FreeBSD's dev/evdev/input.h uses the same).
++ * On BSD the uinput path is never taken: input goes through the xdriver. */
++#ifndef BSD_INPUT_COMPAT_H
++#define BSD_INPUT_COMPAT_H
++#include <stdint.h>
++#include <sys/time.h>
++struct input_event {
++	struct timeval time;
++	uint16_t type;
++	uint16_t code;
++	int32_t value;
++};
++#define EV_SYN		0x00
++#define EV_KEY		0x01
++#define KEY_RESERVED	0
++#define KEY_CAPSLOCK	58
++#define BTN_MISC	0x100
++#define BTN_GEAR_UP	0x151
++#define KEY_MAX		0x2ff
++#endif
+diff --git a/gui-agent/list.c b/gui-agent/list.c
+index eab5b1f59d406bc65397428d8762b41d57182197..de06bbe28938cb32bdf8956b3d5fd40da8c6db1b 100644
+--- a/gui-agent/list.c
++++ b/gui-agent/list.c
+@@ -21,7 +21,11 @@
+ 
+ #include "list.h"
+ #include <assert.h>
++#ifdef __linux__
+ #include <malloc.h>
++#else
++#include <stdlib.h>
++#endif
+ struct genlist *list_new(void)
+ {
+     struct genlist *ret =
+diff --git a/gui-agent/vmside.c b/gui-agent/vmside.c
+index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..6d1eab3df4bd327a40126cd5642642e16e0d9144 100644
+--- a/gui-agent/vmside.c
++++ b/gui-agent/vmside.c
+@@ -25,6 +25,7 @@
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <inttypes.h>
+ #include <signal.h>
+ 
+@@ -59,8 +60,15 @@
+ #include "unistr.h"
+ 
+ 
++#ifdef __linux__
+ #include <linux/input.h>
+ #include <linux/uinput.h>
++#else
++/* BSD first pass: no uinput; keys go through the qubes xdriver.  These
++ * stand-ins only keep the (never taken) uinput path compiling. */
++#include <sys/ioctl.h>
++#include "bsd-input-compat.h"
++#endif
+ #include <time.h>
+ 
+ 
+@@ -74,8 +82,16 @@
+         8 - 16*__builtin_types_compatible_p(__typeof__(x), __typeof__(&((x)[0]))); \
+     }) + sizeof(x)/sizeof((x)[0]))
+ #define SOCKET_ADDRESS  "/var/run/xf86-qubes-socket"
++#ifndef QUBES_RUN_XORG
++#define QUBES_RUN_XORG "/usr/bin/qubes-run-xorg"
++#endif
++#ifndef QUBES_SERVICE_DIR
++#define QUBES_SERVICE_DIR "/run/qubes-service"
++#endif
+ 
++#ifndef STATUS_FILE_PATH
+ #define STATUS_FILE_PATH  "/run/qubes/gui-agent.status"
++#endif
+ 
+ /* Supported protocol version */
+ 
+@@ -2587,7 +2603,7 @@ static pid_t do_execute_xorg(Ghandles *g)
+             /* don't leak other FDs */
+             for (fd = 3; fd < 256; fd++)
+                 close(fd);
+-            execl("/usr/bin/qubes-run-xorg", "qubes-run-xorg", NULL);
++            execl(QUBES_RUN_XORG, "qubes-run-xorg", NULL);
+             perror("execl cmd");
+             exit(127);
+         default:
+@@ -2952,7 +2968,10 @@ int main(int argc, char **argv)
+     write_status_file("starting\n");
+     atexit(cleanup_status_file);
+ 
+-    g.created_input_device = access("/run/qubes-service/gui-agent-virtual-input-device", F_OK) == 0;
++    g.created_input_device = access(QUBES_SERVICE_DIR "/gui-agent-virtual-input-device", F_OK) == 0;
++#ifndef __linux__
++    g.created_input_device = 0; /* no uinput on BSD: always the xdriver */
++#endif
+ 
+     if(g.created_input_device) {
+         // open uinput, if it fails, falls back to xdriver to not break input to the qube
+@@ -2967,6 +2986,7 @@ int main(int argc, char **argv)
+         }
+     }
+ 
++#ifdef __linux__
+     // input device creation
+     if(g.created_input_device) {
+ 
+@@ -3004,6 +3024,9 @@ int main(int argc, char **argv)
+ 
+         g.last_known_modifier_states = 0;
+     }
++#else
++    g.last_known_modifier_states = 0;
++#endif
+ 
+     parse_args(&g, argc, argv);
+ 
+@@ -3011,7 +3034,7 @@ int main(int argc, char **argv)
+      * gui-agent-clipboard-wipe service
+      */
+     g.clipboard_wipe =
+-        access("/run/qubes-service/gui-agent-clipboard-wipe", F_OK) == 0;
++        access(QUBES_SERVICE_DIR "/gui-agent-clipboard-wipe", F_OK) == 0;
+ 
+     ghandles_for_vchan_reinitialize = &g;
+ 
+diff --git a/include/unix-addr.h b/include/unix-addr.h
+index d8f9af174a5b0e8abfa19661e4562dc9f47be549..63feff75231d01a1dbb39e7348964abf02a89d1d 100644
+--- a/include/unix-addr.h
++++ b/include/unix-addr.h
+@@ -20,6 +20,8 @@
+ 
+ #pragma once
+ 
++#include <stddef.h>
++#include <string.h>
+ #include <sys/un.h>
+ 
+ static inline socklen_t sockaddr_un_from_path(struct sockaddr_un *addr, char *path)
+diff --git a/xf86-input-mfndev/src/qubes.c b/xf86-input-mfndev/src/qubes.c
+index dfa21306dc770c53044b2a80fe3df407b466d662..bacdce3e09ea5f5a7d151f31faa5d9593aed1404 100644
+--- a/xf86-input-mfndev/src/qubes.c
++++ b/xf86-input-mfndev/src/qubes.c
+@@ -47,8 +47,10 @@
+ #include "config.h"
+ #endif
+ 
++#ifdef __linux__
+ #include <linux/input.h>
+ #include <linux/types.h>
++#endif
+ 
+ #include <xf86_OSproc.h>
+ #include <xserver-properties.h>
+diff --git a/xf86-video-dummy/src/dummy_driver.c b/xf86-video-dummy/src/dummy_driver.c
+index d8b1a9ff17705d6c6c4545ec4fdb61c10fa78815..8c62201ac02309816b677ff7bf4389b53020c7a7 100644
+--- a/xf86-video-dummy/src/dummy_driver.c
++++ b/xf86-video-dummy/src/dummy_driver.c
+@@ -51,8 +51,12 @@
+ 
+ /* glamor support */
+ #define GLAMOR_FOR_XORG
++#ifndef DUMMY_NO_GLAMOR
+ #include <glamor.h>
+ #include <gbm.h>
++#else
++#include "noglamor.h"
++#endif
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include "../../include/list.h"
+diff --git a/xf86-video-dummy/src/noglamor.h b/xf86-video-dummy/src/noglamor.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba8ee9f7465ed547dfccaecb185a079e017ab301
+--- /dev/null
++++ b/xf86-video-dummy/src/noglamor.h
+@@ -0,0 +1,23 @@
++/* noglamor.h -- BSD first pass of dummyqbs: build without glamor/gbm.
++ * Every call fails, so dPtr->glamor stays FALSE and the driver uses its
++ * plain fb path, which is the path that backs windows with grant pages. */
++#ifndef NOGLAMOR_H
++#define NOGLAMOR_H
++#include <stdint.h>
++#include "fbpict.h"	/* fbGlyphs: on Linux it comes in through glamor.h */
++struct gbm_device;
++struct gbm_bo;
++#define GLAMOR_EGL_MODULE_NAME		"glamoregl"
++#define GLAMOR_USE_EGL_SCREEN		0
++#define GBM_FORMAT_ARGB8888		0
++#define GBM_FORMAT_ARGB2101010		0
++#define GBM_BO_USE_RENDERING		0
++#define GBM_BO_USE_SCANOUT		0
++static inline Bool glamor_egl_init(ScrnInfoPtr s, int fd) { (void)s; (void)fd; return FALSE; }
++static inline Bool glamor_init(ScreenPtr s, int f) { (void)s; (void)f; return FALSE; }
++static inline struct gbm_device *glamor_egl_get_gbm_device(ScreenPtr s) { (void)s; return NULL; }
++static inline struct gbm_bo *gbm_bo_create(struct gbm_device *d, uint32_t w, uint32_t h, uint32_t f, uint32_t u) { (void)d; (void)w; (void)h; (void)f; (void)u; return NULL; }
++static inline void gbm_bo_destroy(struct gbm_bo *b) { (void)b; }
++static inline Bool glamor_egl_create_textured_pixmap_from_gbm_bo(PixmapPtr p, struct gbm_bo *b, Bool u) { (void)p; (void)b; (void)u; return FALSE; }
++static inline XF86VideoAdaptorPtr glamor_xv_init(ScreenPtr s, int n) { (void)s; (void)n; return NULL; }
++#endif

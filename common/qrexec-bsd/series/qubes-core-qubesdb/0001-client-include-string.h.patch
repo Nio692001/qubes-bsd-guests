@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 02:11:50 -0800
+Subject: [PATCH 1/2] client: include string.h
+
+qdb-client.c calls strlen(), strcmp(), strcpy() and strdup() without
+including <string.h>. With glibc the declarations arrive through other
+headers; on FreeBSD they don't, and the build stops at the implicit
+declarations.
+
+Assisted-by: Claude (Anthropic)
+---
+ client/qdb-client.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/client/qdb-client.c b/client/qdb-client.c
+index 9bed63e..1406c83 100644
+--- a/client/qdb-client.c
++++ b/client/qdb-client.c
+@@ -1,5 +1,6 @@
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <lmcons.h>
+-- 
+2.43.0
+

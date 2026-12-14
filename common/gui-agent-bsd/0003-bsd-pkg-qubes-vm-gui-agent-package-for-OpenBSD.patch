@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:00:00 -0800
+Subject: [PATCH 3/3] bsd/pkg: qubes-vm-gui-agent package for OpenBSD
+
+bsd/pkg/build-pkg-openbsd.sh packs the tree build-openbsd.sh lays out as the
+qubes-vm-gui-agent package (pkg_create), with the boot-time setup and removal
+scripts, the VMShell environment hook and the feature request.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/bsd/pkg/VERSION b/bsd/pkg/VERSION
+new file mode 100644
+index 0000000000000000000000000000000000000000..24479755ed6516c956a0c4e2f51c4c0d13f328e9
+--- /dev/null
++++ b/bsd/pkg/VERSION
+@@ -0,0 +1 @@
++0.1.0.7
+diff --git a/bsd/pkg/build-pkg-openbsd.sh b/bsd/pkg/build-pkg-openbsd.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..3dcb406a939f69778ca8fae56ce57f011156d3c3
+--- /dev/null
++++ b/bsd/pkg/build-pkg-openbsd.sh
+@@ -0,0 +1,95 @@
++#!/bin/ksh
++# build-pkg-openbsd.sh GUIOUT OUTDIR: the qubes-vm-gui-agent package for OpenBSD 8.0 (LAB, 2026-12-12), with pkg_create.
++# Runs in the OpenBSD build machine as root. Signing (pkg_sign with the release key)
++# and the repo belong to the packaging thread (qubes-vm-agent): this builds the unsigned .tgz, it writes no index.
++#   GUIOUT   the tree bsd/build-openbsd.sh laid out for / of the guest (build-openbsd.sh's OUT)
++#   OUTDIR   where qubes-vm-gui-agent-<ver>.tgz, .PLIST and .files.sha256 go
++# Env: CORE  the qubes-vm-agent version depended on (default 0.1.6.5: the first with /etc/qubes/vmshell.d)
++# Not in the package (qubes-vm-agent owns them): qubes.VMShell, VMExec, qubes-vmexec. GUIOUT's 20-qubes-gui-agent.sh
++# is replaced by post-install.d/20-qubes-gui-features.sh (gated on the agent being enabled).
++# X comes from the base sets, which a package cannot depend on. No @wantlib: pkg_create checks each against the
++# builder's own / (it has no X; nothing is installed there), so the libraries the agent links are listed in the
++# build log and @exec warns at install when /usr/X11R6/bin/Xorg (xserv) or one of the X libraries (xbase) is missing.
++# gui10: rsvg-convert (librsvg) for SVG icons, used only when installed (no dependency since 0.1.0.5). gui11: qubes-gui-fontconf puts xetc's fontconfig conf.d links in place.
++# Start at boot: rc.d qubes_late (qubes-vm-agent) after qubesdb (openbsd/qubes-gui-late-setup), not pkg_scripts.
++# Last line: BUILD-PKG OK <file> <sha256> or BUILD-PKG FAIL <why>.
++set -u
++GO=${1:?usage: build-pkg-openbsd.sh GUIOUT OUTDIR}; OUT=${2:?outdir}
++H=$(cd "$(dirname "$0")" && pwd); T=$(cd "$H/.." && pwd); VER=${PKGVER:-$(cat $H/VERSION)}; NAME=qubes-vm-gui-agent-$VER; CORE=${CORE:-0.1.6.5}
++CAP=9999987
++die() { echo "BUILD-PKG FAIL $*"; exit 1; }
++[ -x $GO/usr/local/bin/qubes-gui ] && [ -f $GO/usr/X11R6/lib/modules/drivers/dummyqbs_drv.so ] || die "no build-openbsd.sh output in $GO"
++S=$(mktemp -d /tmp/qvg-stage.XXXXXX) || die mktemp; W=$(mktemp -d /tmp/qvg-work.XXXXXX) || die mktemp
++trap 'rm -rf $S $W' EXIT
++mkdir -p $OUT || die outdir
++(cd $GO && tar cf - .) | (cd $S && tar xpf -) || die "copy $GO"
++rm -f $S/etc/qubes-rpc/qubes.VMShell $S/etc/qubes-rpc/qubes.VMExec $S/usr/local/bin/qubes-vmexec $S/etc/qubes/post-install.d/20-qubes-gui-agent.sh
++mkdir -p $S/etc/qubes/vmshell.d $S/etc/qubes/post-install.d $S/usr/local/libexec/qubes
++install -m 555 $H/post-install.d/20-qubes-gui-features.sh $S/etc/qubes/post-install.d/ || die features
++install -m 444 $H/vmshell.d/20-qubes-gui.sh $S/etc/qubes/vmshell.d/ || die vmshell.d
++install -m 555 $H/openbsd/qubes-gui-late-setup $H/openbsd/qubes-gui-late-remove $H/openbsd/qubes-gui-fontconf $H/qubes-gui-cleanup $S/usr/local/libexec/qubes/ || die late
++# gui10c: user homes on /rw: the /home -> /rw/home link only (qubes-gui-home-link); qubes-rw-setup v2 and the start-up
++# home fill belong to qubes-vm-agent 0.1.6.5 (0.1.0.3 shipped them: dropped in 0.1.0.4)
++install -m 555 $H/openbsd/qubes-gui-home-link $S/usr/local/libexec/qubes/ || die home-link
++(cd $S && { find . \( -type f -o -type l \) | sed 's|^\.||' | sort; echo /usr/local/share/qubes-gui/files; }) > $S/usr/local/share/qubes-gui/files
++for f in $S/etc/qubes/vmshell.d/20-qubes-gui.sh $S/etc/qubes/post-install.d/20-qubes-gui-features.sh $S/usr/local/libexec/qubes/qubes-gui-late-* $S/usr/local/libexec/qubes/qubes-gui-fontconf $S/usr/local/libexec/qubes/qubes-gui-home-link; do
++	sh -n $f || die "sh -n $f"
++done
++for f in etc/qubes-rpc/qubes.VMShell etc/qubes-rpc/qubes.VMRootShell etc/qubes-rpc/qubes.VMExec etc/qubes-rpc/qubes.VMRootExec \
++    etc/qubes-rpc/qubes.PostInstall etc/qubes-rpc/qubes.WaitForRunningSystem usr/local/bin/qubes-vmexec usr/local/bin/qvm-features-request; do
++	[ -e $S/$f ] && die "$f belongs to qubes-vm-agent"
++done
++# strip: executables fully, shared objects (modules, conshim, the common lib) of debug info only
++for f in $(find $S -type f); do
++	case "$(file -b $f)" in ELF*) strip -d $f ;; esac
++done
++# modes as the core package: executables 0555, other files 0444, root:wheel
++find $S -type f -perm -100 -exec chmod 555 {} + || die "chmod 555"
++find $S -type f ! -perm -100 -exec chmod 444 {} + || die "chmod 444"
++big=$(find $S -type f -size +$((CAP / 512))); [ -z "$big" ] || die "over the Salt cap: $big"
++# the libraries the agent links (for the install-time check and the log)
++wl=$(for f in $(find $S -type f); do readelf -d $f 2>/dev/null | sed -n 's/.*NEEDED.*\[lib\(.*\)\.so\.\([0-9]*\.[0-9]*\)\]/\1.\2/p'; done | sort -u)
++[ -n "$wl" ] || die "no libraries found"
++{
++	echo "@comment $NAME (LAB): Qubes OS GUI agent for OpenBSD qubes"
++	echo "@owner root"; echo "@group wheel"
++	# first in the list: pkg_delete runs it while the package's files are still there
++	echo "@unexec-delete /usr/local/libexec/qubes/qubes-gui-late-remove"
++	(cd $S/usr/local && find . \( -type f -o -type l \) | sed 's|^\./||' | sort) | while read -r f; do
++		echo "@mode $(stat -f %Lp $S/usr/local/$f)"; echo "$f"
++	done
++	echo "@cwd /"
++	(cd $S && find etc usr/X11R6 \( -type f -o -type l \) | sort) | while read -r f; do
++		echo "@mode $(stat -f %Lp $S/$f)"; echo "$f"
++	done
++	echo "@mode"
++	echo "@exec [ -x /usr/X11R6/bin/Xorg ] || echo 'qubes-vm-gui-agent: WARNING: no /usr/X11R6/bin/Xorg: install the xserv and xfont sets, or the GUI agent cannot start'"
++	xl=$(echo "$wl" | grep '^X' | sed 's/^\([^.]*\)\.\(.*\)$/\1.so.\2/' | tr '\n' ' ')
++	echo "@exec m=; for l in $xl; do [ -e /usr/X11R6/lib/lib\$l ] || m=\"\$m \$l\"; done; [ -z \"\$m\" ] || echo \"qubes-vm-gui-agent: WARNING: missing X libraries (xbase set):\$m\""
++	echo "@exec /usr/local/libexec/qubes/qubes-gui-cleanup"
++	echo "@exec /usr/local/libexec/qubes/qubes-gui-fontconf"
++	echo "@exec r=\$(/usr/local/libexec/qubes/qubes-gui-home-link 2>&1); echo \"qubes-vm-gui-agent: \$r\"; true"
++	echo "@exec /usr/local/libexec/qubes/qubes-gui-late-setup"
++} > $W/PLIST
++cat > $W/DESCR <<EOD
++Qubes OS GUI agent for OpenBSD qubes: qubes-gui (seamless windows through dom0's gui-daemon over vchan), the
++Xorg drivers dummyqbs (grant-backed pixmaps) and qubes (input), conshim (Xorg without a console), qubes-run-xorg
++(Xorg and the user's session), rc.d qubes_gui (started by qubes_late after qubesdb), the GUI qrexec services
++(WaitForSession, GetAppmenus, GetImageRGBA, StartApp, VMExecGUI, ShowInTerminal, SelectFile, SelectDirectory,
++SetMonitorLayout), the VMShell environment hook and the gui feature request. Needs the X sets and
++qubes-vm-agent $CORE or later. Lab build from qubes-gui-agent-linux gui-agent-first-pass bsd/pkg; not upstream.
++EOD
++pngv=${PNGV:-png-1.6.59}; usv=${USV:-libunistring-0.9.7}; icv=${ICV:-libiconv-1.19}; rsv=${RSVGV:-librsvg-2.63.2v0}
++pkg_create -D COMMENT="Qubes OS GUI agent for OpenBSD qubes (lab)" -D FULLPKGPATH=x11/qubes-vm-gui-agent \
++    -D HOMEPAGE=https://www.qubes-os.org/ -D MAINTAINER="UberFubar <Nio692001@users.noreply.github.com>" -D FTP=no -D CDROM=no \
++    -A amd64 -d $W/DESCR -f $W/PLIST -B $S -p /usr/local \
++    -P "sysutils/qubes-vm-agent:qubes-vm-agent->=$CORE:qubes-vm-agent-$CORE" \
++    -P "graphics/png:png-*:$pngv" -P "converters/libunistring:libunistring-*:$usv" -P "converters/libiconv:libiconv-*:$icv" \
++    $OUT/$NAME.tgz > $W/create.log 2>&1 || { cat $W/create.log; die pkg_create; }
++[ -s $W/create.log ] && sed 's/^/pkg_create: /' $W/create.log
++[ $(stat -f %z $OUT/$NAME.tgz) -le $CAP ] || die "over the Salt cap"
++cp $W/PLIST $OUT/$NAME.PLIST
++(cd $S && find . -type f | sort | xargs sha256 -r) > $OUT/$NAME.files.sha256
++echo "links: $(echo $wl | tr '\n' ' ')"
++echo "files: $(grep -vc '^@' $W/PLIST), size $(stat -f %z $OUT/$NAME.tgz)"
++echo "BUILD-PKG OK $OUT/$NAME.tgz $(sha256 -q $OUT/$NAME.tgz)"
+diff --git a/bsd/pkg/openbsd/qubes-gui-fontconf b/bsd/pkg/openbsd/qubes-gui-fontconf
+new file mode 100755
+index 0000000000000000000000000000000000000000..bcb81a1397c3d017a6a2037db5324281d7580e82
+--- /dev/null
++++ b/bsd/pkg/openbsd/qubes-gui-fontconf
+@@ -0,0 +1,19 @@
++#!/bin/sh
++# qubes-gui-fontconf (qubes-vm-gui-agent LAB, OpenBSD; gui11 of the GUI thread, as an install step): fontconfig's
++# standard rules. A qube whose X sets were unpacked without xetc (sysmerge's /var/sysmerge/xetc.tgz) has an empty
++# /etc/fonts/conf.d: no generic-family aliases, so "monospace" and "sans-serif" became DejaVu Math TeX Gyre (huge,
++# wide-spaced text in xfce4-terminal). Puts xetc's ./etc/fonts/conf.d/*.conf links in place where missing (existing
++# files are kept) and rebuilds the font cache. Run by pkg_add (@exec) on install and update; nothing is removed.
++X=/var/sysmerge/xetc.tgz
++[ -f $X ] || { echo "qubes-vm-gui-agent: no $X: /etc/fonts/conf.d left as it is"; exit 0; }
++mkdir -p /etc/fonts/conf.d
++n=0
++for l in $(tar tzf $X | grep '^\./etc/fonts/conf\.d/.*\.conf$'); do
++	[ -e "/${l#./}" ] || [ -L "/${l#./}" ] && continue
++	(cd / && tar xzpf $X "$l") && n=$((n + 1))
++done
++# fc-cache exits 1 when a configured dir (e.g. /usr/local/share/fonts) is missing; the cache is still built
++[ -x /usr/X11R6/bin/fc-cache ] && /usr/X11R6/bin/fc-cache -f >/dev/null 2>&1
++m=$(/usr/X11R6/bin/fc-match monospace 2>/dev/null)
++echo "qubes-vm-gui-agent: fontconfig: $n conf.d links added (monospace: ${m:-unknown})"
++exit 0
+diff --git a/bsd/pkg/openbsd/qubes-gui-home-link b/bsd/pkg/openbsd/qubes-gui-home-link
+new file mode 100755
+index 0000000000000000000000000000000000000000..635bce66c7cbe99277c7b55c8ffaf250eff32814
+--- /dev/null
++++ b/bsd/pkg/openbsd/qubes-gui-home-link
+@@ -0,0 +1,17 @@
++#!/bin/sh
++# qubes-gui-home-link (qubes-vm-gui-agent LAB, OpenBSD; the layout step of the GUI thread's gui10c home-rw.sh): user homes
++# on the per-qube /rw, as the BSD thread's templates have them. Images on obsd-img5 (the GUI images among them) kept /home
++# as a plain directory on the reset root, so an app qube's home and its ~/.local were lost at every restart. This turns
++# /home into the template layout: /home -> /home.tmpl, /home a symlink to /rw/home. qubes-rw-setup v2 and the start-up
++# copy of a home missing on /rw belong to qubes-vm-agent (>= 0.1.6.5), not to this package. Run by pkg_add (@exec);
++# a no-op where /home is already a link. Nothing is undone at pkg_delete (the homes live on /rw).
++[ -L /home ] && { echo "/home already on /rw (link to $(readlink /home))"; exit 0; }
++[ -e /home.tmpl ] && { echo "WARNING: /home.tmpl exists and /home is not a link: left as it is"; exit 0; }
++mv /home /home.tmpl && ln -s /rw/home /home || { echo "WARNING: could not link /home to /rw/home"; exit 0; }
++m=
++if mount | grep -q ' on /rw '; then
++	for h in /home.tmpl/*; do [ -d "$h" ] && [ ! -e "/rw/home/${h##*/}" ] && mkdir -p /rw/home && cp -Rp "$h" /rw/home/ && m="$m ${h##*/}"; done
++else
++	mkdir -p /rw/home && cp -Rp /home.tmpl/. /rw/home/
++fi
++echo "/home -> /rw/home (template homes in /home.tmpl${m:+; copied to /rw/home:$m})"
+diff --git a/bsd/pkg/openbsd/qubes-gui-late-remove b/bsd/pkg/openbsd/qubes-gui-late-remove
+new file mode 100755
+index 0000000000000000000000000000000000000000..685e435aed67fe74e1d8fa83a4f52ef5196413ac
+--- /dev/null
++++ b/bsd/pkg/openbsd/qubes-gui-late-remove
+@@ -0,0 +1,8 @@
++#!/bin/sh
++# qubes-gui-late-remove (qubes-vm-gui-agent LAB, OpenBSD): pkg_delete (@unexec-delete): qubes_gui leaves
++# rc.d qubes_late's list; the first-install marker goes, so a later install turns it on again.
++L=$(rcctl get qubes_late flags 2>/dev/null); [ "$L" = NO ] && L=
++N=; for s in $L; do [ "$s" = qubes_gui ] || N="${N:+$N }$s"; done
++[ "$N" = "$L" ] || rcctl set qubes_late flags "$N" >/dev/null 2>&1
++rm -f /var/db/qubes/gui-defaults
++exit 0
+diff --git a/bsd/pkg/openbsd/qubes-gui-late-setup b/bsd/pkg/openbsd/qubes-gui-late-setup
+new file mode 100755
+index 0000000000000000000000000000000000000000..c6c283350b8a042ccceee09b6cdbfc4cd51bbeb8
+--- /dev/null
++++ b/bsd/pkg/openbsd/qubes-gui-late-setup
+@@ -0,0 +1,42 @@
++#!/bin/sh
++# qubes-gui-late-setup (qubes-vm-gui-agent LAB, OpenBSD): run by pkg_add (@exec) on install and update.
++# The GUI agent needs qubesdb, which rc.local starts after pkg_scripts, so the package does not use pkg_scripts:
++# rc.d qubes_late (qubes-vm-agent >= 0.1.6) starts what is in its flags list once qubesdb answers.
++#  1. first install only (marker /var/db/qubes/gui-defaults): qubes_gui joins qubes_late's list (an owner who
++#     later takes it out keeps that); qubes_gui in pkg_scripts (rcctl enable) moves into the list.
++#  2. an image's rc.local start line (img-gui1..3: "(/etc/rc.d/qubes_gui -f start) ... &") is commented out
++#     when qubes_late starts it; rc.local is first copied to $QUBES_ADOPT_BACKUP (qubes-adopt's) or
++#     /var/backups/qubes-gui-<time>-<pid>/root/etc/rc.local.
++# Nothing is started now: takes effect after the qube restarts.
++D=/var/db/qubes; mkdir -p $D /var/log/qubes /var/run/qubes
++L=$(rcctl get qubes_late flags 2>/dev/null); [ "$L" = NO ] && L=
++add() { case " $L " in *" $1 "*) ;; *) L="${L:+$L }$1" ;; esac; }
++if rcctl ls on 2>/dev/null | grep -qx qubes_gui; then rcctl disable qubes_gui >/dev/null 2>&1; add qubes_gui; fi
++if [ ! -e $D/gui-defaults ]; then add qubes_gui; date > $D/gui-defaults; fi
++if [ -n "$L" ]; then rcctl enable qubes_late >/dev/null 2>&1; rcctl set qubes_late flags "$L" >/dev/null 2>&1; fi
++R=/etc/rc.local
++case " $L " in *" qubes_gui "*)
++	if [ -f $R ] && grep -Eq '^[^#]*/etc/rc\.d/qubes_gui[^#]*start' $R; then
++		B=${QUBES_ADOPT_BACKUP:-/var/backups/qubes-gui-$(date -u +%Y%m%d%H%M%S)-$$}
++		mkdir -p -m 700 $B/root/etc && cp -p $R $B/root/etc/rc.local && {
++			t=$(mktemp /tmp/qubes-rclocal.XXXXXX) &&
++			sed -E 's@^([^#]*/etc/rc\.d/qubes_gui[^#]*start.*)$@# (qubes-vm-gui-agent: started by rc.d qubes_late) \1@' $R > $t &&
++			cat $t > $R; rm -f $t
++			echo "qubes-vm-gui-agent: rc.local's GUI start line commented out (rc.d qubes_late starts it); the old rc.local is in $B/root/etc"
++		}
++	fi ;;
++esac
++# 3. (0.1.0.4) gui10c's rc.local line that copied a home missing on /rw from /home.tmpl: qubes-vm-agent 0.1.6.5 does it at
++#    start now, so the line is commented out (rc.local backed up as above)
++if [ -f $R ] && grep -q '^[^#].*# qubes-gui gui10c: homes missing on /rw' $R; then
++	B=${QUBES_ADOPT_BACKUP:-/var/backups/qubes-gui-$(date -u +%Y%m%d%H%M%S)-$$}
++	mkdir -p -m 700 $B/root/etc && { [ -f $B/root/etc/rc.local ] || cp -p $R $B/root/etc/rc.local; } && {
++		t=$(mktemp /tmp/qubes-rclocal.XXXXXX) &&
++		sed 's@^\([^#].*# qubes-gui gui10c: homes missing on /rw\)$@# (qubes-vm-gui-agent: qubes-vm-agent fills /rw/home at start) \1@' $R > $t &&
++		cat $t > $R; rm -f $t
++		echo "qubes-vm-gui-agent: rc.local's gui10c home-fill line commented out (qubes-vm-agent does it); the old rc.local is in $B/root/etc"
++	}
++fi
++case " $L " in *" qubes_gui "*) echo "qubes-vm-gui-agent: the GUI agent starts after qubesdb at boot (rc.d qubes_late); not started now: takes effect after the qube restarts" ;;
++*) echo "qubes-vm-gui-agent: qubes_gui is not in rc.d qubes_late's list (kept as the owner set it): the GUI agent does not start at boot" ;; esac
++exit 0
+diff --git a/bsd/pkg/post-install.d/20-qubes-gui-features.sh b/bsd/pkg/post-install.d/20-qubes-gui-features.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..7bb8ef5e03c32cdc9e037275c710bb63f533ed55
+--- /dev/null
++++ b/bsd/pkg/post-install.d/20-qubes-gui-features.sh
+@@ -0,0 +1,29 @@
++#!/bin/sh
++# 20-qubes-gui-features.sh -- qubes-vm-gui-agent (LAB), /etc/qubes/post-install.d: the GUI agent's feature
++# requests (counterpart of upstream gui-agent-linux's 20-qubes-gui-agent.sh). Writes requests only;
++# qubes-vm-agent's 90-qubes-agent.sh sends the whole list to dom0 once (never --commit here).
++# Sent only when the agent will actually start at boot (as vmexec waits for a working VMExec):
++#   FreeBSD: /opt/qubes/bin/qubes-gui and rc.conf qubes_gui_enable=YES
++#   OpenBSD: /usr/local/bin/qubes-gui and qubes_gui in rc.d qubes_late's list (or rcctl on, or an rc.local start)
++# Then: gui=1, supported-feature.late-gui-daemon=1 (vmside.c waits for a late gui-daemon, as upstream),
++#   supported-service.gui-agent-clipboard-wipe=1 (rc.d qubes_gui maps the switch for vmside.c).
++# Otherwise nothing is sent (never gui=0: dom0's own setting stays). The RPC services are advertised by the
++# core package's 10-qubes-agent-rpc.sh (supported-rpc.*, from /etc/qubes-rpc).
++F=
++for f in /opt/qubes/bin/qvm-features-request /usr/local/bin/qvm-features-request; do [ -x "$f" ] && F=$f && break; done
++[ -n "$F" ] || { echo "20-qubes-gui-features: no qvm-features-request" >&2; exit 0; }
++on=
++case "$(uname -s)" in
++FreeBSD)
++	[ -x /opt/qubes/bin/qubes-gui ] && case "$(sysrc -qn qubes_gui_enable 2>/dev/null)" in [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) on=1 ;; esac ;;
++OpenBSD)
++	if [ -x /usr/local/bin/qubes-gui ]; then
++		rcctl get qubes_late flags 2>/dev/null | tr ' ' '\n' | grep -qx qubes_gui && on=1
++		rcctl ls on 2>/dev/null | grep -qx qubes_gui && on=1
++		grep -Eq '^[^#]*/etc/rc\.d/qubes_gui[^#]*start' /etc/rc.local 2>/dev/null && on=1
++	fi ;;
++esac
++[ -n "$on" ] || { echo "20-qubes-gui-features: the GUI agent is not enabled: no gui feature sent" >&2; exit 0; }
++"$F" gui=1 supported-feature.late-gui-daemon=1 supported-service.gui-agent-clipboard-wipe=1 \
++    || echo "20-qubes-gui-features: request refused" >&2
++exit 0
+diff --git a/bsd/pkg/qubes-gui-cleanup b/bsd/pkg/qubes-gui-cleanup
+new file mode 100755
+index 0000000000000000000000000000000000000000..b6cb2045c687e996a119c682d5bca6785c473c59
+--- /dev/null
++++ b/bsd/pkg/qubes-gui-cleanup
+@@ -0,0 +1,27 @@
++#!/bin/sh
++# qubes-gui-cleanup [ROOT] (qubes-vm-gui-agent LAB): run at install and update. Moves the GUI overlays' leftovers
++# out of the way, into ROOT/var/backups/qubes-gui-<UTC time>-<pid>/<dir with / as ->/ (never deleted):
++#  - copies the overlays kept beside the files they replaced (NAME.pre-gui5 ... NAME.pre-gui11, NAME.pre-gui10b):
++#    in /etc/qubes-rpc they are advertised to dom0 as services (supported-rpc.qubes.VMShell.pre-gui8);
++#  - NAME.pkgsave that FreeBSD's pkg leaves when the package replaces an overlay's file it does not own, for the
++#    files this package owns (listed in /usr/local/share/qubes-gui/files);
++#  - the overlays' /etc/qubes/post-install.d/20-qubes-gui-agent.sh, which asks for gui=1 whether or not the agent
++#    is enabled (this package's 20-qubes-gui-features.sh replaces it).
++# Copies of the core package's files (qubes.VMShell.pkgsave ...) are the core package's business and stay.
++R=${1:-}; R=${R%/}
++B=$R/var/backups/qubes-gui-$(date -u +%Y%m%d%H%M%S)-$$
++mv_aside() {
++	d=$B/$(dirname "${1#$R}" | sed 's|^/||; s|/|-|g'); mkdir -p -m 700 "$d" && mv "$1" "$d/" && echo "qubes-vm-gui-agent: moved $1 to $d"
++}
++for dir in /etc/qubes-rpc /etc/qubes/rpc-config /etc/qubes/post-install.d /opt/qubes/bin /opt/qubes/libexec \
++    /usr/local/bin /usr/local/libexec/qubes /usr/local/etc/rc.d /etc/rc.d /usr/local/share/qubes-gui \
++    /usr/local/lib /usr/local/lib/xorg/modules/drivers /usr/local/lib/xorg/modules/input /usr/X11R6/lib/modules/drivers \
++    /usr/X11R6/lib/modules/input /etc; do
++	for f in "$R$dir"/*.pre-gui[0-9]*; do [ -f "$f" ] && mv_aside "$f"; done
++done
++L=$R/usr/local/share/qubes-gui/files
++if [ -f "$L" ]; then
++	while read -r p; do [ -f "$R$p.pkgsave" ] && mv_aside "$R$p.pkgsave"; done < "$L"
++fi
++f=$R/etc/qubes/post-install.d/20-qubes-gui-agent.sh; [ -f "$f" ] && mv_aside "$f"
++exit 0
+diff --git a/bsd/pkg/vmshell.d/20-qubes-gui.sh b/bsd/pkg/vmshell.d/20-qubes-gui.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..71fa4faeaae3529efa48437ef0bd2f1ae59f4870
+--- /dev/null
++++ b/bsd/pkg/vmshell.d/20-qubes-gui.sh
+@@ -0,0 +1,28 @@
++# 20-qubes-gui.sh -- qubes-vm-gui-agent (LAB): sourced (not run) by qubes-vm-agent's qubes.VMShell and
++# qubes.VMRootShell (FreeBSD >= 0.1.4.5, OpenBSD >= 0.1.6.5) from /etc/qubes/vmshell.d before they exec the
++# shell. Gives a qvm-run command the environment a Linux qube's GUI session gives it (these guests run no
++# qrexec-fork-server, so a call inherits nothing from the session): the X11 and local bin dirs in PATH,
++# DISPLAY=:0 while the GUI's X server runs, and for a user (not root) one D-Bus session bus per user, started
++# on first use and ending with the X server (as gui8's qubes.VMShell). Must not exit or exec: the caller goes on.
++# QUBES_VMSHELL_USER: root or the user name, exported by the core package's VMShell.
++case ":${PATH:-}:" in *:/usr/X11R6/bin:*) ;; *) PATH=${PATH:+$PATH:}/usr/X11R6/bin ;; esac
++case ":$PATH:" in *:/usr/local/bin:*) ;; *) PATH=$PATH:/usr/local/bin ;; esac
++export PATH
++# wc56: a UTF-8 locale when none is set (OpenBSD's default login class sets no LANG), as the session
++[ -n "${LC_ALL:-}${LC_CTYPE:-}${LANG:-}" ] || { LANG=C.UTF-8; export LANG; }
++if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X0 ]; then DISPLAY=:0; export DISPLAY; fi
++if [ "${QUBES_VMSHELL_USER:-$(id -un)}" != root ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${DISPLAY:-}" ] \
++    && command -v dbus-launch >/dev/null 2>&1; then
++	_qg_f=/tmp/.qubes-dbus-session.$(id -u)
++	if [ -f "$_qg_f" ] && [ -O "$_qg_f" ]; then
++		. "$_qg_f"
++		kill -0 "${DBUS_SESSION_BUS_PID:-0}" 2>/dev/null || { DBUS_SESSION_BUS_ADDRESS=; rm -f "$_qg_f"; }
++	fi
++	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
++		(umask 077; dbus-launch --sh-syntax --exit-with-x11 </dev/null >"$_qg_f.$$" 2>/dev/null) \
++			&& mv -f "$_qg_f.$$" "$_qg_f" && . "$_qg_f" || rm -f "$_qg_f.$$"
++	fi
++	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
++	unset _qg_f
++fi
++true

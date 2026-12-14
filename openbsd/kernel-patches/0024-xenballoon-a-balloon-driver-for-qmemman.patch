@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:55:10 -0800
+Subject: [PATCH 24/33] xenballoon: a balloon driver for qmemman
+
+Upstream-Status: Pending [lab]
+
+xenballoon(4) follows memory/target from xenstore (watch plus a once-a-second re-read), giving pages back with XENMEM_decrease_reservation and taking them again with increase_reservation, and writes memory/meminfo-style figures so Qubes' qmemman can balance the qube. Config: files.pv and GENERIC lines. In everyday use since 2026-11-29.
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/arch/amd64/conf/GENERIC |   1 +
+ sys/dev/pv/files.pv         |   3 +
+ sys/dev/pv/xenballoon.c     | 278 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 282 insertions(+)
+ create mode 100644 sys/dev/pv/xenballoon.c
+
+diff --git a/sys/arch/amd64/conf/GENERIC b/sys/arch/amd64/conf/GENERIC
+index d2007a7..e472d53 100644
+--- a/sys/arch/amd64/conf/GENERIC
++++ b/sys/arch/amd64/conf/GENERIC
+@@ -103,6 +103,7 @@ xen0	at pvbus?		# Xen HVM domU
+ xnf*	at xen?			# Xen Netfront
+ xbf*	at xen?			# Xen Blkfront
+ pseudo-device	xendev
++pseudo-device	xenballoon	# Xen memory balloon (lab)
+ pseudo-device	xnb		# Xen netback (lab)		# Xen devices for programs (lab)
+ xencons0 at xen?		# Xen PV console (lab)
+ 
+diff --git a/sys/dev/pv/files.pv b/sys/dev/pv/files.pv
+index 243c6dd..4f10f2d 100644
+--- a/sys/dev/pv/files.pv
++++ b/sys/dev/pv/files.pv
+@@ -94,5 +94,8 @@ file	dev/pv/xencons.c		xencons		needs-flag
+ pseudo-device	xendev
+ file	dev/pv/xendev.c			xendev		needs-flag
+ file	dev/pv/xengnt.c			xendev
++# Xen memory balloon (lab)
++pseudo-device	xenballoon
++file	dev/pv/xenballoon.c		xenballoon
+ pseudo-device	xnb: ether, ifnet, ifmedia
+ file	dev/pv/if_xnb.c			xnb		needs-flag
+diff --git a/sys/dev/pv/xenballoon.c b/sys/dev/pv/xenballoon.c
+new file mode 100644
+index 0000000..47a1ec7
+--- /dev/null
++++ b/sys/dev/pv/xenballoon.c
+@@ -0,0 +1,278 @@
++/*	$OpenBSD$	*/
++
++/*
++ * Copyright (c) 2026 UberFubar (written with AI assistance)
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++/*
++ * Xen memory balloon for HVM and PVH guests (auto-translated physmap).
++ *
++ * The toolstack writes the wanted size of the domain into the xenstore key
++ * memory/target (KiB).  A kernel thread follows it: to shrink, it takes
++ * free pages from UVM, keeps them, and hands their frames back to Xen with
++ * XENMEM_decrease_reservation; to grow again, it asks Xen to fill the same
++ * frames with XENMEM_populate_physmap and gives the pages back to UVM.  It
++ * never grows past the memory the domain booted with: no memory hot-plug,
++ * and no populate-on-demand, so the guest must boot with all of its
++ * maximum memory (in Qubes: memory = maxmem).
++ *
++ * As Linux, the size asked for in memory/target counts what the toolstack
++ * gave the domain beyond its RAM (e.g. video memory): the difference between
++ * memory/static-max and the RAM seen at boot is subtracted.
++ *
++ * Qubes only (lab): it also reports the memory in use to qmemman in the key
++ * memory/meminfo (KiB), as Qubes' meminfo-writer does from /proc/meminfo on
++ * Linux: RAM held now, minus free pages and the buffer cache.  Written when
++ * it changes by more than 30000 KiB, the threshold Qubes uses.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/kthread.h>
++#include <sys/malloc.h>
++#include <sys/task.h>
++#include <sys/buf.h>
++#include <sys/mount.h>
++#include <sys/atomic.h>
++
++#include <uvm/uvm_extern.h>
++
++#include <machine/bus.h>
++
++#include <dev/pv/xenreg.h>
++#include <dev/pv/xenvar.h>
++
++#define XENMEM_current_reservation	3
++
++struct xbal_reservation {
++	xen_pfn_t	*xr_extents;	/* guest frame numbers */
++	unsigned long	 xr_nextents;
++	unsigned int	 xr_order;
++	unsigned int	 xr_flags;
++	domid_t		 xr_domid;
++};
++
++#define XBAL_CHUNK	256		/* pages per hypercall: 1 MiB */
++#define XBAL_FLOOR	(64UL * 1024 * 1024)	/* never below 64 MiB of RAM */
++#define XBAL_REPORT_KB	30000		/* Qubes' meminfo-writer threshold */
++
++struct xbal_softc {
++	struct task	 sc_task;	/* memory/target watch */
++	struct pglist	 sc_pages;	/* pages handed back to Xen */
++	u_long		 sc_npages;	/* how many */
++	u_long		 sc_boot;	/* RAM pages at boot */
++	u_long		 sc_bias;	/* static-max minus RAM, pages */
++	long		 sc_reported;	/* last memory/meminfo, KiB */
++	xen_pfn_t	 sc_frames[XBAL_CHUNK];
++} xbal;
++
++void	xenballoonattach(int);
++void	xbal_create(void *);
++void	xbal_thread(void *);
++void	xbal_watch(void *);
++u_long	xbal_wanted(void);
++u_long	xbal_shrink(u_long);
++u_long	xbal_grow(u_long);
++void	xbal_report(void);
++int	xbal_memop(int, u_long);
++
++void
++xenballoonattach(int n)
++{
++	kthread_create_deferred(xbal_create, NULL);
++}
++
++void
++xbal_create(void *arg)
++{
++	if (xen_sc == NULL || xen_sc->sc_xs == NULL)
++		return;
++	if (kthread_create(xbal_thread, NULL, NULL, "xenballoon"))
++		printf("xenballoon: can't create thread\n");
++}
++
++void
++xbal_watch(void *arg)
++{
++	wakeup(&xbal);
++}
++
++/*
++ * The RAM the toolstack wants us to hold now, in pages, or 0 if it hasn't
++ * said (no memory/target, or no Xen).
++ */
++u_long
++xbal_wanted(void)
++{
++	unsigned long long kb;
++	u_long want, floor;
++
++	if (xs_getnum(xen_sc, "memory", "target", &kb) != 0 || kb == 0)
++		return (0);
++	want = atop(kb * 1024);
++	if (want <= xbal.sc_bias)
++		return (0);
++	want -= xbal.sc_bias;
++	floor = atop(XBAL_FLOOR);
++	if (want < floor)
++		want = floor;
++	if (want > xbal.sc_boot)
++		want = xbal.sc_boot;
++	return (want);
++}
++
++int
++xbal_memop(int op, u_long n)
++{
++	struct xbal_reservation xr;
++
++	memset(&xr, 0, sizeof(xr));
++	xr.xr_extents = xbal.sc_frames;
++	xr.xr_nextents = n;
++	xr.xr_order = 0;
++	xr.xr_domid = DOMID_SELF;
++	return (xen_hypercall(xen_sc, XC_MEMORY, 2, op, &xr));
++}
++
++/* Hand up to n free pages back to Xen; returns how many went. */
++u_long
++xbal_shrink(u_long n)
++{
++	struct pglist pl, keep;
++	struct vm_page *pg;
++	u_long i, done;
++	int rv;
++
++	if (n > XBAL_CHUNK)
++		n = XBAL_CHUNK;
++	TAILQ_INIT(&pl);
++	if (uvm_pglistalloc(ptoa(n), 0, (paddr_t)-1, PAGE_SIZE, 0, &pl, n,
++	    UVM_PLA_NOWAIT))
++		return (0);		/* short of free pages: try later */
++	i = 0;
++	TAILQ_FOREACH(pg, &pl, pageq)
++		xbal.sc_frames[i++] = atop(VM_PAGE_TO_PHYS(pg));
++	rv = xbal_memop(XENMEM_decrease_reservation, n);
++	done = rv > 0 ? (u_long)rv : 0;
++	if (done > n)
++		done = n;
++	/* The first `done' frames are gone; any others go back to UVM. */
++	TAILQ_INIT(&keep);
++	for (i = 0; i < n; i++) {
++		pg = TAILQ_FIRST(&pl);
++		TAILQ_REMOVE(&pl, pg, pageq);
++		if (i < done)
++			TAILQ_INSERT_TAIL(&xbal.sc_pages, pg, pageq);
++		else
++			TAILQ_INSERT_TAIL(&keep, pg, pageq);
++	}
++	if (!TAILQ_EMPTY(&keep))
++		uvm_pglistfree(&keep);
++	xbal.sc_npages += done;
++	return (done);
++}
++
++/* Ask Xen to fill up to n of our handed-back frames again. */
++u_long
++xbal_grow(u_long n)
++{
++	struct pglist pl;
++	struct vm_page *pg;
++	u_long i, done;
++	int rv;
++
++	if (n > XBAL_CHUNK)
++		n = XBAL_CHUNK;
++	if (n > xbal.sc_npages)
++		n = xbal.sc_npages;
++	if (n == 0)
++		return (0);
++	i = 0;
++	TAILQ_FOREACH(pg, &xbal.sc_pages, pageq) {
++		if (i == n)
++			break;
++		xbal.sc_frames[i++] = atop(VM_PAGE_TO_PHYS(pg));
++	}
++	rv = xbal_memop(XENMEM_populate_physmap, n);
++	done = rv > 0 ? (u_long)rv : 0;
++	if (done > n)
++		done = n;
++	TAILQ_INIT(&pl);
++	for (i = 0; i < done; i++) {
++		pg = TAILQ_FIRST(&xbal.sc_pages);
++		TAILQ_REMOVE(&xbal.sc_pages, pg, pageq);
++		TAILQ_INSERT_TAIL(&pl, pg, pageq);
++	}
++	if (!TAILQ_EMPTY(&pl))
++		uvm_pglistfree(&pl);
++	xbal.sc_npages -= done;
++	return (done);
++}
++
++/* Qubes (lab): memory in use, for qmemman. */
++void
++xbal_report(void)
++{
++	char buf[24];
++	long held, used, d;
++
++	held = xbal.sc_boot - xbal.sc_npages;
++	used = held - uvmexp.free - bcstats.numbufpages;
++	if (used < 0)
++		used = 0;
++	used = ptoa(used) / 1024;
++	d = used - xbal.sc_reported;
++	if (xbal.sc_reported != 0 && d < XBAL_REPORT_KB && d > -XBAL_REPORT_KB)
++		return;
++	snprintf(buf, sizeof(buf), "%ld", used);
++	if (xs_setprop(xen_sc, "memory", "meminfo", buf, strlen(buf)) == 0)
++		xbal.sc_reported = used;
++}
++
++void
++xbal_thread(void *arg)
++{
++	unsigned long long kb;
++	u_long want, held, moved;
++
++	TAILQ_INIT(&xbal.sc_pages);
++	xbal.sc_boot = physmem;
++	xbal.sc_bias = 0;
++	if (xs_getnum(xen_sc, "memory", "static-max", &kb) == 0 &&
++	    atop(kb * 1024) > xbal.sc_boot)
++		xbal.sc_bias = atop(kb * 1024) - xbal.sc_boot;
++	if (xs_watch(xen_sc, "memory", "target", &xbal.sc_task, xbal_watch,
++	    NULL))
++		printf("xenballoon: no watch on memory/target, polling\n");
++	printf("xenballoon: %lu MB of RAM, %lu MB not RAM\n",
++	    ptoa(xbal.sc_boot) >> 20, ptoa(xbal.sc_bias) >> 20);
++
++	for (;;) {
++		moved = 0;
++		want = xbal_wanted();
++		held = xbal.sc_boot - xbal.sc_npages;
++		if (want != 0 && want < held)
++			moved = xbal_shrink(held - want);
++		else if (want > held)
++			moved = xbal_grow(want - held);
++		xbal_report();
++		if (moved != 0) {
++			yield();	/* not there yet: next chunk */
++			continue;
++		}
++		tsleep_nsec(&xbal, PWAIT, "xbal", SEC_TO_NSEC(1));
++	}
++}

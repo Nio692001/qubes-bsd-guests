@@ -1,0 +1,37 @@
+#!/bin/sh
+# qubes-late-start SERVICE... (LAB, 2026-12-11; 0.1.6): run by rc.d qubes_late. Waits until qubesdb answers
+# (/etc/rc.local starts it, after pkg_scripts), at most QUBES_LATE_WAIT seconds (180), then starts each rc.d
+# SERVICE with -f (it is not in pkg_scripts itself). Logs to /var/log/qubes/qubes-late.log.
+# 0.1.6.4: when done, writes /var/run/qubes/qubes-late.done, which rc.d qubes_late's check reads (a one-shot:
+# not "failed" in rcctl ls failed once the waiter has exited).
+w=180; [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && w=${QUBES_LATE_WAIT:-180}; i=0   # r18 A2: test hook only with the flag
+case "$w" in ""|*[!0-9]*) w=180 ;; esac
+while ! /usr/local/bin/qubesdb-read /name >/dev/null 2>&1; do
+	i=$((i + 1)); [ $i -ge $w ] && { echo "$(date) qubesdb did not answer in $w s; starting anyway"; break; }
+	sleep 1
+done
+# 0.1.6.13: doas for user calls (qubes-user-doas service, GUI app qubes only), first, before the GUI session starts
+/usr/local/libexec/qubes/qubes-user-calls-setup
+# 0.1.6.5: homes missing on /rw copied in from /home.tmpl (rc.local's qubes-rw-setup has mounted /rw by now)
+/usr/local/libexec/qubes/qubes-home-fill
+# 0.1.6.6 (r12 clock): ntpd only in the clock VM, elsewhere off and the clock from dom0 (qubes-clock-setup)
+/usr/local/libexec/qubes/qubes-clock-setup
+for s; do
+	[ -x /etc/rc.d/$s ] || { echo "$(date) no /etc/rc.d/$s"; continue; }
+	# the update check runs only where dom0 turned the qubes-update-check service on (its rc_pre reads qubesdb);
+	# say so instead of logging "(failed)" (0.1.6.2)
+	if [ $s = qubes_update_check ] && [ "$(/usr/local/bin/qubesdb-read /qubes-service/qubes-update-check 2>/dev/null)" != 1 ]; then
+		echo "$(date) $s: the qubes-update-check service is off for this qube: not started"; continue
+	fi
+	# already running (another starter, e.g. an image's rc.local line): leave it alone. For the audio agent a
+	# second start would make dom0's pacat-simple-vchan quit until the qube restarts (0.1.6.1, audio thread).
+	if /etc/rc.d/$s check >/dev/null 2>&1 || { [ $s = qubes_audio ] && pgrep -U 0 -f qubes-audio-agent >/dev/null 2>&1; }; then
+		echo "$(date) $s already running: not started again"; continue
+	fi
+	echo "$(date) start $s (qubesdb after $i s)"; /etc/rc.d/$s -f start
+done
+# 0.1.6.7: tell dom0 again what this qube offers (qubes.PostInstall), in the background, so a missed run after an install
+# or upgrade fixes itself at the next boot (qubes-readvertise, /var/log/qubes/qubes-readvertise.log)
+/usr/local/libexec/qubes/qubes-readvertise 120 >/dev/null 2>&1 &
+mkdir -p /var/run/qubes && echo "$(date) done: $*" > /var/run/qubes/qubes-late.done
+exit 0

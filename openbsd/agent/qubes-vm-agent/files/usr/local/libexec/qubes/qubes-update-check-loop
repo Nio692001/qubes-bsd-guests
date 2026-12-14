@@ -1,0 +1,9 @@
+#!/bin/sh
+# Periodic update check for OpenBSD qubes (LAB, 2026-12-11), as upstream's qubes-update-check.timer
+# (OnBootSec=5min, OnUnitActiveSec=2d); run by rc.d qubes_update_check when the Qubes service
+# qubes-update-check is on.
+sleep ${QUBES_UPDATE_CHECK_DELAY:-300}
+while :; do
+	/usr/local/libexec/qubes/upgrades-status-notify started-by-init
+	sleep ${QUBES_UPDATE_CHECK_INTERVAL:-172800}
+done

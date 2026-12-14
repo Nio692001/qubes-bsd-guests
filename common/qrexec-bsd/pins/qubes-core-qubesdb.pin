@@ -1,0 +1,8 @@
+kind: git
+upstream: https://github.com/QubesOS/qubes-core-qubesdb
+commit: 54ce9b261b96270d4b68970deff36c32b77d72c4
+tag: mm_54ce9b26 (signed tag)
+signer: 0064428F455451B3EBE78A7F063938BA42CFA724 (Marek Marczykowski-Gorecki), certified by the Qubes Master Signing Key 427F11FD0FAA4B080123F01CDDFA1A3E36879494 (qubes-secpack)
+archive: git archive of the commit, qubesdb-54ce9b2.tar.gz, sha256 9fef2a0bdd85f20e908f3e847f4c2701a468d46052e5909993b1d24ed4cb9a1c
+verified: 2026-11-21 (git verify-tag against a GNUPGHOME holding the qubes-secpack chain)
+note: 54ce9b2 differs from stage 3's e502478 only in a README

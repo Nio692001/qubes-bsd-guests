@@ -1,0 +1,3 @@
+#!/bin/sh
+# qubes-vmexec for OpenBSD qubes: upstream core-agent-linux v4.3.48 qubesagent/vmexec.py, unchanged
+exec /usr/local/bin/python3 /usr/local/libexec/qubes/vmexec.py "$@"

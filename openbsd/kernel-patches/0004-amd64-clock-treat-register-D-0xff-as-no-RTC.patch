@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 04/33] amd64/clock: treat register D 0xff as no RTC
+
+Upstream-Status: Inappropriate [lab]
+
+inittodr -> rtcget waited forever under PVH; now logs bad clock chip time and takes the time from the filesystem (0019 then sets the clock from the Xen wall clock).
+
+PVH step 4 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/arch/amd64/isa/clock.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/sys/arch/amd64/isa/clock.c b/sys/arch/amd64/isa/clock.c
+index 2aa6e1b..eaa6414 100644
+--- a/sys/arch/amd64/isa/clock.c
++++ b/sys/arch/amd64/isa/clock.c
+@@ -331,7 +331,15 @@ rtcstop(void)
+ int
+ rtcget(mc_todregs *regs)
+ {
+-	if ((mc146818_read(NULL, MC_REGD) & MC_REGD_VRT) == 0) /* XXX softc */
++	u_int regd;
++
++	regd = mc146818_read(NULL, MC_REGD);		/* XXX softc */
++	/*
++	 * Bits 0-6 of register D always read as zero; all ones means
++	 * there is no RTC at all (e.g. a Xen PVH guest), and waiting for
++	 * the update-in-progress bit to clear would never end.
++	 */
++	if ((regd & MC_REGD_VRT) == 0 || regd == 0xff)
+ 		return (-1);
+ 	MC146818_GETTOD(NULL, regs);			/* XXX softc */
+ 	return (0);

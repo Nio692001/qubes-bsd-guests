@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 02:14:11 -0800
+Subject: [PATCH 2/7] libqrexec: include netinet/in.h for IPPROTO_TCP
+
+qubes_tcp_connect() uses IPPROTO_TCP, which POSIX declares in
+<netinet/in.h>. glibc's <netdb.h> happens to pull it in; FreeBSD's does
+not.
+
+Assisted-by: Claude (Anthropic)
+---
+ libqrexec/exec.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/libqrexec/exec.c b/libqrexec/exec.c
+index 68e6d15..c06ee47 100644
+--- a/libqrexec/exec.c
++++ b/libqrexec/exec.c
+@@ -33,6 +33,7 @@
+ #include <sys/syscall.h>
+ #include <sys/un.h>
+ #include <sys/wait.h>
++#include <netinet/in.h>
+ #include <netdb.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+-- 
+2.43.0
+

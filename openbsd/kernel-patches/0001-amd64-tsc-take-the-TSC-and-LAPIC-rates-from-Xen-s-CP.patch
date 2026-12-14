@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 01/33] amd64/tsc: take the TSC and LAPIC rates from Xen's
+ CPUID time leaf
+
+Upstream-Status: Inappropriate [lab]
+
+PVH has no i8254: cpu0 hung calibrating against the PIT. tsc_freq_xen() reads the TSC kHz from leaf hv_base+3 and sets lapic_per_second to 100 MHz, like tsc_freq_kvm(). Needs the invariant-TSC flag (Qubes sets invtsc).
+
+PVH step 1 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/arch/amd64/amd64/tsc.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/sys/arch/amd64/amd64/tsc.c b/sys/arch/amd64/amd64/tsc.c
+index 2a898e0..e81dfff 100644
+--- a/sys/arch/amd64/amd64/tsc.c
++++ b/sys/arch/amd64/amd64/tsc.c
+@@ -206,6 +206,36 @@ tsc_freq_kvm(struct cpu_info *ci)
+ 
+ 	return (uint64_t)eax * 1000;	/* kHz -> Hz */
+ }
++
++/*
++ * Under Xen the guest TSC frequency is in the Xen time leaf
++ * (hv_base + 3, sub-leaf 0, ecx, in kHz), and the emulated local APIC
++ * timer runs at a fixed 100 MHz.  Knowing both lets a guest without an
++ * i8254 (a PVH domain) skip the i8254-based delay and calibration.
++ */
++uint64_t
++tsc_freq_xen(struct cpu_info *ci)
++{
++	uint32_t base, max, eax, ebx, ecx, edx;
++
++	base = pvbus_hv[PVBUS_XEN].hv_base;
++	if (base == 0)
++		return 0;		/* not running under Xen */
++
++	CPUID(base, max, ebx, ecx, edx);
++	if (max < base + 3)
++		return 0;
++
++	CPUID_LEAF(base + 3, 0, eax, ebx, ecx, edx);
++	if (ecx == 0)
++		return 0;
++
++#if NLAPIC > 0
++	lapic_per_second = 100 * 1000 * 1000;
++#endif
++
++	return (uint64_t)ecx * 1000;	/* kHz -> Hz */
++}
+ #endif /* NPVBUS > 0 */
+ 
+ void
+@@ -231,6 +261,8 @@ tsc_identify(struct cpu_info *ci)
+ #if NPVBUS > 0
+ 	if (tsc_frequency == 0)
+ 		tsc_frequency = tsc_freq_kvm(ci);
++	if (tsc_frequency == 0)
++		tsc_frequency = tsc_freq_xen(ci);
+ #endif
+ 	if (tsc_frequency > 0)
+ 		delay_init(tsc_delay, 5000);

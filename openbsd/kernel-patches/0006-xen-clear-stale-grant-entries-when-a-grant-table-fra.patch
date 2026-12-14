@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 06/33] xen: clear stale grant entries when a grant table frame
+ is mapped
+
+Upstream-Status: Inappropriate [lab]; reported to bugs@openbsd.org
+
+OvmfXen's PV drivers leave entries non-zero and OpenBSD takes frame != 0 as in use: panic page full in xen_grant_table_alloc (PVH, and HVM with OvmfXen).
+
+PVH step 3 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/pv/xen.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
+index ca29dc4..b107b93 100644
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -1034,6 +1034,14 @@ xen_grant_table_grow(struct xen_softc *sc)
+ 	ge->ge_start = sc->sc_gntcnt * GNTTAB_NEPG;
+ 	/* First page has 8 reserved entries */
+ 	ge->ge_reserved = ge->ge_start == 0 ? GNTTAB_NR_RESERVED_ENTRIES : 0;
++	/*
++	 * The frame may hold entries left by the firmware (OVMF's PV
++	 * drivers use the grant table before ExitBootServices, e.g. in a
++	 * Xen PVH guest).  None of them can be ours yet: clear all but the
++	 * toolstack's reserved entries, so frame != 0 means "in use".
++	 */
++	memset(&ge->ge_table[ge->ge_reserved], 0,
++	    (GNTTAB_NEPG - ge->ge_reserved) * sizeof(ge->ge_table[0]));
+ 	ge->ge_free = GNTTAB_NEPG - ge->ge_reserved;
+ 	ge->ge_next = ge->ge_reserved;
+ 	mtx_init(&ge->ge_lock, IPL_NET);

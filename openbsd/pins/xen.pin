@@ -1,0 +1,3 @@
+kind: tarball
+xen-4.20.1.tar.gz sha256 458dc14ee738a9da9471c5a739daac1bef5ec5dde0e4131942de716a5f02a05e (downloaded twice, 2026-11-21, same hash)
+use: the Xen userland subset in openbsd/agent-build/xen-libs (toollog, toolcore, evtchn, gnttab, store, vchan): unchanged 4.20.1 sources plus openbsd/agent-build/xen-patches. Its headers were copied from an installed Xen of the stable-4.20 branch (4.20.5-pre): five public headers differ from 4.20.1 by upstream stable changes (comments, cpufeatureset), not ours.

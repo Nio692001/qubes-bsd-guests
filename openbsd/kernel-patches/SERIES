@@ -1,0 +1,81 @@
+# OpenBSD 8.0 Xen kernel patch series (qubes-vm-kernel-xen 8.0.35.4)
+
+This is the series the drop 1 kernel (bsd.xen, package qubes-vm-kernel-xen-8.0.35.4) was built from (the build machine's
+series-035.4: 0001-0033 and QVHCI_MAJOR), byte for byte in the diffs; only the patch descriptions and six code comments were edited for publication (author line,
+lab references removed).
+
+## Base
+
+1. OpenBSD 8.0 `sys.tar.gz` from the signed 8.0 source set:
+
+       sha256 964b1aed7839b86f4e010a0fdd03dcd409e6f569e69fe85f95e5fceb740c2aaf  sys.tar.gz
+
+   (the value in the release's signed `SHA256.sig`, kept as `openbsd/pins/files/openbsd-80-sys-SHA256.sig`;
+   check it with `signify -C -p /etc/signify/openbsd-80-base.pub -x SHA256.sig sys.tar.gz`).
+
+2. OpenBSD's errata for 8.0, applied first, in number order: every `NNN_name.patch.sig` published for 8.0
+   up to 035 whose patch touches the kernel. Each is verified and its `sys/` part applied from the source root:
+
+       signify -Vep /etc/signify/openbsd-80-base.pub -x NNN_name.patch.sig -m NNN_name.patch
+       # keep only the Index: sys/... parts, then
+       patch -p0 < NNN_name.sys      # in the directory that holds sys/
+
+   The errata applied (26, all with a kernel part), with the sha256 of the signed file as fetched:
+
+       b87a94e71749d687e66ef07826ddf81fd939f91d4b65e75ed404ce9f20c634e9  001_ppp.patch.sig
+       4facecb2c7ca25f3154bb51585ae636e7950c121ab0218f8855febeacd31d82c  003_aesgmac.patch.sig
+       6f6461784b32a43b0f8acc58bd400279ca1e0b44602d25b591e8d14342da496a  004_video.patch.sig
+       1321bae9d4739e649a07f13b9986416eda774e7ffc77202e2bf9f096b45b0532  008_pffq.patch.sig
+       04d7138a8a9f97d6527017e06cb261cdff6f7c4c109b4619b815bf33108093d0  009_unveil.patch.sig
+       1f42226132f5cb50ad611e47520e8799c49b4c3c15ac61cc7c9915cd76f8d224  012_syszlib.patch.sig
+       09903d98e53c7ffa7406fc680861312a5f82a463dc6d49e959bfddba0e5a2799  014_kbind.patch.sig
+       71b0b01ebfdc2f1084e2cabcddcdbd300e6a64e8806c9149ff4a8e3f88387b9a  016_tcpsack.patch.sig
+       01f25f10d856d6258e712a2216b3b1ed122845a02c7eb71a08f154aa50f51e38  017_tcpsyn.patch.sig
+       dba0001243e80684dfba5beee4109577d6b2879ee4f1003e6f1c393c9aa21415  018_nd6dad.patch.sig
+       27791be4eb4cbc290b326b95aef12e0ddcb14bb11011d259c7bf95ff2b385046  019_wscons.patch.sig
+       cfbd2f9f0584f8ea4e959b68f573200b03f2c06b62b660fc88fe938ca5598813  021_pty.patch.sig
+       b1f3b6c353b3e4babb8df1c41130134e34f64937f7d9930d1febdbc3a4b86e72  022_kqueue.patch.sig
+       cd3e76b8eb3b57226a9a019160fc461cf01d87e5d77f98399e730596902a8414  023_vnode.patch.sig
+       c2dfd9ac2d03011de1f75f8a1dc8acde36d73ad7a5846818357f4ea96d0533c8  024_swpgonly.patch.sig
+       83cbd6b5ece10db9ed8873e213c26ef76c400e2588b9148ec90734d67af6653e  025_mxcsr.patch.sig
+       8c41efcbcd4044a275829f3d3c57a748e3c6de6f2e8d4ecd429e87d6eaf243d7  026_wsdelete.patch.sig
+       7ee44b27a7acfb0f5d4e3ee09e77d736435cfbddea25326ff3a9af0b78b323da  027_sppp.patch.sig
+       c725c373821ef06b132f13203d9cfdfd547147c7f8f93f1d2789cce1671e51b8  028_tcpqlen.patch.sig
+       c2396b51b4bac1fd408201d659702866d3b2447123dffc23ef731d9ab79a9c97  029_tcpfinwait.patch.sig
+       b653124e868627bd52c428e51f5a6ef3e151b7bc58c68961443aae621953aa0d  030_uvmiomin.patch.sig
+       1502a23e88a09973e11fcd710dfaab3f5163527718b66af065bcb35933db93da  031_pfkeyunref.patch.sig
+       162f6bb362f266cc3a1cb5bd9ff4057c55466b03cbef19606979de8a52b2388f  032_sysvmin.patch.sig
+       f3b1f916d367fb66beb9c19e25f265ccb51bdd8dd1ef307801f7a8f71180339d  033_tcpfinkeep.patch.sig
+       d228396534dff9c4668b154d90ea90ae6358fd2a7df4ba900c31de4051bdef2e  034_pfscrub.patch.sig
+       30bb1eeea99458e622552b9c1d0d5a4fe070d83734414f797849ab3b5644f8e1  035_pfafto.patch.sig
+
+3. Then the patches in this folder, in order, from the same directory:
+
+       for p in 00*.patch; do patch -p1 < $p; done
+
+   0001-0030 are in git format, 0031-0033 are plain diffs with a mail header added; `patch -p1` takes
+   all of them.
+
+`openbsd/kernel/build-kern.sh` does all three steps (it reads the errata from a directory of `.patch.sig`
+files) and builds GENERIC.MP as `bsd.xen`. `QVHCI_MAJOR` holds the character-device major the qvhci(4)
+patch (0031) takes: 104, the last cdevsw slot after this series; the kernel package installs it and
+`qubes.USBAttach` makes /dev/qvhci with it.
+
+## The patches
+
+| Patches | What |
+|---|---|
+| 0001-0008 | Boot as a Xen PVH guest (TSC and LAPIC rates, MADT without I/O APIC, no RTC, no display, grant table after OVMF, PV console, power-off) |
+| 0009-0015 | xendev: /dev/xen/evtchn, xenstore and gntdev for the Qubes userland (vchan, qubesdb, qrexec) |
+| 0016-0018 | xnb(4), a Xen netback for an OpenBSD netvm, and an xnf(4) fix (the netvm role is not part of drop 1, but the code is in the kernel) |
+| 0019 | System clock from the Xen wall clock |
+| 0020 | xendev event ring: coalesce a port already waiting |
+| 0021-0023 | xbf(4) detach: close handshake, abort a half-finished attach, keep the ring when the backend still holds it |
+| 0024 | xenballoon(4): memory balancing with qmemman |
+| 0025-0026 | xengnt: diagnostics, and the deferred-release retry |
+| 0027-0029 | Frontends added while running; removed device subtrees; xnf(4) close handshake |
+| 0030 | xnf(4): full barrier before the notify check, and a watchdog that recovers |
+| 0031 | qvhci(4): USB proxy host controller for qvm-usb |
+| 0032-0033 | xengnt grant caps for large GUI windows |
+
+Built: 2026-12-13 on OpenBSD 8.0 amd64, GENERIC.MP; bsd.xen sha256 3ae4605e200fe126a8b30376ba036c22eb1ec7bbe524a669cf9f4fab9259190b.

@@ -1,0 +1,3 @@
+# OpenBSD needs nothing beyond series/qubes-core-qubesdb 0001-0002,
+# on qubes-core-qubesdb 54ce9b26 (pins/qubes-core-qubesdb.pin).
+# Checked 2026-11-25: 54ce9b26 + 0001-0002 (git am) equals the tree the OpenBSD agents are built from.

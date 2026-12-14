@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:36:29 -0800
+Subject: [PATCH 05/33] wsdisplay: return ENXIO from write when there is no
+ display
+
+Upstream-Status: Inappropriate [lab]
+
+NULL dereference in wsdisplaywrite (sendsyslog to a console wsdisplay with no display), as wsdisplayopen already does.
+
+PVH step 5 (2026-11-20).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/dev/wscons/wsdisplay.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/sys/dev/wscons/wsdisplay.c b/sys/dev/wscons/wsdisplay.c
+index 3e6d580..fe95496 100644
+--- a/sys/dev/wscons/wsdisplay.c
++++ b/sys/dev/wscons/wsdisplay.c
+@@ -978,7 +978,9 @@ wsdisplayread(dev_t dev, struct uio *uio, int flag)
+ 	struct wsscreen *scr;
+ 
+ 	unit = WSDISPLAYUNIT(dev);
+-	sc = wsdisplay_cd.cd_devs[unit];
++	if (unit >= wsdisplay_cd.cd_ndevs ||	/* no display attached */
++	    (sc = wsdisplay_cd.cd_devs[unit]) == NULL)
++		return (ENXIO);
+ 
+ 	if (ISWSDISPLAYCTL(dev))
+ 		return (0);
+@@ -1002,7 +1004,9 @@ wsdisplaywrite(dev_t dev, struct uio *uio, int flag)
+ 	struct wsscreen *scr;
+ 
+ 	unit = WSDISPLAYUNIT(dev);
+-	sc = wsdisplay_cd.cd_devs[unit];
++	if (unit >= wsdisplay_cd.cd_ndevs ||	/* no display attached */
++	    (sc = wsdisplay_cd.cd_devs[unit]) == NULL)
++		return (ENXIO);
+ 
+ 	if (ISWSDISPLAYCTL(dev))
+ 		return (0);

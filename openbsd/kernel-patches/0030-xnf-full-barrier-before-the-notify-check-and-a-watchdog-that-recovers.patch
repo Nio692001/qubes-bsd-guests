@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Fri Dec 11 03:20:00 2026
+Subject: [PATCH 30/33] xnf: full barrier before the notify check, and a watchdog that recovers
+
+Upstream-Status: Pending [lab]; found in a night soak on the test machine (2026-12-10)
+
+xnf_start() and xnf_rx_ring_fill() publish the new producer index and then
+read the backend's event index to decide whether to notify it.  Xen's ring
+protocol (RING_PUSH_REQUESTS_AND_CHECK_NOTIFY) needs a full memory barrier
+between that store and that load.  On amd64 bus_dmamap_sync() is no barrier,
+and membar_sync() is none on a single-processor kernel, so the store and the
+load can pass each other: the backend goes to sleep on the old producer while
+we read its old event index and skip the notify.  Seen in a night soak:
+after the first round the HVM firewall qube logged
+"xnf0: tx stuck: prod 94282 cons 94281,94281 evt 94282,94282" and never
+recovered (backend waiting for request 94281, our producer 100+ beyond, no
+signal sent); every download failed (0/200) until restart.
+
+- virtio_membar_sync() (mfence on SP and MP kernels) before both event-index
+  reads;
+- xnf_watchdog() no longer only reports: it signals the backend again and
+  reaps finished transmits, as the Linux netfront recovers.
+
+Compiled -Werror clean on 0001-0029 (GENERIC.MP flags; also without
+-DMULTIPROCESSOR): 3 mfence in if_xnf.o where there were none.
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+--- a/sys/dev/pv/if_xnf.c	Sun Dec  6 20:09:45 2026
++++ b/sys/dev/pv/if_xnf.c	Fri Dec 11 03:16:18 2026
+@@ -633,6 +633,17 @@
+ 			    ((txr->txr_prod - txr->txr_cons) >> 1) + 1;
+ 		bus_dmamap_sync(sc->sc_dmat, sc->sc_tx_rmap, 0, 0,
+ 		    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
++		/*
++		 * The new producer index must be visible to the backend before
++		 * its event index is read (Xen RING_PUSH_REQUESTS_AND_CHECK_NOTIFY
++		 * uses a full barrier here).  bus_dmamap_sync() is no barrier on
++		 * amd64, and membar_sync() is none on a single-processor kernel (the
++		 * backend runs on another CPU all the same); without one the store
++		 * and the load can pass each other, the backend sleeps on an old
++		 * producer and we skip the notify: the transmit ring stalls for
++		 * good ("tx stuck").
++		 */
++		virtio_membar_sync();
+ 		if (prod - txr->txr_prod_event < prod - oprod)
+ 			xen_intr_signal(sc->sc_xih);
+ 		ifp->if_timer = 5;
+@@ -794,6 +805,16 @@
+ 	printf("%s: tx stuck: prod %u cons %u,%u evt %u,%u\n",
+ 	    ifp->if_xname, txr->txr_prod, txr->txr_cons, sc->sc_tx_cons,
+ 	    txr->txr_prod_event, txr->txr_cons_event);
++	/*
++	 * Recover from a lost notification instead of only reporting it: tell
++	 * the backend again and reap what it has done, as the Linux and FreeBSD
++	 * netfronts do on their timeouts.
++	 */
++	virtio_membar_sync();
++	xen_intr_signal(sc->sc_xih);
++	xnf_txeof(sc);
++	if (sc->sc_tx_cons != txr->txr_prod)
++		ifp->if_timer = 5;
+ }
+ 
+ void
+@@ -985,6 +1006,7 @@
+ 
+ 	if ((prod - cons < XNF_RX_MIN) && (ifp->if_flags & IFF_RUNNING))
+ 		resched = 1;
++	virtio_membar_sync();	/* as in xnf_start(): producer before the event index */
+ 	if (prod - rxr->rxr_prod_event < prod - oprod)
+ 		xen_intr_signal(sc->sc_xih);
+ 
