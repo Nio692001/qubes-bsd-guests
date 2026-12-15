@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes.USBDetach for OpenBSD guests (qvhci(4), Development lab 2026-12-11). stdin "BACKEND BUSID".
+# qubes.USBDetach for OpenBSD guests (qvhci(4), 2026-12-11). stdin "BACKEND BUSID".
 set -eu
 read domain busid
 case "$domain$busid" in *[!A-Za-z0-9_.:-]*) echo "bad argument" >&2; exit 1;; esac

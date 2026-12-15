@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:00:00 -0800
+Subject: [PATCH 36/38] xbf: send WRITE SAME(16) with UNMAP to the backend as a blkif discard
+
+Upstream-Status: Pending [lab]
+
+xbf defined XBF_OP_DISCARD but never used it, so an OpenBSD guest could not give freed blocks back to a
+thin-provisioned backend (Qubes' LVM thin pool). Read feature-discard at init (XBF_CAP_DISCARD) and, in the
+emulated SCSI path, take WRITE SAME(16) with the UNMAP bit as one blkif_request_discard covering the whole
+range: no data, no DMA load, one descriptor (completion already copes with an unloaded map, as for FLUSH).
+Without the capability, or without the UNMAP bit, the command fails as before (XS_DRIVER_STUFFUP). FFS issues
+no TRIM itself; userland sends the command through SCIOCCOMMAND on the raw disk (qubes-fstrim, offline at boot).
+Written on the 035.4 tree (errata 035 + series 0001-0033); touches only xbf.c, so it also applies after 0030.
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+--- a/sys/dev/pv/xbf.c
++++ b/sys/dev/pv/xbf.c
+@@ -83,6 +83,19 @@
+ 	struct xbf_sge		 req_sgl[XBF_MAX_SGE];
+ } __packed;
+ 
++/* Discard request (feature-discard), blkif_request_discard */
++struct xbf_dreq {
++	uint8_t			 req_op;
++	uint8_t			 req_flag;
++	uint16_t		 req_unit;
++#ifdef __amd64__
++	uint32_t		 req_pad;
++#endif
++	uint64_t		 req_id;
++	uint64_t		 req_sector;
++	uint64_t		 req_nsect;
++} __packed;
++
+ /* Indirect I/O request */
+ struct xbf_ireq {
+ 	uint8_t			 req_op;
+@@ -173,6 +186,7 @@
+ 	int			 sc_caps;
+ #define  XBF_CAP_BARRIER	  0x0001
+ #define  XBF_CAP_FLUSH		  0x0002
++#define  XBF_CAP_DISCARD	  0x0004
+ 
+ 	uint32_t		 sc_type;
+ 	uint32_t		 sc_unit;
+@@ -413,6 +427,17 @@
+ 			return;
+ 		}
+ 		break;
++	case WRITE_SAME_16:
++		if (!ISSET(xs->cmd.bytes[0], WRITE_SAME_F_UNMAP) ||
++		    !(sc->sc_caps & XBF_CAP_DISCARD) || xs->cmdlen != 16) {
++			xbf_scsi_done(xs, XS_DRIVER_STUFFUP);
++			return;
++		}
++		if (sc->sc_state != XBF_CONNECTED) {
++			xbf_scsi_done(xs, XS_SELTIMEOUT);
++			return;
++		}
++		break;
+ 	case SYNCHRONIZE_CACHE:
+ 		if (!(sc->sc_caps & (XBF_CAP_BARRIER|XBF_CAP_FLUSH))) {
+ 			xbf_scsi_done(xs, XS_NOERROR);
+@@ -652,6 +677,10 @@
+ 		else if (sc->sc_caps & XBF_CAP_BARRIER)
+ 			operation = XBF_OP_BARRIER;
+ 		break;
++
++	case WRITE_SAME_16:
++		operation = XBF_OP_DISCARD;
++		break;
+ 	}
+ 
+ 	/*
+@@ -682,6 +711,24 @@
+ 
+ 	ccb->ccb_want = ccb->ccb_seen = 0;
+ 
++	if (operation == XBF_OP_DISCARD) {
++		struct xbf_dreq *dreq;
++
++		desc = sc->sc_xr_prod & (sc->sc_xr_ndesc - 1);
++		ccb->ccb_first = ccb->ccb_last = desc;
++		dreq = (struct xbf_dreq *)&sc->sc_xr->xr_desc[desc];
++		dreq->req_op = XBF_OP_DISCARD;
++		dreq->req_flag = 0;
++		dreq->req_unit = (uint16_t)sc->sc_unit;
++		dreq->req_sector = lba;
++		dreq->req_nsect = nblk;
++		ccb->ccb_want = 1;
++		ndesc = 1;
++		DPRINTF("%s: desc %u discard lba %llu nsec %u\n",
++		    sc->sc_dev.dv_xname, desc, lba, nblk);
++		goto queue;
++	}
++
+ 	do {
+ 		desc = (sc->sc_xr_prod + ndesc) & (sc->sc_xr_ndesc - 1);
+ 		if (ndesc == 0)
+@@ -719,6 +766,7 @@
+ 		xrd->xrd_req.req_nsegs = 0;
+ 	}
+ 
++ queue:
+ 	ccb->ccb_xfer = xs;
+ 
+ 	bus_dmamap_sync(sc->sc_dmat, ccb->ccb_dmap, 0,
+@@ -1084,6 +1132,13 @@
+ 		goto errout;
+ 	if (error == 0 && res == 1)
+ 		sc->sc_caps |= XBF_CAP_FLUSH;
++
++	prop = "feature-discard";
++	if ((error = xs_getnum(sc->sc_parent, sc->sc_backend, prop, &res)) != 0
++	    && error != ENOENT)
++		goto errout;
++	if (error == 0 && res == 1)
++		sc->sc_caps |= XBF_CAP_DISCARD;
+ 
+ #ifdef XBF_DEBUG
+ 	if (sc->sc_caps) {

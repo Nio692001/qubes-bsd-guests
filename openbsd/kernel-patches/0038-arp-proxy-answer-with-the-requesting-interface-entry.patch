@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 -0800
+Subject: [PATCH 38/38] arp: answer proxy ARP with the requesting interface's own entry
+
+Upstream-Status: Pending [lab]
+
+A Qubes netvm answers ARP for its clients' gateway (its own address, held by
+its uplink) on every client interface, as Linux does with proxy_arp on each
+vif. OpenBSD lets several interfaces hold a proxy entry (RTF_ANNOUNCE) for
+one address, but in_arpinput only looked at the first one it found and
+dropped the request when that entry was on another interface. So only the
+first client interface got an answer; a second client, or a client that
+came back on a new xnbN while the old entry was still there, never learned
+the gateway (a release gate: an OpenBSD net qube got no ARP
+answer from the OpenBSD qube above it). Shown on the build machine with
+pair(4) and routing domains: two proxy entries for one address, the first
+interface's client 2/2, the second's 0/2.
+
+Walk the address's route list on to the proxy entry of the interface the
+request came in on. Nothing changes for a single proxy entry, or for a
+request on the first entry's interface. Compile-checked against the
+GENERIC.MP obj of the build qube's tree; needs a kernel line and a bench
+gate (two clients behind one OpenBSD netvm, neither pinning the gateway).
+Written for the line after 0037 (xbf detach); touches only if_ether.c.
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+ sys/netinet/if_ether.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/sys/netinet/if_ether.c b/sys/netinet/if_ether.c
+--- a/sys/netinet/if_ether.c
++++ b/sys/netinet/if_ether.c
+@@ -667,6 +667,17 @@
+ 			rtfree(rt);
+ 			rt = arplookup(&itaddr, 0, SIN_PROXY, rdomain);
+ 			/*
++			 * Several interfaces may proxy for the same address (a
++			 * Qubes netvm answers for its clients' gateway on every
++			 * client interface, as Linux proxy_arp): use the entry
++			 * of the interface the request came in on.
++			 */
++			while (rt != NULL && rt->rt_ifidx != ifp->if_index) {
++				while ((rt = rtable_iterate(rt)) != NULL &&
++				    !ISSET(rt->rt_flags, RTF_ANNOUNCE))
++					;
++			}
++			/*
+ 			 * Protect from possible duplicates, only owner
+ 			 * should respond
+ 			 */
+-- 
+2.43.0

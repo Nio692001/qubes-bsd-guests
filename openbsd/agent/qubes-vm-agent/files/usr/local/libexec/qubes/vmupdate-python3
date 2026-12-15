@@ -1,5 +1,5 @@
 #!/bin/sh
-# vmupdate-python3 (LAB, 2026-12-11; OWNER'S DECISION PENDING): what dom0's qubes-vm-update (Qubes 4.3,
+# vmupdate-python3 (2026-12-11; OWNER'S DECISION PENDING): what dom0's qubes-vm-update (Qubes 4.3,
 # qubes-core-admin-linux v4.3.26 vmupdate/qube_connection.py) runs in the template is
 #   /usr/bin/python3 /run/qubes-update/agent/entrypoint.py <options>
 # after copying its Python agent there; that agent supports only Debian, RedHat and ArchLinux and stops with

@@ -1,13 +1,13 @@
 """Stand-in for the qubesdb Python module (C extension in qubes-core-qubesdb/python), for OpenBSD
-(lab, project 19; from the FreeBSD stand-in of project 18, stage 4 step 3). Uses the qubesdb command-line client
-of the OpenBSD lab build (/root/qa/bin)
+(from the FreeBSD stand-in of project 18, stage 4 step 3). Uses the qubesdb command-line client
+of the OpenBSD build (/usr/local/bin)
 and covers what upstream's qubesagent/firewall.py uses: read, multiread, list, write, rm, watch,
 read_watch. Values come back as bytes and paths as str, as from the C module."""
 import errno
 import select
 import subprocess
 
-B = '/root/qa/bin/'
+B = '/usr/local/bin/'
 
 
 class Error(Exception):

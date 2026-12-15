@@ -1,5 +1,5 @@
 #!/bin/ksh
-# qubes-supervise v1.2 (lab, 2026-11-24: programs under /usr/local per hier(7)); v1.1 (lab; v1 bench pass 2, 2026-11-22; v1.1 after review guest-bsd-review-bd24,
+# qubes-supervise v1.2 (2026-11-24: programs under /usr/local per hier(7)); v1.1 (v1 test pass 2, 2026-11-22; v1.1 after review,
 # findings 3 and 4, 2026-11-23). AI-written, reviewed by Claude only (not independent).
 # v1.3 (qubes-vm-agent 0.1.6.9, r18 M2, 2026-12-12; as FreeBSD's v8.3 and OPNsense): qrexec-agent runs with
 # --no-fork-server (the agent starts user calls itself; qrexec-fork-server is no longer shipped), and before the agent

@@ -1,10 +1,10 @@
 #!/bin/sh
-# Announce the RPC services of this qube (LAB); as upstream v4.3.48
+# Announce the RPC services of this qube (spec point 2); as upstream v4.3.48
 # post-install.d/10-qubes-core-agent-rpc.sh: a template or standalone (/qubes-vm-persistence full, the
 # default when qubesdb doesn't answer) reports /etc/qubes-rpc, an app qube (rw-only) only
 # /usr/local/etc/qubes-rpc (what lives on its own disk), a disposable nothing. Each executable file or socket
 # gives supported-rpc.<name>=1 (name up to the first '+'). All in one call: dom0 replaces the whole
-# supported-rpc set on each request.
+# supported-rpc set on each request (spec point 3).
 persistence=$(timeout 3 /usr/local/bin/qubesdb-read /qubes-vm-persistence 2>/dev/null) || persistence=full
 case "$persistence" in
 full) dir=/etc/qubes-rpc ;;

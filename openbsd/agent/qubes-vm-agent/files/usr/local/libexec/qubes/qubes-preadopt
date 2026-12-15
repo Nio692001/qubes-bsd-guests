@@ -1,5 +1,5 @@
 #!/bin/ksh
-# qubes-preadopt targets|list|move|restore DIR (LAB, 2026-12-12; qubes-vm-agent 0.1.6.9): the update runner's pre-adopt
+# qubes-preadopt targets|list|move|restore DIR (2026-12-12; qubes-vm-agent 0.1.6.9): the update runner's pre-adopt
 # step. A Salt-kept or image-made template can carry, unowned, a file that a newer package of ours now ships (Salt put
 # /usr/local/sbin/qubes-rw-setup there before 0.1.6.5 owned it; 0.1.6.9 owns four more of Salt's files). pkg_add -u
 # stops on such a file ("Collision ... (same checksum)" or a plain collision), so before the repository pass:

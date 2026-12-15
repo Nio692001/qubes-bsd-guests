@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes-late-start SERVICE... (LAB, 2026-12-11; 0.1.6): run by rc.d qubes_late. Waits until qubesdb answers
+# qubes-late-start SERVICE... (2026-12-11; 0.1.6): run by rc.d qubes_late. Waits until qubesdb answers
 # (/etc/rc.local starts it, after pkg_scripts), at most QUBES_LATE_WAIT seconds (180), then starts each rc.d
 # SERVICE with -f (it is not in pkg_scripts itself). Logs to /var/log/qubes/qubes-late.log.
 # 0.1.6.4: when done, writes /var/run/qubes/qubes-late.done, which rc.d qubes_late's check reads (a one-shot:

@@ -1,0 +1,74 @@
+#!/bin/sh
+# qubes-user-filecopy: run by doas AS ROOT for a normal user (r06 model A, version 1).
+# Starts one outgoing qrexec call whose data the user feeds on stdin and reads on stdout;
+# root opens no file the user names. Generated from qubes-user-rpc.in:
+#   qubes-user-filecopy SERVICE  (design F3) SERVICE is qubes.Filecopy or qubes.Filecopy+allow-all-names,
+#                                target @default; doas.conf fixes SERVICE per line (args).
+#   qubes-user-openinvm TARGET   (design V1) service qubes.OpenInVM
+#   qubes-user-openurl TARGET    (design V1) service qubes.OpenURL
+#   qubes-user-iconupdater       (fixed) target dom0, service qubes.WindowIconUpdater, no arguments (doas line
+#                                with an empty args list); the BSD GUI keeper's icon stream (2026-12-13).
+#                                doas.conf lines with no args: TARGET is checked here.
+# Fails closed in a qube that provides network, or when qubesdb doesn't answer or the netvm read fails
+# (review finding 1; r18 review A1: only exit 2 of the gateway read counts as "not a netvm").
+# doas gives this script a clean environment and PATH; every program is named by its full path.
+set -u
+QCV=/usr/local/bin/qrexec-client-vm
+QDB=/usr/local/bin/qubesdb-read
+KIND=filecopy
+me=qubes-user-filecopy
+
+die() { echo "$me: refused: $2" >&2; exit "$1"; }
+
+[ "$(id -u)" -eq 0 ] || die 77 "must be started through doas"
+if ! /usr/bin/timeout 3 "$QDB" /name >/dev/null 2>&1; then
+    die 69 "qubesdb is not answering, so the netvm role can't be told"
+fi
+# Only qubesdb-read's exit 2 ("no such key") means "not a netvm"; 0 means netvm; anything else (read
+# error, timeout 124) can't tell the role, so refuse (r18 review A1, 2026-12-12; same rule as OPN-1).
+/usr/bin/timeout 3 "$QDB" /qubes-netvm-gateway >/dev/null 2>&1; r=$?
+case $r in
+    (0) die 77 "this qube provides network (model A: no user calls on a netvm)";;
+    (2) ;;
+    (*) die 69 "can't tell the netvm role (qubesdb-read /qubes-netvm-gateway exit $r)";;
+esac
+
+# A qube name as dom0 accepts it: a letter, then letters, digits, _ . -; at most 31 characters.
+qube_name_ok() {
+    case $1 in
+        ([A-Za-z]*) ;;
+        (*) return 1;;
+    esac
+    case $1 in
+        (*[!A-Za-z0-9_.-]*) return 1;;
+    esac
+    [ ${#1} -le 31 ]
+}
+
+case $KIND in
+    (filecopy)
+        [ $# -eq 1 ] || die 64 "usage: $me SERVICE"
+        case $1 in
+            (qubes.Filecopy|qubes.Filecopy+allow-all-names) service=$1;;
+            (*) die 64 "service must be qubes.Filecopy or qubes.Filecopy+allow-all-names";;
+        esac
+        target=@default
+        ;;
+    (open)
+        [ $# -eq 1 ] || die 64 "usage: $me TARGET (a qube name, @default, @dispvm or @dispvm:NAME)"
+        case $1 in
+            (@default|@dispvm) target=$1;;
+            (@dispvm:*) qube_name_ok "${1#@dispvm:}" || die 64 "bad disposable template name"; target=$1;;
+            (*) qube_name_ok "$1" || die 64 "bad qube name"; target=$1;;
+        esac
+        service=-
+        ;;
+    (fixed)
+        [ $# -eq 0 ] || die 64 "usage: $me (no arguments)"
+        target=-
+        service=-
+        ;;
+    (*) die 70 "built wrongly (kind $KIND)";;
+esac
+
+exec "$QCV" --filter-escape-chars-stderr -- "$target" "$service"

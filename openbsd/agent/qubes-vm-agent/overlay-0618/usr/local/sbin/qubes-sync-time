@@ -1,5 +1,5 @@
 #!/bin/ksh
-# qubes-sync-time for OpenBSD qubes (2026-11-25; LAB). Port of Qubes' qvm-sync-clock +
+# qubes-sync-time for OpenBSD qubes (2026-11-25). Port of Qubes' qvm-sync-clock +
 # qubes-sync-clock (qubes-core-agent-linux 7f031e5): ask dom0 (@default) for qubes.GetDate (second precision,
 # 26 bytes "YYYY-MM-DDTHH:MM:SS+00:00\n"), check it strictly, refuse a date older than this script, and set the
 # clock if it differs by more than 2 s. Run as root (boot and every 6 h, like the Linux timer).

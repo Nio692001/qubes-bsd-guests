@@ -1,12 +1,12 @@
 #!/bin/sh
-# qvm-features-request for BSD qubes (LAB). sh port of upstream qubes-core-agent-linux
+# qvm-features-request for BSD qubes (the advertising spec). sh port of upstream qubes-core-agent-linux
 # v4.3.48 misc/qvm-features-request (Python):
 #   qvm-features-request [--commit] [NAME=VALUE ...]
 # Each NAME=VALUE is written to qubesdb as /features-request/NAME (the path must be <= 63 chars); with
 # --commit, 'qrexec-client-vm dom0 qubes.FeaturesRequest' then asks dom0 to read them. As upstream: nothing is
 # done when the qrexec agent isn't running (an image build, a chroot), and the exit code is 1 if any request
 # was refused or the commit failed.
-# Checked here before anything is written (dom0 refuses the WHOLE request for one bad value):
+# Checked here before anything is written (dom0 refuses the WHOLE request for one bad value, spec point 1):
 # NAME in [A-Za-z0-9._-], VALUE only [A-Za-z0-9-.,_= ] (may be empty). A refused pair is reported and skipped.
 # Test mode (no qubesdb, no dom0): QVM_FR_DIR=DIR writes each request to the file DIR/features-request/NAME
 # and --commit only appends 'commit' to DIR/commits.

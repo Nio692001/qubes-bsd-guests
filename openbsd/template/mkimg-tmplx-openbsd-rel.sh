@@ -14,10 +14,13 @@
 # and kernel release builds, GUI 0.1.0.7 unsigned; png, libunistring, libiconv signed by OpenBSD) installed with
 # pkg_add -D unsigned and no lab key; then lab leftovers of the base removed (the lab AI exec service, adopt backups,
 # build logs), comment-only scrub of rc.local and qubes-xnb-net, free space zero-filled, and a leftover scan.
+# RELEASE 2 (tester drop 2, 2026-12-14): the same steps with agent 0.1.6.20, kernel 8.0.35.11 and GUI 0.1.0.11;
+# checks the installed kernel (KSHA) and that the agent's package-repository config stays off; template login
+# shells get the updates proxy (/etc/profile); qubes-xnb-net is no longer edited here (the package ships it clean).
 # Ends "MKIMG-TMPLX: ok" or "MKIMG-TMPLX: FAIL <step>"; log $WORK/log/mk$TAG.log.
 # Settings (published copy: the private build's lab paths are settings here):
 #   BASE  the OpenBSD 8.0 HVM base image (MBR), BSUM its sha256; WORK a work directory; XSETS the directory with the
-#   signed X sets and SHA256.sig; REPO the local package catalogue (with SHA256).
+#   signed X sets and SHA256.sig; REPO the local package catalogue (with SHA256); KSHA the release bsd.xen's sha256.
 B=${BASE:?set BASE}; BSUM=${BSUM:?set BSUM}
 TAG=${TAG:-img-tmplx-obsd-rel1}; W=${WORK:?set WORK}; I=$W/${IMGNAME:-obsd-img-tmplx-rel1}.raw; M=$W/mnt; IN=${XSETS:?set XSETS}; V=vnd3
 REPO=${REPO:?set REPO}
@@ -52,6 +55,19 @@ chroot $M /usr/bin/env PKG_PATH=file:///tmp/qrepo/ /bin/ksh /usr/local/sbin/qube
 rm -rf $M/tmp/qrepo $M/tmp/qadopt
 chroot $M /usr/sbin/pkg_info -q | grep -q "^${G##*/}" || chroot $M /usr/sbin/pkg_info -q | grep -q "^$(basename ${G%.tgz})" || fail gui-not-registered
 echo $TAG > $M/etc/qubes-tmplx-tag
+# release 2 (tester drop 2): the kernel the package installed (KSHA, the sha256 of the release bsd.xen)
+[ "$(sha256 -q $M/bsd.xen)" = "${KSHA:?KSHA}" ] || fail "kernel-$(sha256 -q $M/bsd.xen | cut -c1-8)"
+# drop 2 ships no package repository of its own: the agent's sample /etc/qubes/pkg-repo.conf stays off (url empty)
+[ "$(grep -c '^url=' $M/etc/qubes/pkg-repo.conf)" = 1 ] && grep -q '^url=$' $M/etc/qubes/pkg-repo.conf || fail pkg-repo-url-set
+# tester bug (drop 1): pkg_add -u typed in the template went direct (no netvm) and failed; only the agent's update
+# runner set the updates proxy. Login shells in a TEMPLATE now get the proxy too (app qubes have a netvm).
+grep -q "^# qubes-updates-proxy (release 2)" $M/etc/profile 2>/dev/null || printf '%s\n' \
+  "# qubes-updates-proxy (release 2): in a template, pkg_add and ftp reach the mirrors through the Qubes updates proxy" \
+  'if [ "$(/usr/local/bin/qubesdb-read /qubes-vm-type 2>/dev/null)" = TemplateVM ]; then' \
+  '	http_proxy=http://127.0.0.1:8082; https_proxy=http://127.0.0.1:8082; export http_proxy https_proxy' \
+  'fi' >> $M/etc/profile
+[ "$(grep -c '127.0.0.1:8082' $M/etc/profile)" = 1 ] || fail profile-proxy
+ls $M/etc/signify/*-pkg.pub | sed "s|$M||"
 # release: lab leftovers of the base out (the lab AI exec service, adopt's backups of replaced base files, a lab key)
 rm -f $M/etc/qubes-rpc/ai.Exec; for k in $M/etc/signify/*.pub; do case ${k##*/} in openbsd-*) ;; *) rm -f "$k" ;; esac; done; rm -rf $M/usr/local/libexec/ai-exec $M/var/backups/qubes-adopt-*
 for f in $M/var/log/*; do [ -f "$f" ] && : > "$f"; done
@@ -59,7 +75,7 @@ for f in $M/var/log/*; do [ -f "$f" ] && : > "$f"; done
 # qubes-xnb-net) and the test machine's name. General patterns; the private build made the same edits line by line.
 cleanids() { perl -i -pe 'next unless /^\s*#/ || /^\[ -x \$PA \]/; s/^(\s*#) [a-z]{2}-\d{1,3} \(/$1 (/; s/ \((?:tracker )?[a-z]{2}-\d{1,3}\)//g; s/\([a-z]{2}-\d{1,3}, /(/; s/, [a-z]{2}-\d{1,3};/;/; s/- [a-z]{2}-\d{1,3}: /- /; s/\b[A-Z]\d{3} Q pass/bench pass/; s/\): [a-z]{2}-\d{1,3}, /): /; s/; [a-z]{2}-\d{1,3}\)/)/' $M/$1 || fail "cleanids-$1"; }
 cleanids etc/rc.local
-cleanids usr/local/sbin/qubes-xnb-net
+# release 2: qubes-xnb-net comes scrubbed in the release agent package, nothing to edit here
 set +x
 for f in usr/X11R6/bin/Xorg usr/X11R6/bin/xterm usr/X11R6/bin/setxkbmap usr/local/bin/qubes-gui usr/local/libexec/qubes/qubes-keymap usr/local/bin/qubes-icon-sender usr/local/libexec/qubes/qubes-run-xorg; do
 	[ -e $M/$f ] || fail missing-$f

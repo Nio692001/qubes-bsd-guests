@@ -1,6 +1,6 @@
 #!/bin/sh
-# qubes-readvertise [WAIT] (LAB, 2026-12-12; OpenBSD 0.1.6.7): tell dom0 what this qube offers
-# again, without anyone running qubes.PostInstall by hand (after an agent upgrade, a qube's new
+# qubes-readvertise [WAIT] (2026-12-12; OpenBSD 0.1.6.7): tell dom0 what this qube offers
+# again, without anyone running qubes.PostInstall by hand (after an agent upgrade, a net qube's new
 # qubes.USBAttach/USBDetach stayed unknown to dom0 until PostInstall was run). Waits up to WAIT seconds (default 120)
 # for the qrexec agent and qubesdb, then runs /etc/qubes-rpc/qubes.PostInstall (post-install.d/*.sh in order; the last
 # one commits with qubes.FeaturesRequest). Run in the background by the package's post-install (install, upgrade) and

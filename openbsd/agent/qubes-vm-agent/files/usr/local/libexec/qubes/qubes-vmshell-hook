@@ -1,4 +1,4 @@
-# qubes-vmshell-hook (LAB, 2026-12-11; qubes-vm-agent 0.1.6.5 (OpenBSD)): sourced by qubes.VMShell, VMRootShell, VMExec and
+# qubes-vmshell-hook (2026-12-11; qubes-vm-agent 0.1.6.5 (OpenBSD)): sourced by qubes.VMShell, VMRootShell, VMExec and
 # VMRootExec right before they exec the shell or the command, so another package (the GUI agent's
 # /etc/qubes/vmshell.d/20-qubes-gui.sh: PATH, DISPLAY, the D-Bus session) can set the environment without
 # replacing our services. QUBES_VMSHELL_USER (the user the call runs as; root for the Root services) is exported

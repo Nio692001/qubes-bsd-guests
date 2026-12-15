@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes.VMRootShell (LAB, 2026-12-11; 0.1.6.2): dom0's qvm-run -u root calls this service once the qube
+# qubes.VMRootShell (2026-12-11; 0.1.6.2): dom0's qvm-run -u root calls this service once the qube
 # advertises its RPC services (supported-rpc.qubes.VMShell); rpc-config force-user=root runs it as root.
 # 0.1.6.5: drop-ins in /etc/qubes/vmshell.d first, with QUBES_VMSHELL_USER=root.
 QUBES_VMSHELL_USER=root; export QUBES_VMSHELL_USER

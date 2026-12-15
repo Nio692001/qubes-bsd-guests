@@ -1,0 +1,62 @@
+#!/bin/sh
+# qubes-wifi-join [--wipe] (Development networking thread, 2026-12-12): join a real Wi-Fi network with the card passed
+# through to this BSD sys-net (OpenBSD iwm0 / FreeBSD wlan0 on iwm0), for an attended bench test. The owner types the
+# network name and passphrase in the bench dom0 terminal, hidden there, and pipes them in:
+#   read -p 'SSID: ' S; read -rsp 'Passphrase (empty = open network): ' P; echo
+#   printf '%s\n%s\n' "$S" "$P" | qvm-run -u root --pass-io --no-gui QUBE qubes-wifi-join; unset S P
+# Line 1 of stdin is the SSID, line 2 the passphrase. Nothing here echoes, logs or prints the passphrase or the SSID:
+# the only output is "JOINED <sha256(ssid) first 8> lease=<ip>" or "JOIN-FAILED <hash> <reason>".
+# OpenBSD: no file at all (ifconfig nwid/wpakey, inet autoconf). FreeBSD: wpa_supplicant's config lives on a 1 MB
+# tmpfs at /var/run/qubes-wifi, mode 600, and is deleted once wpa_supplicant has read it.
+# --wipe: leaves the network, takes the card down, removes any config and the tmpfs; prints "WIPED <os> left=<n>",
+# n = Wi-Fi config files still found (must be 0).
+# qubes-vm-agent 0.1.6.15 (OpenBSD package): acts only in the sys-net role (no /qubes-ip, so no netvm of its own; a card
+# passed through); the name and passphrase reach the card through qubes-wifi-key on stdin (ifconfig nwid/wpakey took
+# them as arguments, readable with ps by every user of the qube while ifconfig ran), and leave this script only
+# through ksh's builtin print (OpenBSD's printf is not a builtin: /usr/bin/printf would show them in ps too).
+umask 077
+PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
+OS=$(uname -s); D=/var/run/qubes-wifi; QWK=${QUBES_WIFI_KEY:-/usr/local/sbin/qubes-wifi-key}
+h8() { if [ $OS = OpenBSD ]; then print -rn -- "$1" | sha256 -q | cut -c1-8; else printf '%s' "$1" | sha256 -q 2>/dev/null | cut -c1-8 || printf '%s' "$1" | sha256 | cut -c1-8; fi; }
+left() { n=0; [ -e $D/wpa.conf ] && n=$((n+1)); for f in /etc/hostname.iwm0 /etc/wpa_supplicant.conf /rw/config/qubes-uplink/hostname.iwm0 /rw/config/qubes-uplink/wpa_supplicant.conf; do [ -e $f ] && n=$((n+1)); done; echo $n; }
+if [ "${1:-}" = --wipe ]; then
+	case $OS in
+	OpenBSD) ifconfig iwm0 -wpakey >/dev/null 2>&1; ifconfig iwm0 nwid '' >/dev/null 2>&1; ifconfig iwm0 -inet -inet6 down >/dev/null 2>&1 ;;
+	FreeBSD) pkill -f 'wpa_supplicant.*wlan0' 2>/dev/null; pkill -f 'dhclient: wlan0' 2>/dev/null; sleep 1
+		ifconfig wlan0 down >/dev/null 2>&1; rm -P -f $D/wpa.conf 2>/dev/null || rm -f $D/wpa.conf; umount $D 2>/dev/null; rmdir $D 2>/dev/null ;;
+	esac
+	logger -t qubes-wifi-join "wiped"
+	echo "WIPED $OS left=$(left)"; exit 0
+fi
+IFS= read -r S || S=""; IFS= read -r P || P=""
+# role: a sys-net only (a qube with a netvm has /qubes-ip); the card check follows per OS
+ip=$(/usr/local/bin/qubesdb-read /qubes-ip 2>/dev/null) || ip=$(/opt/qubes/bin/qubesdb-read /qubes-ip 2>/dev/null) || ip=""
+[ -z "$ip" ] || { P=""; S=""; echo "JOIN-FAILED none not-a-sys-net (this qube has a netvm)"; exit 7; }
+[ -n "$S" ] || { echo "JOIN-FAILED none no-ssid"; exit 2; }
+H=$(h8 "$S")
+case $OS in
+OpenBSD)
+	ifconfig iwm0 >/dev/null 2>&1 || { echo "JOIN-FAILED $H no-iwm0"; exit 3; }
+	{ print -r -- "$S"; print -r -- "$P"; } | $QWK iwm0 >/dev/null 2>&1
+	r=$?; P=""; S=""
+	[ $r = 0 ] || { echo "JOIN-FAILED $H wifi-key-rc-$r"; exit 4; }
+	ifconfig iwm0 inet autoconf >/dev/null 2>&1
+	a=""; for i in $(jot 45); do a=$(ifconfig iwm0 | awk '$1 == "inet" {print $2; exit}'); [ -n "$a" ] && break; sleep 2; done
+	st=$(ifconfig iwm0 | awk '/status:/ {print $2, $3}' | tr ' ' _) ;;
+FreeBSD)
+	ifconfig wlan0 >/dev/null 2>&1 || ifconfig wlan0 create wlandev iwm0 >/dev/null 2>&1 || { echo "JOIN-FAILED $H no-wlan0"; exit 3; }
+	mkdir -p $D && { mount | grep -q " $D " || mount -t tmpfs -o size=1m,mode=700 tmpfs $D; } || { echo "JOIN-FAILED $H no-tmpfs"; exit 3; }
+	{ echo 'network={'; printf ' ssid="%s"\n' "$S"
+	  if [ -n "$P" ]; then printf ' psk="%s"\n key_mgmt=WPA-PSK\n' "$P"; else echo ' key_mgmt=NONE'; fi; echo '}'; } > $D/wpa.conf
+	P=""; S=""; chmod 600 $D/wpa.conf
+	pkill -f 'wpa_supplicant.*wlan0' 2>/dev/null; ifconfig wlan0 up
+	wpa_supplicant -B -i wlan0 -c $D/wpa.conf -s >/dev/null 2>&1; r=$?
+	sleep 3; rm -P -f $D/wpa.conf 2>/dev/null || rm -f $D/wpa.conf
+	[ $r = 0 ] || { echo "JOIN-FAILED $H wpa_supplicant-rc-$r"; exit 4; }
+	pgrep -f 'dhclient: wlan0' >/dev/null || dhclient -b wlan0 >/dev/null 2>&1
+	a=""; for i in $(seq 45); do a=$(ifconfig wlan0 | awk '$1 == "inet" {print $2; exit}'); [ -n "$a" ] && break; sleep 2; done
+	st=$(ifconfig wlan0 | awk '/status:/ {print $2, $3}' | tr ' ' _) ;;
+*) echo "JOIN-FAILED $H unsupported-$OS"; exit 5 ;;
+esac
+logger -t qubes-wifi-join "join $H status $st lease ${a:-none}"
+[ -n "$a" ] && echo "JOINED $H lease=$a" || { echo "JOIN-FAILED $H status=$st no-lease"; exit 6; }

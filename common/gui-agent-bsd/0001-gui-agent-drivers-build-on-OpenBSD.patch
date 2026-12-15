@@ -55,7 +55,7 @@ index eab5b1f59d406bc65397428d8762b41d57182197..de06bbe28938cb32bdf8956b3d5fd40d
  {
      struct genlist *ret =
 diff --git a/gui-agent/vmside.c b/gui-agent/vmside.c
-index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..6d1eab3df4bd327a40126cd5642642e16e0d9144 100644
+index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae46bd81881 100644
 --- a/gui-agent/vmside.c
 +++ b/gui-agent/vmside.c
 @@ -25,6 +25,7 @@
@@ -108,7 +108,56 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..6d1eab3df4bd327a40126cd5642642e1
              perror("execl cmd");
              exit(127);
          default:
-@@ -2952,7 +2968,10 @@ int main(int argc, char **argv)
+@@ -2625,6 +2641,32 @@ static void handle_clipboard_req(Ghandles * g, XID winid)
+     XConvertSelection(g->display, Clp, g->targets, g->qprop, g->stub_win, g->time);
+ }
+ 
++/*
++ * A server timestamp from now (ICCCM 2.1: a zero-length append to a property on
++ * our own window, then its PropertyNotify).  g->time only moves with the X
++ * events the agent happens to see; on a quiet guest it can be older than the
++ * last change of CLIPBOARD (e.g. an application that owned it and exited), and
++ * XSetSelectionOwner with an older time is silently ignored, so a paste from
++ * dom0 left the guest with no owner at all.
++ */
++static Time fresh_server_time(Ghandles * g)
++{
++    static Atom ts_atom = None;
++    XEvent ev;
++    if (ts_atom == None)
++        ts_atom = XInternAtom(g->display, "_QUBES_TIMESTAMP", False);
++    XChangeProperty(g->display, g->stub_win, ts_atom, XA_STRING, 8,
++            PropModeAppend, (const unsigned char *) "", 0);
++    XFlush(g->display);
++    for (;;) {
++        XWindowEvent(g->display, g->stub_win, PropertyChangeMask, &ev);
++        if (ev.xproperty.atom == ts_atom)
++            return ev.xproperty.time;
++        /* another property event on the stub window: handle it as usual */
++        process_xevent_property(g, ev.xproperty.window, &ev.xproperty);
++    }
++}
++
+ static void handle_clipboard_data(Ghandles * g, XID UNUSED(winid),
+         unsigned int len)
+ {
+@@ -2640,6 +2682,7 @@ static void handle_clipboard_data(Ghandles * g, XID UNUSED(winid),
+     g->clipboard_is_image = false;
+     read_data(g->vchan, (char *) g->clipboard_data, len);
+     g->clipboard_data[len] = 0;
++    g->time = fresh_server_time(g);
+     g->clipboard_last_access = g->time;
+     XSetSelectionOwner(g->display, XA_PRIMARY, g->stub_win, g->time);
+     XSetSelectionOwner(g->display, g->clipboard, g->stub_win, g->time);
+@@ -2671,6 +2714,7 @@ static void handle_clipboard_data_image(Ghandles * g, XID UNUSED(winid),
+     g->clipboard_image = img;
+     g->clipboard_data_len = len;
+     g->clipboard_is_image = true;
++    g->time = fresh_server_time(g);
+     g->clipboard_last_access = g->time;
+     XSetSelectionOwner(g->display, XA_PRIMARY, g->stub_win, g->time);
+     XSetSelectionOwner(g->display, g->clipboard, g->stub_win, g->time);
+@@ -2952,7 +2996,10 @@ int main(int argc, char **argv)
      write_status_file("starting\n");
      atexit(cleanup_status_file);
  
@@ -120,7 +169,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..6d1eab3df4bd327a40126cd5642642e1
  
      if(g.created_input_device) {
          // open uinput, if it fails, falls back to xdriver to not break input to the qube
-@@ -2967,6 +2986,7 @@ int main(int argc, char **argv)
+@@ -2967,6 +3014,7 @@ int main(int argc, char **argv)
          }
      }
  
@@ -128,7 +177,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..6d1eab3df4bd327a40126cd5642642e1
      // input device creation
      if(g.created_input_device) {
  
-@@ -3004,6 +3024,9 @@ int main(int argc, char **argv)
+@@ -3004,6 +3052,9 @@ int main(int argc, char **argv)
  
          g.last_known_modifier_states = 0;
      }
@@ -138,7 +187,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..6d1eab3df4bd327a40126cd5642642e1
  
      parse_args(&g, argc, argv);
  
-@@ -3011,7 +3034,7 @@ int main(int argc, char **argv)
+@@ -3011,7 +3062,7 @@ int main(int argc, char **argv)
       * gui-agent-clipboard-wipe service
       */
      g.clipboard_wipe =

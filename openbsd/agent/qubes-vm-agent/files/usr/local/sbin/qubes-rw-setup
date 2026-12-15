@@ -1,5 +1,5 @@
 #!/bin/ksh
-# qubes-rw-setup v2 (2026-11-29, S1 grow 2026-12-01; LAB): per-qube state on the private disk, as a Linux app qube keeps it.
+# qubes-rw-setup v2 (2026-11-29, S1 grow 2026-12-01): per-qube state on the private disk, as a Linux app qube keeps it.
 # Run from the top of /etc/rc.local, before the Qubes agents. The private disk is sd1 (Qubes' xvdb). On first start it is
 # formatted only if its first 64 KiB are all zero (a fresh Qubes volume); a disk with anything else on it is never touched.
 # Mounts sd1a on /rw (nodev,nosuid); /home is a symlink to /rw/home in the template (OpenBSD has no bind mount);
@@ -7,6 +7,9 @@
 # If /rw can't be mounted, /rw is made on the root disk (lost at restart) so /home still works, and the reason is logged.
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 D=sd1; M=/rw; log() { echo "qubes-rw-setup: $*"; logger -t qubes-rw-setup "$*"; }
+# root trim (Development net/obsd-pvh-next, 2026-12-14; root-trim-hook.sh in /etc/rc): /etc/qubes-root-trim only in a
+# template, so its root free space goes back to dom0 at the next boot; left as it is when qubesdb does not answer
+t=$(/usr/local/bin/qubesdb-read /qubes-vm-type 2>/dev/null) && { if [ "$t" = TemplateVM ]; then touch /etc/qubes-root-trim; else rm -f /etc/qubes-root-trim; fi; }
 fallback() { log "fallback: $* (/rw on the root disk, not kept)"; mkdir -p $M/home $M/config; [ -d $M/home/user ] || { cp -Rp /home.tmpl/. $M/home/ 2>/dev/null; }; exit 0; }
 sysctl -n hw.disknames | tr ',' '\n' | grep -q "^$D:" || fallback "no $D"
 mkdir -p $M
@@ -25,7 +28,7 @@ if ! disklabel $D 2>/dev/null | grep -qE '^ +a: .*4\.2BSD'; then
   echo "qubes-rw v1 $(date -u +%Y-%m-%dT%H:%M:%SZ)" > $M/.qubes-rw
   log "formatted and mounted $D on $M"; exit 0
 fi
-# v2 (2026-12-01; LAB): a first start also writes an empty /rw/config/rc.local (as Linux).
+# v2 (2026-12-01): a first start also writes an empty /rw/config/rc.local (as Linux).
 # Grow /rw at start when dom0 has grown the private disk (qubes.ResizeDisk sets
 # /var/run/qubes-resize-private; the size is also checked on every start). The disk must be unmounted to grow (growfs(8)).
 # Steps: MBR partition 3 to the disk's end (fdisk -iy keeps start 64), OpenBSD bounds to the end, partition a to the end,
@@ -46,6 +49,8 @@ grow() {
 }
 grow
 fsck -p /dev/r${D}a >/dev/null 2>&1 || fsck -y /dev/r${D}a >/dev/null 2>&1
+# discard (Development, kernel series 0036 xbf discard): give /rw free space back to dom0 while it is still unmounted
+[ -x /usr/local/sbin/qubes-fstrim ] && log "$(/usr/local/sbin/qubes-fstrim $D a 2>&1 | tail -1)"
 mount -o nodev,nosuid /dev/${D}a $M || fallback "mount failed"
 [ -f $M/.qubes-rw ] || log "warning: $M has no .qubes-rw marker"
 mkdir -p $M/home $M/config; log "mounted $D on $M"

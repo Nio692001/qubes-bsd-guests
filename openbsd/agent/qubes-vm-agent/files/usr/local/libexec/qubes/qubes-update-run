@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes-update-run: install updates in an OpenBSD template (LAB, 2026-12-11). Guest side of Qubes 4.3's
+# qubes-update-run: install updates in an OpenBSD template (2026-12-11). Guest side of Qubes 4.3's
 # qubes-vm-update and of qubes.InstallUpdatesGUI. Takes the options of dom0's update agent entrypoint
 # (qubes-core-admin-linux v4.3.26 vmupdate/agent/source/args.py) and answers with its exit codes:
 #   0 updated, 100 nothing to update, 23 check failed, 24 upgrade failed, 25 cleanup failed, 64 usage.

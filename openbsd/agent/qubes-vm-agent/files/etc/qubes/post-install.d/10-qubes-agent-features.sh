@@ -1,8 +1,8 @@
 #!/bin/sh
-# Announce the features this OpenBSD template supports (LAB, 2026-12-11). Counterpart of upstream
+# Announce the features this OpenBSD template supports (2026-12-11; the advertising spec). Counterpart of upstream
 # v4.3.48 post-install.d/10-qubes-core-agent-features.sh, sending only what the OpenBSD agents honour:
 #   qubes-agent-version (marker-vm), os-distribution=openbsd, os-version=$(uname -r), os-eol (unknown: empty),
-#   qrexec=1, os=OpenBSD (never Linux: dom0 keeps only Linux/Windows, so it may drop it),
+#   qrexec=1, os=OpenBSD (never Linux: spec point 4; dom0 keeps only Linux/Windows, so it may drop it),
 #   vmexec=1 only when /usr/local/etc/qubes/advertise-vmexec exists (after the VMExec bench row passes), else 0;
 #   qubes-firewall=1 and supported-service.qubes-firewall / qubes-network when the netvm side is installed
 #   (qubes-xnb-net and qubes-firewall-pf);

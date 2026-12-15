@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes-clock-setup (LAB, 2026-12-12; qubes-vm-agent 0.1.6.6, r12 clock): run by qubes-late-start at every boot once
+# qubes-clock-setup (2026-12-12; qubes-vm-agent 0.1.6.6, r12 clock): run by qubes-late-start at every boot once
 # qubesdb answers, so the choice follows the qube's role and stays right if it later becomes the clock VM:
 #   clock VM (qubesdb /qubes-service/clocksync = 1): ntpd started (it syncs from the network for everyone);
 #   any other qube: ntpd stopped and not enabled, and the clock taken from dom0 now (qubes-sync-time; then root's

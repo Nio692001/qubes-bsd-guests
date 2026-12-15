@@ -1,5 +1,5 @@
 #!/bin/ksh
-# qubes-set-timezone (2026-11-29; LAB): the qube's zone from dom0 (qubesdb /qubes-timezone), as Linux
+# qubes-set-timezone (2026-11-29): the qube's zone from dom0 (qubesdb /qubes-timezone), as Linux
 # qubes take it. Run from /etc/rc.local once qubesdb-daemon is up. Refuses a name that isn't a plain zone file.
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 untrusted_tz=$(/usr/local/bin/qubesdb-read /qubes-timezone 2>/dev/null) || { logger -t qubes-set-timezone "no /qubes-timezone"; exit 1; }

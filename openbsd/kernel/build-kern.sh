@@ -13,8 +13,21 @@
 #               against), BUILD.txt, qubes-vm-kernel-xen-8.0.<LEVEL>.tgz (unsigned: repo/mkrepo.sh signs it)
 # The package puts the kernel in /usr/local/share/qubes/kernel and, at install or update, copies it over /bsd.xen
 # (the old one kept as /bsd.xen.prev): used from the qube's next start. Deleting the package leaves /bsd.xen alone.
+# 2026-12-14 (gui5 v3 run 20261214-003358): /bsd.xen.prev is the kernel the qube is RUNNING. Before, every replacement
+# copied /bsd.xen to .prev, so two updates without a restart in between (8.0.35.3 booted, the agent update pulled 8.0.35.4
+# as a dependency, then 8.0.35.7) left .prev = 8.0.35.4, a kernel that never ran. Now .prev is kept when /bsd.xen is not the
+# running kernel and .prev is (kern.version's first line found in the file with grep -a -F; base tools only).
+# 2026-12-14 (release scrub, 8.0.35.10p1): BUILD.txt is neutral (version, base, errata level, series patch names, the
+# kernel's sha256; no build paths), also on REPACK (written again from LEVEL, ERRATA and SERIES; the kernel untouched);
+# COMMENT, DESCR, MAINTAINER and the packing-list comment are neutral. KREV=10p1 gives 8.0.35.10p1, a packaging-only
+# revision that sorts above 8.0.35.10. (Not shipped: bsd.xen itself carried the builder's name and paths.)
+# 8.0.35.11 (same source, errata and series as 8.0.35.10): no build-lab names or paths in bsd.xen. newvers.sh's
+# user@host:dir (kern.version, dmesg) is set to build@build:/usr/src/sys/arch/amd64/compile/GENERIC.MP in the work tree's
+# copy (the builder's hostname is not changed), and the compiler maps the work tree's src and obj to /usr/src and /usr/obj
+# (-ffile-prefix-map: __FILE__ strings and debug info). Checked after the build: no "/build/" and no builder name in bsd.xen.
 # Last line: BUILD-KERN OK <pkg> <sha256> or BUILD-KERN FAIL <why>.
 set -u
+export TZ=UTC   # 8.0.35.11: kern.version's build time in UTC
 L=${1:?usage: build-kern.sh LEVEL ERRATA_DIR SERIES OUT [ERRATA_PUB]}; E=${2:?errata dir}; SE=${3:?series}; OUT=${4:?out}
 PUB=${5:-/etc/signify/openbsd-80-base.pub}
 die() { echo "BUILD-KERN FAIL $*"; exit 1; }
@@ -26,8 +39,9 @@ k=$W/src/sys/arch/amd64/compile/GENERIC.MP/obj/bsd
 # REPACK=1: package again from OUT (bsd.xen, ERRATA, LEVEL, BUILD.txt of an earlier build; the work tree may be gone),
 # e.g. after a packaging change; the kernel itself is not touched
 if [ "${REPACK:-0}" = 1 ]; then
-	for f in bsd.xen ERRATA LEVEL BUILD.txt; do [ -f $OUT/$f ] || die "REPACK: no $OUT/$f"; done
-	echo "REPACK: $(sed -n 1p $OUT/BUILD.txt | cut -c1-80)"
+	for f in bsd.xen ERRATA LEVEL; do [ -f $OUT/$f ] || die "REPACK: no $OUT/$f"; done
+	[ "$(cat $OUT/LEVEL)" = "$L" ] || die "REPACK: $OUT/LEVEL is $(cat $OUT/LEVEL), not $L"
+	echo "REPACK: bsd.xen $(sha256 -q $OUT/bsd.xen)"
 elif [ "${REUSE:-0}" = 1 ] && [ -f $W/built.ok ] && [ -f $k ]; then
 	echo "REUSE: kernel of $(cat $W/built.ok)"
 else
@@ -47,11 +61,19 @@ done
 [ -s $W/ERRATA ] || die "no errata <= $L in $E"
 ns=0; for p in $(ls $SE/00*.patch | sort); do patch -s -p1 -d $W/src < $p || die "series $(basename $p)"; ns=$((ns + 1)); done
 find $W/src -name '*.rej' | grep -q . && die "rejects"
+NV=$W/src/sys/conf/newvers.sh
+grep -q '^v=`cat version` u=`logname` d=${PWD%/obj} h=`hostname` t=`date`$' $NV || die "newvers.sh: the u/d/h line is not the expected one"
+sed -i 's|^v=`cat version` u=`logname` d=${PWD%/obj} h=`hostname` t=`date`$|v=`cat version` u=build d=/usr/src/sys/arch/amd64/compile/GENERIC.MP h=build t=`date`|' $NV || die "newvers.sh edit"
 echo "errata: $(wc -l < $W/ERRATA | tr -d ' ') (kernel: $nk), series patches: $ns; building"
 { export BSDOBJDIR=$W/obj BSDSRCDIR=$W/src
-  cd $W/src/sys/arch/amd64/conf && config GENERIC.MP && cd ../compile/GENERIC.MP && make obj && make -j8; echo "make-exit=$?"; } > $LOG 2>&1
+  cd $W/src/sys/arch/amd64/conf && config GENERIC.MP && cd ../compile/GENERIC.MP && make obj &&
+  make -j8 COPTS="-ffile-prefix-map=$W/src=/usr/src -ffile-prefix-map=$W/obj=/usr/obj"; echo "make-exit=$?"; } > $LOG 2>&1
 grep -q '^make-exit=0$' $LOG || die "make (log $LOG)"
 [ -f $k ] || die no-kernel
+# LEAKRE (published copy: a setting): build-host paths and names that must not be in bsd.xen
+LEAKRE=${LEAKRE:-/build/}
+nb=$(strings -a $k | grep -cE "$LEAKRE"); [ "$nb" = 0 ] || die "bsd.xen still holds $nb build-host path/name strings (e.g. $(strings -a $k | grep -E "$LEAKRE" | head -1))"
+strings -a $k | grep -E '^OpenBSD 8\.0 .*UTC 20[0-9][0-9]$' | grep -q . || die "kern.version is not a UTC time stamp: $(strings -a $k | grep -E '^OpenBSD 8\.0 ' | head -1)"
 echo "$(date -u +%FT%TZ) errata $(wc -l < $W/ERRATA | tr -d ' ') kernel $nk series $ns" > $W/built.ok
 fi
 if [ "${REPACK:-0}" != 1 ]; then
@@ -59,18 +81,22 @@ nk=$(ls $W/e/*.sys 2>/dev/null | while read f; do [ -s $f ] && echo; done | wc -
 cp $k $OUT/bsd.xen && cp $W/ERRATA $OUT/ERRATA && echo $L > $OUT/LEVEL || die copy
 # KREV=n: a rebuild at the same errata level (a series change): 8.0.<L>.<n> sorts above 8.0.<L>, so pkg_add -u takes it;
 # LEVEL stays <L> (what qubes-kernel-errata compares)
-V=8.0.$((10#$L))${KREV:+.$KREV}; NAME=qubes-vm-kernel-xen-$V
-{ echo "$NAME: GENERIC.MP from /build/sets/src/sys.tar.gz (signed 8.0), errata <= $L ($(wc -l < $W/ERRATA | tr -d ' '), kernel $nk) from $E, series $SE ($ns patches)"
-  echo "bsd.xen $(sha256 -q $OUT/bsd.xen)"; echo "built $(date -u +%FT%TZ)"; } > $OUT/BUILD.txt
 fi
 V=8.0.$((10#$L))${KREV:+.$KREV}; NAME=qubes-vm-kernel-xen-$V
+# BUILD.txt: what the kernel is, without build paths (written on every build and repack)
+{ echo "$NAME"
+  echo "base: OpenBSD 8.0 release sources (sys.tar.gz of the signed 8.0 source sets, OPENBSD_8_0_BASE), kernel GENERIC.MP"
+  echo "errata: up to $L ($(wc -l < $OUT/ERRATA | tr -d ' ') errata, listed in ERRATA)"
+  echo "series: $(ls $SE/00*.patch | wc -l | tr -d ' ') patches, applied in this order after the errata:"
+  ls $SE/00*.patch | sort | sed 's|.*/|  |'
+  echo "bsd.xen sha256 $(sha256 -q $OUT/bsd.xen)"; } > $OUT/BUILD.txt || die BUILD.txt
 S=$(mktemp -d /tmp/kx-stage.XXXXXX); trap 'rm -rf $S' EXIT
 mkdir -p $S/usr/local/share/qubes/kernel && cp $OUT/bsd.xen $OUT/ERRATA $OUT/LEVEL $OUT/BUILD.txt $S/usr/local/share/qubes/kernel/
 # 8.0.35.2: a series with qvhci(4) records its char major (mk-qvhci-patch.sh): shipped as QVHCI_MAJOR, and /dev/qvhci made
 # from it at install (qubes.USBAttach does the same when it is missing)
 qm=; [ -f $SE/QVHCI_MAJOR ] && { qm=$(cat $SE/QVHCI_MAJOR); cp $SE/QVHCI_MAJOR $OUT/QVHCI_MAJOR && cp $OUT/QVHCI_MAJOR $S/usr/local/share/qubes/kernel/; }
 cat > $S/PLIST <<EOP
-@comment $NAME (LAB): the Qubes Xen kernel for OpenBSD qubes, errata <= $L
+@comment $NAME: the Qubes Xen kernel for OpenBSD qubes, errata <= $L
 @owner root
 @group wheel
 @mode 644
@@ -79,14 +105,14 @@ share/qubes/kernel/ERRATA
 share/qubes/kernel/LEVEL
 share/qubes/kernel/bsd.xen
 @mode
-@exec cmp -s /usr/local/share/qubes/kernel/bsd.xen /bsd.xen || { [ -f /bsd.xen ] && cp -p /bsd.xen /bsd.xen.prev; cp /usr/local/share/qubes/kernel/bsd.xen /bsd.xen.new && chmod 644 /bsd.xen.new && mv /bsd.xen.new /bsd.xen && echo "qubes-vm-kernel-xen: /bsd.xen replaced (errata to $L; the old one is /bsd.xen.prev): takes effect after the qube restarts"; }
+@exec cmp -s /usr/local/share/qubes/kernel/bsd.xen /bsd.xen || { v=\$(sysctl -n kern.version | head -1); p=current; if [ -f /bsd.xen ] && [ -n "\$v" ] && ! grep -a -q -F "\$v" /bsd.xen && [ -f /bsd.xen.prev ] && grep -a -q -F "\$v" /bsd.xen.prev; then p=kept; elif [ -f /bsd.xen ]; then cp -p /bsd.xen /bsd.xen.prev; fi; cp /usr/local/share/qubes/kernel/bsd.xen /bsd.xen.new && chmod 644 /bsd.xen.new && mv /bsd.xen.new /bsd.xen && if [ \$p = kept ]; then echo "qubes-vm-kernel-xen: /bsd.xen replaced (errata to $L); /bsd.xen.prev kept: it is the kernel this qube is running (an update since the last start had already replaced /bsd.xen): takes effect after the qube restarts"; else echo "qubes-vm-kernel-xen: /bsd.xen replaced (errata to $L; the old one is /bsd.xen.prev): takes effect after the qube restarts"; fi; }
 @unexec-delete echo "qubes-vm-kernel-xen: /bsd.xen left in place"
 EOP
 if [ -n "$qm" ]; then
 	printf '@mode 644\nshare/qubes/kernel/QVHCI_MAJOR\n@mode\n@exec rm -f /dev/qvhci; mknod -m 600 /dev/qvhci c %s 0 || echo "qubes-vm-kernel-xen: /dev/qvhci not made here (qubes.USBAttach makes it at the first attach)"; true\n' $qm >> $S/PLIST
 fi
-echo "The Xen kernel (bsd.xen) of OpenBSD Qubes qubes: OpenBSD 8.0 GENERIC.MP with the errata up to $L and the lab Xen series. Lab build; not an OpenBSD package." > $S/DESCR
-pkg_create -D COMMENT="Qubes Xen kernel for OpenBSD qubes, errata $L (lab)" -D FULLPKGPATH=sysutils/qubes-vm-kernel-xen \
-    -D HOMEPAGE=https://www.qubes-os.org/ -D MAINTAINER="qubes-bsd-redox-guests <noreply@example.org>" -D FTP=no -D CDROM=no \
+echo "The Xen kernel (bsd.xen) of OpenBSD Qubes qubes: OpenBSD 8.0 GENERIC.MP with the errata up to $L and the Qubes Xen patch series (share/qubes/kernel/BUILD.txt). Not an official OpenBSD or Qubes OS package." > $S/DESCR
+pkg_create -D COMMENT="Qubes Xen kernel for OpenBSD qubes, errata $L" -D FULLPKGPATH=sysutils/qubes-vm-kernel-xen \
+    -D HOMEPAGE=https://www.qubes-os.org/ -D MAINTAINER="qubes-bsd-guests <qubes-bsd-guests@users.noreply.invalid>" -D FTP=no -D CDROM=no \
     -A amd64 -d $S/DESCR -f $S/PLIST -B $S -p /usr/local $OUT/$NAME.tgz > $S/create.log 2>&1 || { cat $S/create.log; die pkg_create; }
 echo "BUILD-KERN OK $OUT/$NAME.tgz $(sha256 -q $OUT/$NAME.tgz)"

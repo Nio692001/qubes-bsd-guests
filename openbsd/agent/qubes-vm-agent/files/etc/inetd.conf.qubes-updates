@@ -1,2 +1,2 @@
-# (LAB): the updates proxy for OpenBSD templates, as Linux's qubes-updates-proxy-forwarder on 8082
+# The updates proxy for OpenBSD templates, as Linux's qubes-updates-proxy-forwarder on 8082
 127.0.0.1:8082	stream	tcp	nowait	root	/usr/local/bin/qrexec-client-vm	qrexec-client-vm @default qubes.UpdatesProxy

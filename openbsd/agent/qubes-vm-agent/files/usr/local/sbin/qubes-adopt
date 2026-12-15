@@ -3,7 +3,7 @@
 # that already carries the Qubes agents as files no package owns (every OpenBSD qube built before the package:
 # mkimg5 and older put qrexec-agent, qrexec-fork-server, qubes-supervise, qubes-sync-time, qubesdb-daemon and the
 # RPC files in place by hand). pkg_add refuses to install over such files ("Couldn't install"), and -D repair only
-# takes over files with the package's own checksum. (LAB, 2026-12-11.)
+# takes over files with the package's own checksum. (2026-12-11.)
 #   1. reads the package's packing list; every path in it that exists and no package owns is moved (not copied) to
 #      /var/backups/qubes-adopt-<UTC time>-<pid>/root/<path>, with MANIFEST: "same" or "differs" against the package's
 #      checksum (running agents keep running: their files stay open);

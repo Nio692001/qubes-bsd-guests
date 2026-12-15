@@ -1,5 +1,5 @@
 #!/bin/ksh
-# qubes_late (LAB, 2026-12-11; qubes-vm-agent 0.1.6): starts the Qubes services that need qubesdb ONLY after
+# qubes_late (2026-12-11; qubes-vm-agent 0.1.6): starts the Qubes services that need qubesdb ONLY after
 # qubesdb answers. /etc/rc starts pkg_scripts (rc.d daemons enabled with rcctl) BEFORE it runs /etc/rc.local, and
 # rc.local is where the image starts qubesdb and the qrexec agent; so a daemon that needs qubesdb must not be in
 # pkg_scripts itself. This one is: it starts a small waiter in the background and returns at once.

@@ -13,7 +13,7 @@ Assisted-by: Claude (Anthropic)
 ---
 diff --git a/bsd/build-openbsd.sh b/bsd/build-openbsd.sh
 new file mode 100755
-index 0000000000000000000000000000000000000000..bc73cdc0d20d7ec07a653491ceaa92f618a3c77f
+index 0000000000000000000000000000000000000000..9b13ce7a69a1c905ef1a1b434711b3c497165975
 --- /dev/null
 +++ b/bsd/build-openbsd.sh
 @@ -0,0 +1,124 @@
@@ -922,10 +922,10 @@ index 0000000000000000000000000000000000000000..94e4bfa0516651edeff1b5c2133537d0
 +done
 diff --git a/bsd/gui5/qubes-set-monitor-layout.c b/bsd/gui5/qubes-set-monitor-layout.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..a79e40cd9d03faa89aa201d76279e99bfdcb80b6
+index 0000000000000000000000000000000000000000..d0690076938ec7d0d7d32d0ebf5d046eaf92672e
 --- /dev/null
 +++ b/bsd/gui5/qubes-set-monitor-layout.c
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,180 @@
 +/* qubes-set-monitor-layout.c -- BSD GUI agent (gui5): qubes.SetMonitorLayout.
 + * Upstream's qubes-set-monitor-layout is bash + xrandr + cvt; FreeBSD's image has
 + * no xrandr, so this does the same through libXrandr on :0.
@@ -1095,6 +1095,14 @@ index 0000000000000000000000000000000000000000..a79e40cd9d03faa89aa201d76279e99b
 +	XUngrabServer(d);
 +	XSync(d, False);
 +	XRRFreeScreenResources(res);
++	/* As upstream's last step ("xrandr --query >/dev/null"): a full, non-cached
++	 * resources query after the layout is set.  It makes the server re-probe the
++	 * outputs and tell clients about the final layout; without it GTK kept the
++	 * start-up geometry and Firefox opened context menus shifted on a second
++	 * monitor until someone ran xrandr in the qube (forum report, drop 1). */
++	if ((res = XRRGetScreenResources(d, root)) != NULL)
++		XRRFreeScreenResources(res);
++	XSync(d, False);
 +	XCloseDisplay(d);
 +	return 0;
 +}
@@ -1786,15 +1794,15 @@ index 0000000000000000000000000000000000000000..2488f9d1813e4c6eeb6a451efe69b84e
 +done
 diff --git a/bsd/qubes-run-xorg b/bsd/qubes-run-xorg
 new file mode 100755
-index 0000000000000000000000000000000000000000..268715ba435c9d1d205e439339615b694b78b97b
+index 0000000000000000000000000000000000000000..c816e57452c4390c4d731c44107e60af2066c3d6
 --- /dev/null
 +++ b/bsd/qubes-run-xorg
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,138 @@
 +#!/bin/sh
 +# qubes-run-xorg -- BSD first pass of the Qubes GUI agent (FreeBSD and OpenBSD).
 +# qubes-gui (root) runs this and watches its pid as the X server's.  It fills
 +# the Xorg template from qubesdb as the Linux qubes-run-xorg does, starts the
-+# default user's session (an xterm) with su -l once :0 answers, and then
++# default user's session (no window of its own) with su -l once :0 answers, and then
 +# becomes Xorg (as root: no PAM, systemd or Xorg wrapper on these guests).
 +PATH=/opt/qubes/bin:/usr/local/bin:/usr/local/sbin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
 +export PATH
@@ -1847,8 +1855,9 @@ index 0000000000000000000000000000000000000000..268715ba435c9d1d205e439339615b69
 +chown "${DEFAULT_USER:-root}" /var/run/xf86-qubes-socket 2>/dev/null
 +[ "$OS" = OpenBSD ] && chgrp _x11 /var/run/xf86-qubes-socket 2>/dev/null
 +chmod 770 /var/run/xf86-qubes-socket 2>/dev/null
-+# The session: wait for :0, then as the user ~/.xsession if it exists, else an
-+# xterm. No qrexec-fork-server (wfs2): on these guests /dev/xen/* is root-only,
++# The session: wait for :0, then as the user ~/.xsession if it exists, else a
++# windowless placeholder (0.1.0.11: no xterm; apps come from the menu or qvm-run,
++# as in a Linux app qube). No qrexec-fork-server (wfs2): on these guests /dev/xen/* is root-only,
 +# so a fork server run as the user cannot open the vchan, and the agent would
 +# hand every user call to it (they all timed out on the bench). Instead, once
 +# the session program has run for a second, root writes the marker
@@ -1872,7 +1881,9 @@ index 0000000000000000000000000000000000000000..268715ba435c9d1d205e439339615b69
 +# gui13: window icons to dom0 (qubes.WindowIconUpdater), as upstream's qubes-icon-sender autostart
 +for k in /opt/qubes/libexec/qubes-icon-sender-run /usr/local/libexec/qubes/qubes-icon-sender-run; do [ -x "$k" ] && { "$k" </dev/null >/dev/null 2>&1 & break; }; done
 +if [ -x "$HOME/.xsession" ]; then exec "$HOME/.xsession"; fi
-+exec xterm -fn fixed
++# 0.1.0.11: no window at start. The placeholder only keeps the session (and the marker) alive; it never ends on its
++# own, and if it is killed the loop below starts it again like any ended session (no window either way)
++exec sleep 2147483647
 +EOS
 +chmod 755 "$SS"
 +# wfs3: start the session only when :0 really answers (until wfs2 it started

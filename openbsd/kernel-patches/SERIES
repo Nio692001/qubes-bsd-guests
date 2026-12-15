@@ -1,8 +1,9 @@
-# OpenBSD 8.0 Xen kernel patch series (qubes-vm-kernel-xen 8.0.35.4)
+# OpenBSD 8.0 Xen kernel patch series (qubes-vm-kernel-xen 8.0.35.11)
 
-This is the series the drop 1 kernel (bsd.xen, package qubes-vm-kernel-xen-8.0.35.4) was built from (the build machine's
-series-035.4: 0001-0033 and QVHCI_MAJOR), byte for byte in the diffs; only the patch descriptions and six code comments were edited for publication (author line,
-lab references removed).
+This is the series the drop 2 kernel (bsd.xen, package qubes-vm-kernel-xen-8.0.35.11) was built from (36 patches,
+0001-0033 and 0036-0038, and QVHCI_MAJOR), byte for byte in the code lines; only the patch headers and descriptions
+and some code comments were edited for publication (author line, lab references removed). There is no 0034 or 0035:
+they were test versions that 0037 replaces.
 
 ## Base
 
@@ -53,8 +54,8 @@ lab references removed).
 
        for p in 00*.patch; do patch -p1 < $p; done
 
-   0001-0030 are in git format, 0031-0033 are plain diffs with a mail header added; `patch -p1` takes
-   all of them.
+   0001-0030 and 0038 are in git format, 0031-0033, 0036 and 0037 are plain diffs with a mail header added;
+   `patch -p1` takes all of them.
 
 `openbsd/kernel/build-kern.sh` does all three steps (it reads the errata from a directory of `.patch.sig`
 files) and builds GENERIC.MP as `bsd.xen`. `QVHCI_MAJOR` holds the character-device major the qvhci(4)
@@ -67,7 +68,7 @@ patch (0031) takes: 104, the last cdevsw slot after this series; the kernel pack
 |---|---|
 | 0001-0008 | Boot as a Xen PVH guest (TSC and LAPIC rates, MADT without I/O APIC, no RTC, no display, grant table after OVMF, PV console, power-off) |
 | 0009-0015 | xendev: /dev/xen/evtchn, xenstore and gntdev for the Qubes userland (vchan, qubesdb, qrexec) |
-| 0016-0018 | xnb(4), a Xen netback for an OpenBSD netvm, and an xnf(4) fix (the netvm role is not part of drop 1, but the code is in the kernel) |
+| 0016-0018 | xnb(4), a Xen netback for an OpenBSD netvm, and an xnf(4) fix (the netvm role is not part of drop 2, but the code is in the kernel) |
 | 0019 | System clock from the Xen wall clock |
 | 0020 | xendev event ring: coalesce a port already waiting |
 | 0021-0023 | xbf(4) detach: close handshake, abort a half-finished attach, keep the ring when the backend still holds it |
@@ -77,5 +78,8 @@ patch (0031) takes: 104, the last cdevsw slot after this series; the kernel pack
 | 0030 | xnf(4): full barrier before the notify check, and a watchdog that recovers |
 | 0031 | qvhci(4): USB proxy host controller for qvm-usb |
 | 0032-0033 | xengnt grant caps for large GUI windows |
+| 0036 | xbf(4): discard (WRITE SAME(16) with UNMAP as a blkif discard), so freed blocks go back to dom0's thin pool |
+| 0037 | xbf(4) detach: never revoke a grant the backend still holds (security review finding 1) |
+| 0038 | Proxy ARP: answer with the requesting interface's own entry (netvm role) |
 
-Built: 2026-12-13 on OpenBSD 8.0 amd64, GENERIC.MP; bsd.xen sha256 3ae4605e200fe126a8b30376ba036c22eb1ec7bbe524a669cf9f4fab9259190b.
+Built: 2026-12-14 on OpenBSD 8.0 amd64, GENERIC.MP; bsd.xen sha256 4b9954b4f99430db7aa21add590176f9c6abfe872fc8a9702709051268048633.

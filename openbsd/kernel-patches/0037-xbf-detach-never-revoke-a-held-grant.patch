@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:40:00 -0800
+Subject: [PATCH 37/38] xbf: on detach, never revoke a grant the backend still
+ holds
+
+Upstream-Status: Pending [lab]
+
+A forced removal while the backend waits on a stuck disk (xl block-detach
+--force, or qvm-block detach while dom0's device is suspended) panicked in
+xen_grant_table_remove: "grant table reference N is held by domain D" from
+xbf_stop -> xen_bus_dmamap_unload (a test-machine diagnosis on 035.6; on HVM the same
+panic sits in ddb on the VGA console and looks like a silent spin).  The
+backend had reported Closed, so the old code took the full-free path, but
+blkback still held the grants of the in-flight request and the ring.
+
+Now every detach revokes grants only with xen_bus_dmamap_tryunload (new,
+built on xen_grant_table_tryremove), which never spins or panics:
+- a command whose grants are revoked is failed (XS_SELTIMEOUT);
+- a held bounce buffer is kept for good (our own pages, never reused);
+- a command whose own data pages are held stays queued (they belong to the
+  caller): the detach returns EBUSY at once, so the xenstore watch task is
+  not blocked, the device stays attached but inert, and a 1 s timeout
+  retries and finishes the detach on systq once the backend lets go;
+- the ring and command maps are freed only if the ring grants revoke,
+  else kept for good.
+One console line when a detach is deferred, one when it finishes, one if
+pages are kept.  Replaces the earlier patches 0034 and 0035 (8.0.35.5/.6),
+written on 8.0.35.7 (035.4 + 0036).
+
+Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
+AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
+---
+--- a/sys/dev/pv/xbf.c	Mon Dec 14 02:31:16 2026
++++ b/sys/dev/pv/xbf.c	Mon Dec 14 02:34:07 2026
+@@ -23,6 +23,7 @@
+ #include <sys/device.h>
+ #include <sys/malloc.h>
+ #include <sys/task.h>
++#include <sys/timeout.h>
+ 
+ #include <machine/bus.h>
+ 
+@@ -182,6 +183,14 @@
+ 	struct task		 sc_betask;
+ 	int			 sc_bewatch;
+ 	int			 sc_beclosed;	/* backend seen Closed (t14) */
++	/* Detach while the backend holds grants (0037) */
++	struct timeout		 sc_keep_to;
++	struct task		 sc_keep_task;
++	int			 sc_keep_left;	/* commands still held */
++	int			 sc_keep_ticks;
++	int			 sc_kept;	/* detach deferred */
++	int			 sc_stopped;	/* xbf_stop ran */
++	int			 sc_leaked;	/* bounce buffers kept */
+ 
+ 	int			 sc_caps;
+ #define  XBF_CAP_BARRIER	  0x0001
+@@ -262,9 +271,10 @@
+ int	xbf_ring_create(struct xbf_softc *);
+ void	xbf_ring_destroy(struct xbf_softc *);
+ void	xbf_init_abort(struct xbf_softc *);
+-void	xbf_stop(struct xbf_softc *);
+-void	xbf_stop_keep(struct xbf_softc *);
+-int	xbf_backend_closed(struct xbf_softc *);
++int	xbf_stop(struct xbf_softc *);
++int	xbf_ring_release(struct xbf_softc *);
++void	xbf_keep_tick(void *);
++void	xbf_keep_detach(void *);
+ void	xbf_backend_changed(void *);
+ 
+ int	xbf_alloc_ccbs(struct xbf_softc *);
+@@ -293,6 +303,8 @@
+ 	sc->sc_parent = parent;
+ 	sc->sc_dmat = xa->xa_dmat;
+ 	sc->sc_domid = xa->xa_domid;
++	timeout_set_proc(&sc->sc_keep_to, xbf_keep_tick, sc);
++	task_set(&sc->sc_keep_task, xbf_keep_detach, sc);
+ 
+ 	memcpy(sc->sc_node, xa->xa_node, XEN_MAX_NODE_LEN);
+ 	memcpy(sc->sc_backend, xa->xa_backend, XEN_MAX_BACKEND_LEN);
+@@ -345,6 +357,13 @@
+ 	struct xbf_softc *sc = (struct xbf_softc *)self;
+ 	int ostate = sc->sc_state;
+ 
++	/* Second pass, from xbf_keep_detach: nothing is held any more. */
++	if (sc->sc_kept) {
++		if (sc->sc_keep_left > 0)
++			return (EBUSY);
++		goto release;
++	}
++
+ 	if (sc->sc_bewatch) {
+ 		xs_unwatch(sc->sc_parent, &sc->sc_betask);
+ 		sc->sc_bewatch = 0;
+@@ -357,12 +376,39 @@
+ 
+ 	if (ostate == XBF_CONNECTED || ostate == XBF_CLOSING) {
+ 		xen_intr_disestablish(sc->sc_xih);
+-		if (sc->sc_beclosed || xbf_backend_closed(sc))
+-			xbf_stop(sc);
+-		else
+-			xbf_stop_keep(sc);
++		sc->sc_stopped = 1;
++		sc->sc_keep_left = xbf_stop(sc);
++		if (sc->sc_keep_left > 0 && (flags & DETACH_FORCE)) {
++			/* A forced detach can't fail: wait, never spin. */
++			while ((sc->sc_keep_left = xbf_stop(sc)) > 0)
++				tsleep_nsec(&sc->sc_keep_left, PRIBIO, "xbfkeep",
++				    SEC_TO_NSEC(1));
++		} else if (sc->sc_keep_left > 0) {
++			/*
++			 * The backend still holds the data pages of some
++			 * commands.  Don't wait here: this runs in the
++			 * xenstore watch task every other watch needs.  Stay
++			 * attached but inert; xbf_keep_tick retries once a
++			 * second and finishes the detach when it lets go.
++			 */
++			sc->sc_kept = 1;
++			sc->sc_keep_ticks = 0;
++			printf("%s: backend still holds %d commands, "
++			    "detach deferred until it lets go\n",
++			    sc->sc_dev.dv_xname, sc->sc_keep_left);
++			timeout_add_sec(&sc->sc_keep_to, 1);
++			return (EBUSY);
++		}
+ 	}
+ 
++ release:
++	timeout_del_barrier(&sc->sc_keep_to);
++	if (sc->sc_stopped && (xbf_ring_release(sc) || sc->sc_leaked))
++		printf("%s: backend still holds %s%s%d bounce buffers; "
++		    "kept for good\n", sc->sc_dev.dv_xname,
++		    sc->sc_xr != NULL ? "the ring" : "",
++		    sc->sc_xr != NULL ? " and " : "", sc->sc_leaked);
++
+ 	if (sc->sc_scsibus)
+ 		return (config_detach(sc->sc_scsibus, flags | DETACH_FORCE));
+ 
+@@ -443,6 +489,10 @@
+ 			xbf_scsi_done(xs, XS_NOERROR);
+ 			return;
+ 		}
++		if (sc->sc_state != XBF_CONNECTED) {
++			xbf_scsi_done(xs, XS_SELTIMEOUT);
++			return;
++		}
+ 		break;
+ 	case INQUIRY:
+ 		xbf_scsi_inq(xs);
+@@ -1327,66 +1377,103 @@
+ }
+ 
+ /*
+- * Detach while the backend may still hold our grants: it was never seen
+- * Closed (the toolstack removed the device by force, or the backend is gone).
+- * Fail the commands still queued, but unload nothing and keep the ring and
+- * the command maps: freeing a grant dom0 still holds panics in
+- * xen_grant_table_remove (t14).  A few pages leak per such detach.  A failed
+- * command's data pages may still be written if the backend finishes it late;
+- * at an early detach there is normally none in flight.
++ * Stop the device for a detach (0037).  The backend may still hold grants
++ * on the ring or on queued commands, even when it reports Closed: a forced
++ * removal while it waits on a stuck disk (t14c).  Revoking such a grant with
++ * xen_grant_table_remove spins, then panics.  So every grant is revoked with
++ * xen_bus_dmamap_tryunload, which never spins or panics:
++ *  - a command whose grants are all revoked is failed (XS_SELTIMEOUT);
++ *  - a bounce buffer still held is kept for good (its pages are ours: never
++ *    freed or reused) and its command is failed;
++ *  - a command whose own data pages are still held stays queued: those
++ *    pages belong to the caller and must not go back to it while the
++ *    backend may still read or write them.
++ * Returns the number of commands still held.  Safe to call again.
+  */
+-void
+-xbf_stop_keep(struct xbf_softc *sc)
++int
++xbf_stop(struct xbf_softc *sc)
+ {
++	struct xbf_ccb_queue cq;
+ 	struct xbf_ccb *ccb, *nccb;
+-	int n = 0;
++	struct xbf_dma_mem *bb;
++	bus_dmamap_t map;
++	int left = 0, s;
+ 
++	TAILQ_INIT(&cq);
++	s = splbio();
++	mtx_enter(&sc->sc_ccb_sqlck);
+ 	TAILQ_FOREACH_SAFE(ccb, &sc->sc_ccb_sq, ccb_link, nccb) {
++		bb = &ccb->ccb_bbuf;
++		map = bb->dma_size > 0 ? bb->dma_map : ccb->ccb_dmap;
++		if (map->dm_nsegs > 0)
++			bus_dmamap_sync(sc->sc_dmat, map, 0, map->dm_mapsize,
++			    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
++		if (xen_bus_dmamap_tryunload(sc->sc_dmat, map) != 0) {
++			if (bb->dma_size == 0) {
++				left++;
++				continue;
++			}
++			/* still held: the bounce pages are never reused */
++			memset(bb, 0, sizeof(*bb));
++			sc->sc_leaked++;
++		}
+ 		TAILQ_REMOVE(&sc->sc_ccb_sq, ccb, ccb_link);
++		TAILQ_INSERT_TAIL(&cq, ccb, ccb_link);
++	}
++	mtx_leave(&sc->sc_ccb_sqlck);
++
++	while ((ccb = TAILQ_FIRST(&cq)) != NULL) {
++		TAILQ_REMOVE(&cq, ccb, ccb_link);
++		xbf_reclaim_cmd(ccb->ccb_xfer);
+ 		xbf_scsi_done(ccb->ccb_xfer, XS_SELTIMEOUT);
+-		n++;
+ 	}
+-	printf("%s: backend did not close, keeping the ring "
+-	    "(%d commands failed)\n", sc->sc_dev.dv_xname, n);
++	splx(s);
++
++	return (left);
+ }
+ 
++/*
++ * Free the ring and the command maps once no command is held.  If the
++ * backend still holds a ring grant, keep them for good (a few pages) and
++ * return 1.
++ */
+ int
+-xbf_backend_closed(struct xbf_softc *sc)
++xbf_ring_release(struct xbf_softc *sc)
+ {
+-	char state[16];
+-
+-	if (xs_getprop(sc->sc_parent, sc->sc_backend, "state", state,
+-	    sizeof(state)))
++	if (sc->sc_xr == NULL)
+ 		return (0);
+-	return (strcmp(state, XEN_STATE_CLOSED) == 0);
++	if (xen_bus_dmamap_tryunload(sc->sc_dmat, sc->sc_xr_dma.dma_map) != 0)
++		return (1);
++	xbf_ring_destroy(sc);
++	return (0);
+ }
+ 
+ void
+-xbf_stop(struct xbf_softc *sc)
++xbf_keep_tick(void *arg)
+ {
+-	struct xbf_ccb *ccb, *nccb;
+-	bus_dmamap_t map;
++	struct xbf_softc *sc = arg;
+ 
+-	bus_dmamap_sync(sc->sc_dmat, sc->sc_xr_dma.dma_map, 0,
+-	    sc->sc_xr_dma.dma_map->dm_mapsize, BUS_DMASYNC_POSTREAD |
+-	    BUS_DMASYNC_POSTWRITE);
+-
+-	TAILQ_FOREACH_SAFE(ccb, &sc->sc_ccb_sq, ccb_link, nccb) {
+-		TAILQ_REMOVE(&sc->sc_ccb_sq, ccb, ccb_link);
+-
+-		if (ccb->ccb_bbuf.dma_size > 0)
+-			map = ccb->ccb_bbuf.dma_map;
+-		else
+-			map = ccb->ccb_dmap;
+-		bus_dmamap_sync(sc->sc_dmat, map, 0, map->dm_mapsize,
+-		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+-		bus_dmamap_unload(sc->sc_dmat, map);
+-
+-		xbf_reclaim_cmd(ccb->ccb_xfer);
+-		xbf_scsi_done(ccb->ccb_xfer, XS_SELTIMEOUT);
++	sc->sc_keep_left = xbf_stop(sc);
++	if (sc->sc_keep_left == 0) {
++		printf("%s: backend let go, finishing the detach\n",
++		    sc->sc_dev.dv_xname);
++		task_add(systq, &sc->sc_keep_task);
++		return;
+ 	}
++	if (++sc->sc_keep_ticks % 300 == 0)
++		printf("%s: backend still holds %d commands\n",
++		    sc->sc_dev.dv_xname, sc->sc_keep_left);
++	timeout_add_sec(&sc->sc_keep_to, 1);
++}
+ 
+-	xbf_ring_destroy(sc);
++/* The deferred detach, on systq once nothing is held. */
++void
++xbf_keep_detach(void *arg)
++{
++	struct xbf_softc *sc = arg;
++
++	if (config_detach(&sc->sc_dev, 0))
++		printf("%s: deferred detach failed\n", sc->sc_dev.dv_xname);
+ }
+ 
+ int
+--- a/sys/dev/pv/xen.c	Mon Dec 14 02:31:16 2026
++++ b/sys/dev/pv/xen.c	Mon Dec 14 02:34:12 2026
+@@ -1404,6 +1404,36 @@
+ 	bus_dmamap_unload(sc->sc_dmat, map);
+ }
+ 
++/*
++ * Like xen_bus_dmamap_unload(), but never spins or panics on a grant the
++ * remote domain still holds: every grant of the map that can be revoked is
++ * revoked (xen_grant_table_tryremove), and the map is unloaded only once all
++ * of them are gone.  Returns EBUSY while any grant is still held; the caller
++ * must then keep the pages and may call again later.
++ */
++int
++xen_bus_dmamap_tryunload(bus_dma_tag_t t, bus_dmamap_t map)
++{
++	struct xen_softc *sc = t->_cookie;
++	struct xen_gntmap *gm = map->_dm_cookie;
++	int i, busy = 0;
++
++	for (i = 0; i < map->dm_nsegs; i++) {
++		if (gm[i].gm_paddr == 0)
++			continue;
++		if (xen_grant_table_tryremove(sc, gm[i].gm_ref) != 0) {
++			busy = 1;
++			continue;
++		}
++		map->dm_segs[i].ds_addr = gm[i].gm_paddr;
++		gm[i].gm_paddr = 0;
++	}
++	if (busy)
++		return (EBUSY);
++	bus_dmamap_unload(sc->sc_dmat, map);
++	return (0);
++}
++
+ void
+ xen_bus_dmamap_sync(bus_dma_tag_t t, bus_dmamap_t map, bus_addr_t addr,
+     bus_size_t size, int op)
+--- a/sys/dev/pv/xenvar.h	Mon Dec 14 02:31:16 2026
++++ b/sys/dev/pv/xenvar.h	Mon Dec 14 02:34:07 2026
+@@ -144,6 +144,7 @@
+ void	xen_grant_table_enter(struct xen_softc *, grant_ref_t, paddr_t,
+ 	    int, int);
+ int	xen_grant_table_tryremove(struct xen_softc *, grant_ref_t);
++int	xen_bus_dmamap_tryunload(bus_dma_tag_t, bus_dmamap_t);
+ 
+ /* xengnt.c: map one page granted by another domain into the kernel. */
+ struct xengnt_obj;

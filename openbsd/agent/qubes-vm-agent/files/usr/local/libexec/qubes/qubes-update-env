@@ -1,4 +1,4 @@
-# qubes-update-env: sourced by the OpenBSD update scripts (LAB, 2026-12-11). When the updates forwarder listens
+# qubes-update-env: sourced by the OpenBSD update scripts (2026-12-11). When the updates forwarder listens
 # on 127.0.0.1:8082 (inetd from rc.local in a TemplateVM, /etc/inetd.conf.qubes-updates), syspatch and pkg_add
 # go through it: both fetch with ftp(1), which reads http_proxy for http and https URLs (https via CONNECT).
 QUBES_UPDATES_PROXY=

@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes.InstallUpdatesGUI for BSD templates (LAB, 2026-12-11). Upstream (v4.3.48) opens an xterm with the
+# qubes.InstallUpdatesGUI for BSD templates (2026-12-11). Upstream (v4.3.48) opens an xterm with the
 # distribution's update command, then starts qubes-update-check. The BSD templates have no GUI agent, so the
 # update runs here without a window: its output goes back to the caller, the log stays in
 # /var/log/qubes/qubes-update/update-agent.log, and dom0 is told the new state (qubes.NotifyUpdates) by

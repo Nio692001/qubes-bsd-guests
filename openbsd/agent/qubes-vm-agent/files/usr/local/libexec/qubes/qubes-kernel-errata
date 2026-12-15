@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes-kernel-errata (LAB, 2026-12-11; OpenBSD kernel update path): our OpenBSD qubes boot /bsd.xen (our kernel,
+# qubes-kernel-errata (2026-12-11; OpenBSD kernel update path): our OpenBSD qubes boot /bsd.xen (our kernel,
 # built from the signed sources plus our Xen series), while syspatch installs kernel errata into /bsd. So a kernel
 # erratum applied by syspatch does NOT reach the running kernel. This tool keeps that visible:
 #   qubes-kernel-errata snapshot      before syspatch: remember /bsd (and /bsd.mp, /bsd.sp) and syspatch -l

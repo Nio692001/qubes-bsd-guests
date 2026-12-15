@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes-late-setup (LAB, 2026-12-11; 0.1.6): run once per install or update by pkg_add (@exec). The package's
+# qubes-late-setup (2026-12-11; 0.1.6): run once per install or update by pkg_add (@exec). The package's
 # defaults for the services that need qubesdb, which rc.d qubes_late starts after qubesdb (see that script):
 #  1. 0.1.1-0.1.5 had qubes_audio (and images qubes_update_check) in pkg_scripts, which /etc/rc starts before
 #     rc.local starts qubesdb: each one found there is taken out of pkg_scripts and into qubes_late's list.

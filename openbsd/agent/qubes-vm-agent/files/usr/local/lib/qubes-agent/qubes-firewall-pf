@@ -1,5 +1,5 @@
 #!/usr/local/bin/python3
-"""qubes-firewall for an OpenBSD netvm (lab, project 19). The FreeBSD port's pf backend (project 18,
+"""qubes-firewall for an OpenBSD netvm. The FreeBSD port's pf backend (project 18,
 stage 4 step 3) with only the paths changed: pf's rule syntax used here is the same on both.
 
 Runs upstream's qubesagent/firewall.py (qubes-core-agent-linux release4.3, e1cf5585, unmodified): its
@@ -10,6 +10,15 @@ qubes-netvm-setup loads; its rules are quick, first match wins, as in upstream's
 
 Started (and restarted if it dies) by qubes-xnb-net v3 when this qube is a netvm, unless the Qubes
 service qubes-firewall is explicitly off.
+
+v2 (branch net/ipv6, 2026-12-11): IPv6 clients. With the Qubes feature ipv6 a client has an IPv4 and
+an IPv6 address, and qubesd writes its rules under each (a dst4 rule only under the IPv4 one, a dst6 rule
+only under the IPv6 one). Rules under an IPv6 address go into their own anchor as inet6: icmp becomes icmp6,
+dst6 is the destination, dsthost is resolved for IPv6, drop answers with icmp6 admin-unr (upstream's
+nft "reject with icmpv6 type admin-prohibited"), dns uses the IPv6 nameservers in this netvm's resolv.conf
+(upstream's dns_addresses(6); with none, a dns rule under an IPv6 address matches nothing, as upstream). Before v2 the rules under an
+IPv6 address were skipped, so with the agent running an IPv6 client got nothing forwarded (fail closed,
+but no IPv6). Same change as the 2026-11-22 bench v2 (736615fa, never committed), written again here.
 """
 import ipaddress
 import signal
@@ -61,37 +70,44 @@ class PfWorker(FirewallWorker):
 
     def prepare_rules(self, source, rules):
         """Translate upstream's rule list (as read_rules returns it, policy last) into pf rules."""
+        v6 = self.is_ip6(source)
+        fam, icmp, net = ('inet6', 'icmp6', ipaddress.IPv6Network) if v6 else ('inet', 'icmp', ipaddress.IPv4Network)
+        host = '/128' if v6 else '/32'
         # Traffic to the netvm itself is not subject to qubes-firewall (upstream filters only forwarded
         # traffic): ICMP to the netvm passes, anything else to it is refused, as without a firewall.
-        lines = ['pass in quick on {} inet proto icmp from {} to self'.format(VIF, source),
+        lines = ['pass in quick on {} {} proto {} from {} to self'.format(VIF, fam, icmp, source),
                  'block return in quick on {} from {} to self'.format(VIF, source)]
         ret_dns = {}
-        dns = list(self.dns_addresses(4))
+        dns = list(self.dns_addresses(6 if v6 else 4))
         for rule in rules:
             unsupported = set(rule.keys()).difference(set(self.supported_rule_opts))
             if unsupported:
                 raise RuleParseError('Unsupported rule option(s): {!s}'.format(unsupported))
-            if 'dst6' in rule:
+            if 'dst6' in rule and not v6:
                 raise RuleParseError('dst6 rule found for IPv4 address')
+            if 'dst4' in rule and v6:
+                raise RuleParseError('dst4 rule found for IPv6 address')
             if rule['action'] == 'accept':
-                head = 'pass in quick on {} inet'.format(VIF)
+                head = 'pass in quick on {} {}'.format(VIF, fam)
             elif rule['action'] == 'drop':
-                # upstream: reject with icmp type admin-prohibited
-                head = 'block return-icmp (filter-prohib) in quick on {} inet'.format(VIF)
+                # upstream: reject with icmp type admin-prohibited (icmpv6: admin-prohibited = code 1, admin-unr)
+                head = ('block return-icmp6 (admin-unr) in quick on {} inet6' if v6 else
+                        'block return-icmp (filter-prohib) in quick on {} inet').format(VIF)
             else:
                 raise RuleParseError('Invalid rule action {}'.format(rule['action']))
             proto = rule.get('proto')
             if proto is not None and proto not in ('tcp', 'udp', 'icmp'):
                 raise RuleParseError('Invalid proto {}'.format(proto))
             dst = None
-            if 'dst4' in rule:
+            dkey = 'dst6' if v6 else 'dst4'
+            if dkey in rule:
                 try:
-                    dst = {str(ipaddress.IPv4Network(rule['dst4'], strict=False))}
+                    dst = {str(net(rule[dkey], strict=False))}
                 except ValueError as e:
-                    raise RuleParseError('Invalid dst4 {}: {}'.format(rule['dst4'], e))
+                    raise RuleParseError('Invalid {} {}: {}'.format(dkey, rule[dkey], e))
             elif 'dsthost' in rule:
-                addrinfo = self.resolve_dns(rule['dsthost'], 4)
-                dst = set(item[4][0] + '/32' for item in addrinfo)
+                addrinfo = self.resolve_dns(rule['dsthost'], 6 if v6 else 4)
+                dst = set(item[4][0] + host for item in addrinfo)
                 ret_dns[rule['dsthost']] = dst
             dstports = rule.get('dstports')
             if dstports is not None:
@@ -105,10 +121,10 @@ class PfWorker(FirewallWorker):
                     continue
                 dstports = '53'
                 # upstream: daddr in the set of this netvm's resolvers (and in dst, if one is given)
-                dnsnets = set(d + '/32' for d in dns)
+                dnsnets = set(d + host for d in dns)
                 if dst is not None:
                     dnsnets = set(d for d in dnsnets
-                                  if any(ipaddress.IPv4Network(d).subnet_of(ipaddress.IPv4Network(n)) for n in dst))
+                                  if any(net(d).subnet_of(net(n)) for n in dst))
                 dst = dnsnets
                 if not dst:
                     continue  # upstream: an empty set matches nothing
@@ -121,6 +137,8 @@ class PfWorker(FirewallWorker):
                 proto = 'icmp'
             if dstports is not None and proto == 'icmp':
                 raise RuleParseError('dstports given for icmp')
+            if proto == 'icmp':
+                proto = icmp  # upstream maps icmp to icmpv6 for IPv6 rules
             line = head
             if dstports is not None:
                 line += ' proto ' + (proto or '{ tcp udp }')
@@ -130,13 +148,11 @@ class PfWorker(FirewallWorker):
             if dstports is not None:
                 line += ' port ' + dstports
             if icmptype is not None:
-                line += ' icmp-type ' + icmptype
+                line += (' icmp6-type ' if v6 else ' icmp-type ') + icmptype
             lines.append(line)
         return '\n'.join(lines) + '\n', ret_dns
 
     def apply_rules(self, source, rules):
-        if self.is_ip6(source):
-            return  # IPv6 from clients is blocked in the netvm (qubes-netvm-setup); not ported yet
         text, dns = self.prepare_rules(source, rules)
         self.pfctl('-a', self.anchor_for_addr(source), '-f', '-', rules=text)
         # Upstream drops the client's existing connections that the new rules block (conntrack).

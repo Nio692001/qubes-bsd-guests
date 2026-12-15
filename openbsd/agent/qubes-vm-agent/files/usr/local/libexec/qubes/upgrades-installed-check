@@ -1,5 +1,5 @@
 #!/bin/sh
-# upgrades-installed-check for OpenBSD qubes (LAB, 2026-12-11); same contract as upstream v4.3.48
+# upgrades-installed-check for OpenBSD qubes (2026-12-11); same contract as upstream v4.3.48
 # package-managers/upgrades-installed-check: prints 'true' if all updates are installed, 'false' if some are
 # pending, nothing if it can't tell (the exit code is then the failing tool's). 'skip-refresh' is accepted and
 # changes nothing (syspatch and pkg_add read the mirror each time).

@@ -1,6 +1,6 @@
 #!/bin/sh
-# qubes-time-cron add|remove (LAB, 2026-12-12; qubes-vm-agent 0.1.6.6, r12 clock): root's crontab line that pulls
-# dom0's clock every 6 h (as the Linux timer; the BSD fixes thread's line, proved on a test qube):
+# qubes-time-cron add|remove (2026-12-12; qubes-vm-agent 0.1.6.6, r12 clock): root's crontab line that pulls
+# dom0's clock every 6 h (as the Linux timer; the line proved in an OpenBSD test qube):
 #   17 */6 * * * /usr/local/sbin/qubes-sync-time
 # add (the package's @exec): only when that exact line is missing; written with a marker comment above it, through
 # crontab(1) so cron reloads. The line itself stays exactly the one Salt's openbsd-qube.template checks

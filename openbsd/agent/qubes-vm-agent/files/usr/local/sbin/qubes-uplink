@@ -1,0 +1,93 @@
+#!/bin/sh
+# qubes-uplink v1 (branch net/nic, 2026-12-11): the sys-net part for OpenBSD. When this qube has no netvm
+# of its own (no /qubes-ip in qubesdb) its physical network cards, passed through by dom0, are the uplink, as
+# NetworkManager makes them in a Linux sys-net:
+#  - a card with a file /rw/config/qubes-uplink/hostname.<card> (kept per qube on its private disk; the owner
+#    writes it, e.g. a Wi-Fi "join <ssid> wpakey <key>" line followed by "inet autoconf" and "inet6 autoconf")
+#    gets that file as /etc/hostname.<card> (mode 600) and is started with netstart (wired); a Wi-Fi card's file is
+#    applied by wifi_from_conf below, the name and key only on stdin to qubes-wifi-key (v2, 2026-12-14);
+#  - a wired card without such a file gets DHCP (inet autoconf: dhcpleased) and IPv6 autoconf (slaacd), and
+#    resolvd writes /etc/resolv.conf from what they learn;
+#  - a Wi-Fi card without such a file is only brought up (a scan works; no network is joined, as a fresh
+#    Linux sys-net before the user picks a network).
+# qubes-xnb-net (v6.3+) then finds the uplink by the default route, NATs the clients out of it, redirects their
+# virtual DNS addresses to the resolvers in /etc/resolv.conf (v6.4), and starts itself again whenever the
+# uplink or those resolvers change. qubesdb not answering: nothing changed, exit 1 (the role can't be told).
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+QDB=${QDB:-/usr/local/bin/qubesdb-read}
+CONF=${QUBES_UPLINK_CONF:-/rw/config/qubes-uplink}
+q() { $QDB "$1" 2>/dev/null; }
+L() { logger -t qubes-uplink "$*"; }
+n=""
+for i in $(jot 15); do n=$(q /name) && [ -n "$n" ] && break; sleep 1; done
+[ -n "$n" ] || { L "qubesdb not answering: nothing changed"; exit 1; }
+[ -n "$(q /qubes-ip)" ] && { L "this qube has a netvm: not a sys-net, nothing to do"; exit 0; }
+cards=""
+for c in $(ifconfig -l); do
+	case $c in lo*|enc*|pflog*|pfsync*|xnb*|xnf*|vether*|bridge*|veb*|tpmr*|gif*|gre*|tun*|tap*|wg*|carp*|vlan*|trunk*|aggr*|mpe*|mpw*|mpip*|egre*|nvgre*|vxlan*|etherip*|pair*|svlan*|lo) continue ;; esac
+	ifconfig "$c" | grep -q "lladdr" || continue
+	cards="$cards $c"
+done
+[ -n "$cards" ] || { L "no network card passed through: no uplink"; exit 0; }
+# v2 (2026-12-14): a Wi-Fi card's hostname.<card> is NOT given to netstart (netstart evals "ifconfig <card> join <name>
+# wpakey <key>", so the key and name would be in ps at every boot) and is never copied to /etc (where the boot's own
+# netstart would do the same). The file is read here with ksh builtins only (read, pattern expansion; no external
+# command sees a line): the join/nwid name and the wpakey go on stdin to qubes-wifi-key (the stdin-only helper); every
+# other word is not secret and goes to ifconfig as it is (inet autoconf, inet6 autoconf, up, lladdr ...). "dhcp" is
+# inet autoconf, as in netstart; "!command" lines are not run. Without qubes-wifi-key: refused, logged, card left down.
+toks() {	# the words of $1 into the array T, honouring "double quotes", builtins only
+	set -A T; _s=$1; _n=0
+	while :; do
+		_s=${_s##+([[:space:]])}; [[ -z $_s ]] && break
+		if [[ $_s == \"* ]]; then _s=${_s#\"}; _t=${_s%%\"*}; _s=${_s#"$_t"}; _s=${_s#\"}
+		else _t=${_s%%[[:space:]]*}; _s=${_s#"$_t"}; fi
+		T[_n]=$_t; _n=$((_n + 1))
+	done
+}
+wifi_from_conf() {	# CARD FILE
+	_c=$1; _name=""; _key=""; set -A _rest
+	_k=/usr/local/sbin/qubes-wifi-key; [[ -n ${QUBES_WIFI_KEY:-} ]] && _k=$QUBES_WIFI_KEY
+	while IFS= read -r _l || [[ -n $_l ]]; do
+		_l=${_l%%#*}; [[ $_l == !* ]] && { L "$_c: '!' line in $2 not run"; continue; }
+		toks "$_l"; _i=0; _w=""
+		while [ $_i -lt ${#T[*]} ]; do
+			case ${T[_i]} in
+			join|nwid) _name=${T[_i+1]}; _i=$((_i + 2)) ;;
+			wpakey) _key=${T[_i+1]}; _i=$((_i + 2)) ;;
+			dhcp) _w="$_w inet autoconf"; _i=$((_i + 1)) ;;
+			*) _w="$_w ${T[_i]}"; _i=$((_i + 1)) ;;
+			esac
+		done
+		[[ -n ${_w# } ]] && _rest[${#_rest[*]}]=${_w# }
+	done < "$2"
+	set -A T
+	if [[ -n $_name ]]; then
+		[[ -x $_k ]] || { _name=""; _key=""; L "$_c: $2 names a network but $_k is missing: not joined (the key is never given to ifconfig)"; return 1; }
+		# net/uplink-privacy: a MAC of its own for this network and boot, the name on stdin
+		[[ -x /usr/local/sbin/qubes-wifi-mac ]] && print -r -- "$_name" | /usr/local/sbin/qubes-wifi-mac join "$_c" >/dev/null && L "$_c: stable MAC for its network set"
+		_o=$({ print -r -- "$_name"; print -r -- "$_key"; } | $_k "$_c" 2>&1); _r=$?
+		_name=""; _key=""
+		_o=$(print -r -- "$_o" | head -1)
+		[[ $_r = 0 ]] || { L "$_c: qubes-wifi-key failed (rc $_r): $_o"; return 1; }
+		L "$_c: $_o"
+	fi
+	for _w in "${_rest[@]}"; do ifconfig "$_c" $_w >/dev/null 2>&1 || L "$_c: ifconfig $_w failed"; done
+	ifconfig "$_c" up >/dev/null 2>&1
+	L "$_c: started from $2 (${#_rest[*]} plain lines; network name and key through qubes-wifi-key)"
+}
+for c in $cards; do
+	if [ -f "$CONF/hostname.$c" ] && ifconfig "$c" | grep -q "ieee80211"; then
+		wifi_from_conf "$c" "$CONF/hostname.$c"
+	elif [ -f "$CONF/hostname.$c" ]; then
+		install -m 600 -o root -g wheel "$CONF/hostname.$c" "/etc/hostname.$c" &&
+		    sh /etc/netstart "$c" && L "$c: started from $CONF/hostname.$c"
+	elif ifconfig "$c" | grep -q "ieee80211"; then
+		ifconfig "$c" up && L "$c: Wi-Fi, no $CONF/hostname.$c: brought up only, no network joined"
+		# not joined: a random MAC while it only scans (NetworkManager wifi.scan-rand-mac-address=yes)
+		[ -x /usr/local/sbin/qubes-wifi-mac ] && /usr/local/sbin/qubes-wifi-mac scan "$c" >/dev/null 2>&1
+	else
+		ifconfig "$c" inet autoconf inet6 autoconf up && L "$c: wired, DHCP and IPv6 autoconf"
+		[ -x /usr/local/sbin/qubes-ipv6-privacy ] && L "$(/usr/local/sbin/qubes-ipv6-privacy "$c" | tail -1)"
+	fi
+done
+exit 0

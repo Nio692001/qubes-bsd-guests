@@ -1,5 +1,5 @@
 #!/bin/sh
-# qubes-home-fill (LAB, 2026-12-12; qubes-vm-agent 0.1.6.5): a user's home missing from /rw/home is copied in from
+# qubes-home-fill (2026-12-12; qubes-vm-agent 0.1.6.5): a user's home missing from /rw/home is copied in from
 # /home.tmpl (the template's homes, where /home is a link to /rw/home: the layout of the BSD thread's templates and of
 # the GUI thread's gui10c). For a /rw made before that layout (its first format had no /home.tmpl to copy), so an app
 # qube's home is kept on its private disk. An existing /rw/home/<user> is never touched. Does nothing unless /rw is

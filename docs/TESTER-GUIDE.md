@@ -1,4 +1,4 @@
-# Tester guide: OpenBSD 8.0 template (drop 1)
+# Tester guide: OpenBSD 8.0 template (drop 2)
 
 Time needed: about 20 minutes. Download: about 650 MB (the template unpacks to a 6 GiB root volume).
 
@@ -55,35 +55,47 @@ Do each check on the OpenBSD qube and on a Linux qube of your own, and report an
 6. **Persistence:** a file in your home directory survives a restart; a file in `/etc` does not (it comes from the template).
 7. **Memory:** `qvm-prefs obsd-test maxmem` above `memory`; the qube's memory follows the balancer in the Qube Manager.
 8. **Time:** `date` in the qube matches dom0 within a few seconds.
-9. **Updates proxy:** in the template, `pkg_add -u` reaches the mirror through the updates proxy (the template itself has no netvm).
+9. **Updates proxy:** in the template, `pkg_add -u` from a login shell (`su -l`) reaches the mirror through the updates proxy (the template itself has no netvm).
+10. **Files as the normal user:** `qvm-copy` and `qvm-open-in-vm` work as `user` in an app qube (see "User-level calls" below).
 
 ## How updates work in this drop
 
-- **OpenBSD packages and errata** come from OpenBSD as usual: `syspatch` and `pkg_add -u` in the template.
+- **OpenBSD packages and errata** come from OpenBSD as usual: `syspatch` and `pkg_add -u` in the template. Run them from the
+  Qubes Update tool, or in the template's terminal from a login shell (`su -l`, then `pkg_add -u`): a login shell in the template
+  sets `http_proxy`/`https_proxy` to the Qubes updates proxy. Fixed in drop 2 for the standard updates proxy; if your template
+  updates through Whonix or a VPN qube, please tell us whether it works for you.
 - **The Qubes parts (agents, GUI agent, Xen kernel) and X** are updated only by a new template package:
   `qvm-template upgrade openbsd-8`. The template's own Qubes package repository is switched off.
 - Each new template package is announced in the [forum thread](https://forum.qubes-os.org/t/freebsd-openbsd-opnsense-and-redox-os-as-qubes-4-3-guests-near-parity-with-a-linux-qube-looking-for-testers/44607).
+
+## User-level calls (doas)
+
+In app qubes, the normal user's `qvm-copy`, `qvm-move`, `qvm-open-in-vm` and window icons go through `doas` with a fixed
+rule set (`/etc/doas.conf`, written at boot). From drop 2 this is on by default in app qubes with a GUI; templates and
+network qubes never get it. To switch it off for one qube, in dom0:
+
+    qvm-service obsd-test qubes-user-doas off
 
 ## Known issues
 
 - **HVM only.** PVH needs a different dom0 setup and is not part of this drop.
 - **Window icons:** windows get a generic icon. Per-application icons need a user-level helper that is switched off in this template.
-- **Terminal:** the session terminal is `xterm`; xfce4-terminal is not included.
+- **Terminal:** `xterm` is the terminal (open it from the menu or with `qvm-run`); xfce4-terminal is not included. From drop 2 no xterm opens by itself when the qube starts.
 - **USB:** the first `qvm-usb attach` to a new qube takes a few seconds longer (the device node is made then).
-- **Block devices:** see the first security finding below; attach disks from dom0 only.
 - **X and its libraries** are only updated with a new template package (they are OpenBSD's X sets, not packages).
 - **Network qubes:** using this template as `sys-net` or `sys-firewall` is not part of this drop.
+- **External monitor (fix included, not yet confirmed):** Firefox context menus could open shifted upward. GUI agent
+  0.1.0.12 refreshes the qube's screen layout after dom0 sends the monitor arrangement. If menus still shift, run `xrandr`
+  once in the qube after it starts and tell us, with your monitor arrangement and your dom0 desktop.
 
 ## Security review findings
 
 Two findings from the security review of the OpenBSD code apply to this project:
 
-1. **Block devices from other qubes (open in this drop).** When a disk that another qube provides is removed by
-   force from a running OpenBSD qube, the block driver can hand memory pages back to the kernel while that other
-   qube still has access to them. A misbehaving or compromised qube that provides the disk could then read or change
-   memory the OpenBSD qube reuses. Until the fix arrives, **don't attach block devices from qubes other than dom0
-   (for example a USB stick through a USB qube) to OpenBSD qubes.** Disks from dom0 are not affected. The fix comes
-   as a template update.
-2. **Firewall rules on network re-attach (not in this template).** In the network-qube code, re-attaching the uplink
-   could replace the firewall ruleset. That code is not used by this template; the fix comes with the network-qube
-   work in a later drop.
+1. **Block devices from other qubes (fixed in drop 2, kernel 8.0.35.11).** When a disk that another qube provided was
+   removed by force from a running OpenBSD qube, the block driver could hand memory pages back to the kernel while that
+   other qube still had access to them. The driver now keeps those pages until the other qube has let go of them. Drop 1
+   users: upgrade the template (`qvm-template upgrade openbsd-8`) and restart your OpenBSD qubes.
+2. **Firewall rules on network re-attach (fixed in the agent; network qubes still not supported).** In the network-qube
+   code, re-attaching the uplink could replace the firewall ruleset. Agent 0.1.6.20 leaves the network qube's ruleset
+   alone; client qubes load theirs in one step. Using this template as a network qube is still not part of this drop.

@@ -1,0 +1,329 @@
+#!/bin/sh
+# qubes-xnb-net v6.11 (header below from v6.2) (2026-11-24: qubesdb tools under /usr/local/bin; otherwise v6.1): an OpenBSD netvm for Qubes clients served by xnb(4). pf port of the netvm parts of
+# qubes-core-agent-linux (qubes-ipv4.nft, qubes-ipv6.nft, vif-route-qubes), as the FreeBSD port did:
+#  - forwarding on; NAT out of the uplink (if there is one), IPv4 and IPv6 (upstream masquerades both);
+#  - per client (xnbN): host routes to the client's addresses (the backend's "ip" key: an IPv4 address and,
+#    with the Qubes feature ipv6, an IPv6 one), group qubes_vif, anti-spoofing (only the client's own
+#    addresses on its vif). OpenBSD refuses the same IPv4 address on two interfaces, and a route through an
+#    interface needs an address on it, so each xnbN gets its own 169.254.x.y/32 (never used by clients: they
+#    send to the gateway's MAC fe:ff:ff:ff:ff:ff). Since v6 each xnbN also answers ARP for the gateway
+#    address (a proxy-ARP entry added by xnb-proxyarp), as upstream's proxy_arp on the vif: before v6 only
+#    clients that pin the gateway's MAC, as Qubes' Linux setup-ip does, had a network.
+#    IPv6: OpenBSD creates a neighbour entry only for an on-link address, and a client's /128 is
+#    not on-link on xnbN, so the client's route goes through its EUI-64 link-local address on xnbN (made from
+#    the backend's "mac" key), which has a permanent neighbour entry with the client's MAC: as upstream's
+#    "ip neighbour add ... nud permanent", no neighbour discovery on the vif;
+#  - nothing from clients to the netvm except ping; no new connections into clients; router advertisements
+#    and redirects from clients dropped (upstream's _icmpv6 chain);
+#  - Qubes firewall rules: with the qubes-firewall agent installed (upstream's firewall.py with the pf backend,
+#    /usr/local/lib/qubes-agent) and the Qubes service qubes-firewall not switched off, this script starts the
+#    agent, restarts it if it dies (flushing its rules first), and a client without rules loaded by the agent
+#    gets nothing forwarded. Without the agent (v2 behaviour, FAIL CLOSED): a client is forwarded only while
+#    its rules in qubesdb are Qubes' default (policy drop, 0000 action=accept). Checked every 2 s.
+# Fails closed (review of the FreeBSD port, findings 3 and 4, 2026-11-20): forwarding goes on only after pf has
+# loaded the ruleset and is enabled; if loading fails, pf blocks everything and forwarding stays off. From the
+# uplink only replies to this qube's own connections (pf state) and ICMP get in, as upstream's input chain.
+# v4 (security pass 1, finding 1, 2026-11-20): a tag gate. Inbound traffic is dropped on every interface except
+# the uplink and clients whose own anchor (qubes-vif/xnbN) is loaded: that anchor tags packets from the client's
+# address, so a new client interface gets nothing until this script has set it up, and spoofed sources never pass.
+# v5 (2026-11-22):
+#  - IPv6 for clients, when this netvm has /qubes-netvm-gateway6 (Qubes feature ipv6);
+#  - the blocking rules no longer depend on the qubes_vif group, which a new interface gets only on this
+#    script's next pass: they apply to every interface but the uplink, so a client that comes back on a reused
+#    xnbN before the next pass (and so inherits a stale tag rule) still can't reach the netvm. A client's anchor
+#    is also flushed as soon as its interface is gone, and every qubes-vif anchor at start;
+#  - the backend's "ip" key holds both addresses when ipv6 is on: v4 took the whole key as one address.
+# v6 (2026-11-22): ARP for the gateway on each xnbN (OpenBSD's arp(8) 'pub' puts
+#  the entry on the uplink, which holds the gateway address, so it never answers on an xnb).
+# v6.1 (review, 2026-11-23): finding 5, a client's addresses from the backend's "ip" key
+#  are used only if they look like one IPv4 and one IPv6 address (else the client is skipped and logged);
+#  finding 7, the ruleset header names this version, and a missing xnb-proxyarp is logged once at start.
+# v6.3 (branch net/ipv6, 2026-12-11):
+#  - a real uplink (this qube has no netvm: no /qubes-ip, e.g. sys-net with a passed-through card) takes the
+#    upstream network's router advertisements: inet6 autoconf on it, so slaacd configures its address and
+#    default route, as a Linux sys-net (NetworkManager, accept_ra=2) does. OpenBSD 8.0 needs no switch for
+#    that with forwarding on: neither slaacd nor the kernel's AUTOCONF6 path checks ip6 forwarding (read in
+#    the 8.0 source; nd6_rtr.c uses it only for the neighbour cache's router flag);
+#  - NAT66 goes out of the uplink's stable global address (not temporary, not deprecated), named in the
+#    rule, so a link-local or a rotating privacy address is never the source;
+#  - the uplink is watched: when its interface, IPv4 or stable IPv6 address changes (a DHCP lease or SLAAC
+#    address that comes after this script started, a new network), the script starts itself again, so NAT
+#    and the self table follow. Before, an uplink that got its address late was never NATed until a restart.
+# v6.4 (branch net/nic, 2026-12-11): the clients' virtual DNS addresses (/qubes-netvm-primary-dns,
+#  /qubes-netvm-secondary-dns, 10.139.1.1/2) are redirected to this netvm's own resolvers from /etc/resolv.conf
+#  (rdr-to, cycling through them as upstream's qubes-setup-dnat-to-ns does); with no usable resolver, client
+#  DNS to those addresses is blocked. The resolvers are part of the uplink watch, so a new DHCP lease's
+#  resolvers are taken up. Before v6.4 an OpenBSD netvm forwarded nothing for them (only a Linux netvm
+#  further up made client DNS work), so as sys-net its clients had no DNS.
+# v6.5 (branch net/obsd-nic-sysnet, 2026-12-11): the gateway (and gateway6) go on lo1 when no interface holds
+#  them (sys-net position), so clients reach their gateway; before, pings to it were forwarded out of the uplink.
+# v6.6 (branch net/dns-follow, 2026-12-13): a netvm behind another netvm keeps the virtual DNS addresses as its
+#  own resolvers. Its /etc/resolv.conf holds its netvm's 10.139.1.1/2 (the same addresses its clients ask), which v6.4
+#  dropped as "the clients' virtual ones", so no resolver was left and client DNS was blocked; a Linux netvm in the
+#  same place sends them on to its netvm (qubes-setup-dnat-to-ns). They are dropped only in the sys-net position.
+# v6.7 (branch net/dns-follow, 2026-12-13): after loading its rules (at boot and on every uplink/resolver change)
+#  it sends a running qubes-firewall agent SIGHUP, as upstream's qubes-setup-dnat-to-ns reloads qubes-firewall: rules
+#  with specialtarget=dns (the resolvers) and dsthost (resolved names) are made again. Before, after a new lease a client
+#  allowed only DNS kept the old resolvers in its anchor and its DNS to the new ones was dropped.
+# v6.7.1 (branch net/dns-follow, 2026-12-13): the watch loop looks at /etc/resolv.conf every 0.25 s between its
+#  2 s rounds, so new resolvers are taken up within about 0.5 s (bench dev-or-dnsf-2: t1 2.3 s, t2 4.0 s; Linux 0.6/0.4).
+# v6.8 (branch net/updates-proxy, 2026-12-13): with the Qubes service qubes-updates-proxy on, the watch loop keeps
+#  /usr/local/libexec/qubes/qubes-updates-proxy running (127.0.0.1:8082, behind qubes.UpdatesProxy), as upstream runs
+#  tinyproxy in sys-net: templates' updates go to sys-net by default policy.
+# v6.9 (branch net/ext-ip, 2026-12-13): writes /qubes-netvm-external-ip from the uplink, as upstream's
+#  30-qubes-external-ip NetworkManager dispatcher does (the BSD net qubes never published it).
+# v6.10 (Development, 2026-12-14, packaging's 0.1.6.15 gate v3.1: an OpenBSD up qube never answered its client net qube's
+#  ARP for the gateway): the proxy-ARP entry for the gateway on each xnbN is checked for a link address every round
+#  and made again when the ARP timer has aged it (xnb-proxyarp v2 makes it permanent and replaces a stale one), and a
+#  failed add is logged with its reason instead of silently retried. Clients with qubes-setup-network v8 pin the
+#  gateway themselves (qubes-gw-arp); this keeps v7 clients and other OSes answered, as Linux's proxy_arp on the vif.
+# v6.11 (Development, 2026-12-14, packaging's kern3510 gate): in the sys-net position the gateway is held on vether127
+#  instead of lo1, so proxy ARP for it works (see the gateway block below).
+# Exits after about a minute if this qube is not a netvm.
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+QDB=/usr/local/bin/qubesdb-read; QLS=/usr/local/bin/qubesdb-list
+q() { $QDB "$1" 2>/dev/null; }
+L() { logger -t qubes-xnb-net "$*"; }
+gw=""
+for i in $(jot 30); do gw=$(q /qubes-netvm-gateway) && [ -n "$gw" ] && break; sleep 2; done
+[ -n "$gw" ] || { L "no /qubes-netvm-gateway: not a netvm"; exit 0; }
+gw6=$(q /qubes-netvm-gateway6)
+sysctl -q net.inet.ip.forwarding=0; sysctl -q net.inet6.ip6.forwarding=0
+real=yes; [ -n "$(q /qubes-ip)" ] && real=no	# no netvm of our own: the uplink is a real network
+UPX=/usr/local/libexec/qubes/qubes-updates-proxy; FWD=/usr/local/lib/qubes-agent; PY=$(command -v python3 || ls /usr/local/bin/python3.* 2>/dev/null | head -1)
+# qubes-vm-agent 0.1.6.15: the package ships qubes-firewall-pf, but upstream's qubesagent/firewall.py it runs is the
+# image's: without it, stay on the v2 rules (fw=v2) instead of starting an agent that cannot import
+fw=v2; [ -f $FWD/qubes-firewall-pf ] && [ -f $FWD/qubesagent/firewall.py ] && [ -n "$PY" ] && [ "$(q /qubes-service/qubes-firewall)" != 0 ] && fw=agent
+up=$(route -n get -inet default 2>/dev/null | awk '/interface:/ { print $2 }')
+uplink() {	# prints "interface ipv4 ipv6" of the uplink (the IPv4 default route's interface)
+	u=$(route -n get -inet default 2>/dev/null | awk '/interface:/ { print $2 }')
+	[ -n "$u" ] || { echo "- - -"; return; }
+	echo "$u $(ifconfig "$u" | awk '$1 == "inet" { print $2; exit }') \
+	    $(ifconfig "$u" | awk '$1 == "inet6" && $2 !~ /^fe80/ && !/temporary|deprecated|tentative/ { print $2; exit }')" |
+	    awk '{ print $1, ($2 == "" ? "-" : $2), ($3 == "" ? "-" : $3) }'
+}
+resolvers() {	# this netvm's own IPv4 resolvers (not loopback, not the clients' virtual ones), "-" if none
+	r=$(awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ { print $2 }' /etc/resolv.conf 2>/dev/null)
+	# v6.6: behind a netvm (real=no) the virtual addresses are this qube's own upstream resolvers too: keep them
+	[ $real = yes ] && r=$(echo "$r" | grep -v -x -e "$(q /qubes-netvm-primary-dns)" -e "$(q /qubes-netvm-secondary-dns)")
+	r=$(echo $r)
+	echo ${r:--}
+}
+set -- $(uplink) $(resolvers); upsig="$*"
+real4=$(resolvers); [ "$real4" = - ] && real4=""
+vdns="$(q /qubes-netvm-primary-dns) $(q /qubes-netvm-secondary-dns)"
+upip=""; upip6=""
+if [ -n "$up" ]; then
+	[ "$2" = - ] || upip=$2
+	[ "$3" = - ] || upip6=$3
+	if [ $real = yes ] && ! ifconfig "$up" | grep -q AUTOCONF6; then
+		ifconfig "$up" inet6 autoconf && L "$up: real uplink, IPv6 autoconf on (slaacd takes its router advertisements)"
+	fi
+fi
+# clients: every interface but the uplink (and lo0, which pf skips), with or without the qubes_vif group
+if [ -n "$up" ]; then CL="! $up"; else CL="! lo0"; fi
+self6=""; [ -n "$gw6" ] && self6="$gw6 $upip6 fe80::/10"
+# v6.5: the clients' gateway (and gateway6) must be this qube's own address. A netvm behind another netvm has it on
+# xnf0 already (qubesd: gateway = the netvm's own visible_ip); in the sys-net position nothing holds it, so a client's
+# ping of its gateway was forwarded out of the uplink instead of answered. Upstream puts it on every vif; here lo1.
+# v6.11: the gateway goes on vether127, not lo1. OpenBSD answers proxy ARP (xnb-proxyarp, kernel 0038) by looking the
+# address up first: a loopback address's local route carries no link-layer entry, so arplookup gives up before it
+# reaches the xnb's proxy entry, and a client that does not pin the gateway got no answer in the sys-net position
+# (packaging's kern3510 gate; an OpenBSD build host with pair(4) + rdomains: gateway on lo 0/2, on a vether 2/2). An address
+# on a vether has a link-layer local route, so the proxy entries behind it are found. A gateway an earlier version
+# put on lo1 is moved.
+GWIF=vether127
+if ifconfig lo1 2>/dev/null | grep -q "inet $gw "; then
+	ifconfig lo1 inet "$gw" delete && L "gateway $gw taken off lo1 (v6.11 holds it on $GWIF)"
+fi
+if ! ifconfig | grep -q "inet $gw "; then
+	ifconfig $GWIF create > /dev/null 2>&1; ifconfig $GWIF up
+	ifconfig $GWIF inet "$gw" netmask 255.255.255.255 alias && L "gateway $gw on $GWIF (no interface holds it)"
+fi
+if [ -n "$gw6" ] && ! ifconfig | grep -q "inet6 $gw6 "; then
+	ifconfig lo1 create > /dev/null 2>&1; ifconfig lo1 inet6 "$gw6" prefixlen 128 alias && L "gateway6 $gw6 on lo1 (no interface holds it)"
+fi
+R=/var/run/qubes-pf.conf
+{
+	echo "# generated by qubes-xnb-net v6.11"
+	echo "set skip on lo"
+	echo "table <qubes_downstream> persist"
+	echo "table <qubes_self> const { $gw $upip 169.254.0.0/16 $self6 }"
+	if [ -n "$up" ]; then
+		echo "match out on $up inet from <qubes_downstream> nat-to ($up)"
+		[ -n "$gw6" ] && [ -n "$upip6" ] && echo "match out on $up inet6 from <qubes_downstream> nat-to $upip6"
+	fi
+	set -- $real4
+	for d in $vdns; do	# upstream qubes-setup-dnat-to-ns: the virtual DNS addresses go to the real resolvers
+		[ -n "$1" ] || break
+		echo "match in on $CL inet proto { udp tcp } to $d port 53 rdr-to $1"
+		shift; [ -n "$1" ] || set -- $real4
+	done
+	echo "pass"
+	if [ -n "$up" ]; then
+		echo "match in on $up tag QUBES_OK"
+		echo "block drop in on $up"
+		echo "pass in on $up inet proto icmp"
+		echo "pass in on $up inet6 proto icmp6"
+		echo "block drop in quick on $up from <qubes_downstream>"
+		echo "block drop out quick on $up to <qubes_downstream>"
+	fi
+	[ -n "$gw6" ] || echo "block drop quick on $CL inet6"
+	echo 'anchor "qubes-vif/*"'
+	echo "block drop in quick from any to any ! tagged QUBES_OK"
+	[ -n "$real4" ] || for d in $vdns; do echo "block drop in quick on $CL proto { udp tcp } to $d port 53"; done
+	echo "block drop in quick on $CL inet6 proto icmp6 icmp6-type { routeradv, redir }"
+	if [ $fw = agent ]; then
+		echo 'anchor "qubes-firewall/*"'
+		# a client whose rules the agent has not loaded (yet) gets nothing forwarded (upstream's forward chain)
+		echo "block return-icmp (filter-prohib) in quick on $CL inet from any to ! <qubes_self>"
+		echo "block return-icmp6 (admin-unr) in quick on $CL inet6 from any to ! <qubes_self>"
+	fi
+	echo "block drop in on $CL proto udp to port { 68, 546 }"
+	echo "block return in on $CL to <qubes_self>"
+	echo "pass in on $CL inet proto icmp to <qubes_self>"
+	echo "pass in on $CL inet6 proto icmp6 to <qubes_self>"
+	echo "block drop out on $CL"
+	echo "pass out on $CL from <qubes_self>"
+} > $R
+pfon() { pfctl -s info 2>/dev/null | grep -q "Status: Enabled" || pfctl -q -e; }
+# clear every client anchor of an earlier run before the new ruleset can use them
+for a in $(pfctl -a qubes-vif -sA 2>/dev/null); do pfctl -q -a "$a" -F rules; done
+if pfctl -q -f $R && pfon; then
+	sysctl -q net.inet.ip.forwarding=1
+	[ -n "$gw6" ] && sysctl -q net.inet6.ip6.forwarding=1
+	L "gateway $gw ${gw6}, uplink ${up:-none} ${upip} ${upip6}, dns ${vdns} -> ${real4:-none}, pf loaded, forwarding on, firewall $fw"
+	# v6.9: /qubes-netvm-external-ip, as upstream's NetworkManager dispatcher 30-qubes-external-ip writes it: the uplink's
+	# "inet A/PLEN" (and stable global "inet6 A/PLEN") lines, "" with no uplink; a new lease re-execs this script
+	ext=""
+	[ -n "$up" ] && ext=$(ifconfig "$up" 2>/dev/null | awk '
+	    $1 == "inet" { m = $4; sub(/^0x/, "", m); n = 0
+		for (i = 1; i <= length(m); i++) { d = index("0123456789abcdef", substr(tolower(m), i, 1)) - 1
+		    while (d > 0) { n += d % 2; d = int(d / 2) } }
+		printf "inet %s/%d\n", $2, n }
+	    $1 == "inet6" && $2 !~ /^fe80/ && !/temporary|deprecated|tentative|detached/ { a = $2; sub(/%.*/, "", a)
+		printf "inet6 %s/%s\n", a, $4 }')
+	if [ -x /usr/local/bin/qubesdb-write ]; then /usr/local/bin/qubesdb-write /qubes-netvm-external-ip "$ext" && L "external-ip [$(echo $ext)]"
+	else L "no qubesdb-write: /qubes-netvm-external-ip not written"; fi
+	# v6.7: a running firewall agent is told to reload (SIGHUP, as upstream's qubes-setup-dnat-to-ns does with
+	# try-reload-or-restart qubes-firewall), so specialtarget=dns and dsthost rules follow the new resolvers
+	if [ $fw = agent ] && pkill -HUP -f "$FWD/qubes-firewall-pf"; then L "qubes-firewall agent told to reload (resolvers/uplink now: ${real4:-none})"; fi
+else
+	printf 'set skip on lo\nblock drop all\n' | pfctl -q -f - && pfon
+	L "FAILED to load $R (pfctl -nf $R shows why): pf blocks everything, forwarding off"; exit 1
+fi
+fwdefault() {	# Qubes' default rules for a client: exactly policy=drop and 0000=action=accept
+	k=$($QLS "/qubes-firewall/$1/" 2>/dev/null | sed 's,.*/,,' | sort | tr '\n' ' ')
+	[ "$k" = "0000 policy " ] && [ "$(q /qubes-firewall/$1/policy)" = drop ] &&
+	    [ "$(q /qubes-firewall/$1/0000)" = action=accept ]
+}
+fwflush() { for a in $(pfctl -a qubes-firewall -sA 2>/dev/null); do pfctl -q -a "$a" -F rules; done; }
+ll6() {	# EUI-64 link-local address for a MAC, e.g. 00:16:3e:5e:6c:00 -> fe80::216:3eff:fe5e:6c00
+	echo "$1" | grep -Eqx '([0-9a-f]{2}:){5}[0-9a-f]{2}' || return 0
+	( IFS=:; set -- $1
+	  printf 'fe80::%x:%x:%x:%x\n' $(( ((16#$1 ^ 2) << 8) | 16#$2 )) $(( (16#$3 << 8) | 255 )) \
+	    $(( 65024 | 16#$4 )) $(( (16#$5 << 8) | 16#$6 )) )
+}
+PA=/usr/local/sbin/xnb-proxyarp
+[ -x $PA ] || { PA=; L "xnb-proxyarp not installed: no ARP answer for the gateway on xnb (clients that pin its MAC are fine)"; }
+PAF=/var/run/qubes-proxyarp	# v6.10: one marker per interface whose proxy-ARP add failed and was logged
+mkdir -p /var/run/qubes-vif /var/log/qubes $PAF; rm -f $PAF/*
+rm -f /var/run/qubes-vif/*	# reload every client's anchor with this version's rules
+while :; do
+	set -- $(uplink) $(resolvers)
+	if [ "$*" != "$upsig" ]; then
+		L "uplink changed ($upsig -> $*): starting again"
+		exec /bin/sh "$0"
+	fi
+	# v6.8: the updates proxy for templates (qubes.UpdatesProxy), with the Qubes service qubes-updates-proxy on, as
+	# upstream starts tinyproxy; restarted if it dies
+	if [ "$(q /qubes-service/qubes-updates-proxy)" = 1 ] && [ -x $UPX ] && ! pgrep -f "$UPX" > /dev/null; then
+		L "updates proxy not running: starting it (127.0.0.1:8082)"
+		("$PY" $UPX >> /var/log/qubes/qubes-updates-proxy.log 2>&1 < /dev/null &)
+	fi
+	if [ $fw = agent ] && ! pgrep -f "$FWD/qubes-firewall-pf" > /dev/null; then
+		fwflush; L "qubes-firewall agent not running: its rules flushed, starting it"
+		("$PY" $FWD/qubes-firewall-pf >> /var/log/qubes/qubes-firewall.log 2>&1 < /dev/null &)
+	fi
+	# a client that has gone: its anchor and addresses go with it
+	for f in /var/run/qubes-vif/*; do
+		[ -f "$f" ] || continue
+		ifn=${f##*/}
+		ifconfig "$ifn" > /dev/null 2>&1 && continue
+		pfctl -q -a "qubes-vif/$ifn" -F rules
+		for a in $(cut -d' ' -f1,2 "$f"); do pfctl -q -t qubes_downstream -T delete "$a" 2> /dev/null; done
+		rm -f "$f"; L "$ifn: gone, its anchor flushed"
+	done
+	dmesg | awk '/^xnb[0-9]+: connected to domain/ { sub(":", "", $1); sub(",", "", $7); d[$1] = $5 " " $7 }
+	    END { for (i in d) print i, d[i] }' |
+	while read ifn dom dev; do
+		ifconfig "$ifn" > /dev/null 2>&1 || continue
+		ips=$(hostctl "backend/vif/$dom/$dev/ip" 2>/dev/null)
+		ip=""; ip6=""
+		for a in $ips; do
+			case $a in
+			*:*) [ -n "$ip6" ] || ip6=$a ;;
+			*.*) [ -n "$ip" ] || ip=$a ;;
+			esac
+		done
+		[ -n "$ip" ] || continue
+		# finding 5: only a plain IPv4 and IPv6 address goes into routes and pf rules
+		echo "$ip" | grep -Eqx '([0-9]{1,3}[.]){3}[0-9]{1,3}' || { L "$ifn: backend ip key not an IPv4 address, client skipped"; continue; }
+		[ -z "$ip6" ] || echo "$ip6" | grep -Eqx '[0-9a-fA-F:]{2,39}' || { L "$ifn: backend ip key's IPv6 part not an address, its IPv6 blocked"; ip6=""; }
+		[ -n "$gw6" ] || ip6=""
+		u=${ifn#xnb}; la=169.254.$((u / 250)).$((u % 250 + 1))
+		if ! ifconfig "$ifn" | grep -q "inet $la "; then
+			ifconfig "$ifn" inet "$la" netmask 255.255.255.255 up && L "$ifn: $la for domain $dom vif $dev"
+		fi
+		ifconfig "$ifn" | grep -q "groups:.* qubes_vif" || ifconfig "$ifn" group qubes_vif
+		# v6.10: the entry must hold a link address ("(incomplete)" = aged by the ARP timer: made again), and a
+		# failed add is logged (once per interface until it works) with xnb-proxyarp's reason
+		if [ -n "$PA" ] && ! arp -an | awk -v g="$gw" -v i="$ifn" '$1 == g && $2 != "(incomplete)" && $3 == i && $NF ~ /p/ { f = 1 } END { exit !f }'; then
+			if o=$($PA add "$gw" "$ifn" 2>&1); then
+				rm -f "$PAF/$ifn"; L "$ifn: answers ARP for $gw ($o)"
+			elif [ ! -f "$PAF/$ifn" ]; then
+				touch "$PAF/$ifn"; L "$ifn: FAILED to answer ARP for $gw (clients that do not pin its MAC get no gateway): $o"
+			fi
+		fi
+		if ! route -n get -inet -host "$ip" 2>/dev/null | grep -q "interface: $ifn"; then
+			route -q delete -inet -host "$ip" > /dev/null 2>&1
+			route -q add -inet -host "$ip" -link -iface "$ifn" > /dev/null 2>&1 && L "$ip via $ifn"
+		fi
+		pfctl -q -t qubes_downstream -T add "$ip" 2> /dev/null
+		rules="match in on $ifn inet from $ip tag QUBES_OK
+block drop in quick on $ifn inet from ! $ip"
+		if [ -n "$ip6" ]; then
+			mac=$(hostctl "backend/vif/$dom/$dev/mac" 2>/dev/null)
+			ll=$(ll6 "$mac")
+			if [ -n "$ll" ]; then
+				ifconfig "$ifn" | grep -q "inet6 fe80:" || ifconfig "$ifn" inet6 eui64
+				ndp -an | grep -q "^$ll%$ifn .* $mac " || ndp -s "$ll%$ifn" "$mac" > /dev/null 2>&1
+				if ! route -n get -inet6 -host "$ip6" 2>/dev/null | grep -q "interface: $ifn"; then
+					route -q delete -inet6 -host "$ip6" > /dev/null 2>&1
+					route -q add -inet6 -host "$ip6" "$ll%$ifn" > /dev/null 2>&1 && L "$ip6 via $ifn ($ll)"
+				fi
+				pfctl -q -t qubes_downstream -T add "$ip6" 2> /dev/null
+				rules="$rules
+match in on $ifn inet6 from $ip6 tag QUBES_OK
+block drop in quick on $ifn inet6 from ! $ip6"
+			else
+				L "$ifn: no MAC for $ip6, its IPv6 blocked"; ip6=""
+			fi
+		fi
+		[ -n "$ip6" ] || rules="$rules
+block drop in quick on $ifn inet6"
+		if [ $fw = agent ]; then st=agent
+		elif fwdefault "$ip" && { [ -z "$ip6" ] || fwdefault "$ip6"; }; then st=default; else
+			st=blocked; rules="$rules
+block return in quick on $ifn to ! <qubes_self>"
+		fi
+		if [ "$(cat /var/run/qubes-vif/$ifn 2>/dev/null)" != "$ip ${ip6:--} $st" ]; then
+			echo "$rules" | pfctl -q -a "qubes-vif/$ifn" -f - &&
+			    { echo "$ip ${ip6:--} $st" > /var/run/qubes-vif/$ifn; L "$ifn: client $ip${ip6:+ $ip6}, firewall rules $st"; }
+		fi
+	done
+	# v6.7.1: up to 2 s, but /etc/resolv.conf is looked at every 0.25 s, so a new lease's resolvers (resolvd rewrites
+	# the file) are taken up within about half a second instead of up to 2 s (DNS-follow bench: t2 4.0 s vs Linux 0.4)
+	rc0=$(cksum < /etc/resolv.conf 2>/dev/null); i=0
+	while [ $i -lt 8 ]; do sleep 0.25; [ "$(cksum < /etc/resolv.conf 2>/dev/null)" != "$rc0" ] && break; i=$((i + 1)); done
+done

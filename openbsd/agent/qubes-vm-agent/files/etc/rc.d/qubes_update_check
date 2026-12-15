@@ -1,5 +1,5 @@
 #!/bin/ksh
-# qubes_update_check (LAB, 2026-12-11): the periodic update check (5 min after boot, then every 2 days:
+# qubes_update_check (2026-12-11): the periodic update check (5 min after boot, then every 2 days:
 # upgrades-status-notify tells dom0 through qubes.NotifyUpdates) when the Qubes service qubes-update-check is on
 # for this qube (qubesdb /qubes-service/qubes-update-check = 1; dom0 turns it on by default).
 # Started by rc.d qubes_late once qubesdb answers (0.1.6; it is NOT put in pkg_scripts: /etc/rc starts those before
