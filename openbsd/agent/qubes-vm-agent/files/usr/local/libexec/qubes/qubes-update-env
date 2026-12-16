@@ -3,10 +3,34 @@
 # go through it: both fetch with ftp(1), which reads http_proxy for http and https URLs (https via CONNECT).
 QUBES_UPDATES_PROXY=
 # r18 M1: only when every holder of 127.0.0.1:8082 is root (any local user can bind 8082); fstat shows the owner
-# 0.1.6.9: the holders only (a connection's line, "127.0.0.1:N --> 127.0.0.1:8082", is a client, not a holder)
-if fstat 2>/dev/null | awk '$5 == "internet" && $NF == "127.0.0.1:8082" && $(NF-1) != "-->" {n++; if ($1 != "root") u++} END {exit !(n > 0 && u == 0)}'; then
-	QUBES_UPDATES_PROXY=http://127.0.0.1:8082
-	export http_proxy=$QUBES_UPDATES_PROXY https_proxy=$QUBES_UPDATES_PROXY
+# 0.1.6.9: the holders only (a connection's line, "127.0.0.1:N --> 127.0.0.1:8082", is a client, not a holder).
+# 0.1.6.21: the Qubes updates listener can appear just after the updater RPC starts; wait briefly, still checking
+# ownership every time, so an early GUI update click doesn't fall back to a direct (refused) connection.
+_qubes_proxy_root_only() {
+	_f=$(fstat 2>/dev/null) || { unset _f; return 1; }
+	printf '%s\n' "$_f" | awk '$5 == "internet" && $6 == "stream" && $7 == "tcp" && $NF == "127.0.0.1:8082" && $(NF-1) != "-->" {n++; if ($1 != "root") u++} END {exit !(n > 0 && u == 0)}'
+	_rc=$?; unset _f; return $_rc
+}
+_qpe=0
+while :; do
+	if _qubes_proxy_root_only; then
+		QUBES_UPDATES_PROXY=http://127.0.0.1:8082
+		export http_proxy=$QUBES_UPDATES_PROXY https_proxy=$QUBES_UPDATES_PROXY
+		export HTTP_PROXY=$QUBES_UPDATES_PROXY HTTPS_PROXY=$QUBES_UPDATES_PROXY
+		break
+	fi
+	[ $_qpe -ge 10 ] && break
+	sleep 1
+	_qpe=$((_qpe + 1))
+done
+unset _qpe _rc
+unset -f _qubes_proxy_root_only
+if [ -z "$QUBES_UPDATES_PROXY" ]; then
+	for _qpvar in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do
+		eval "_qpval=\${$_qpvar:-}"
+		[ "$_qpval" = "http://127.0.0.1:8082" ] && unset "$_qpvar"
+	done
+	unset _qpvar _qpval
 fi
 # our signed repository (/etc/qubes/pkg-repo.conf, off while url is empty). Used in a pass of its own for our
 # packages only (PKG_PATH=$QUBES_PKG_REPO pkg_add -u qubes-vm-agent ...): the mirror pass stays pkg_add's own.

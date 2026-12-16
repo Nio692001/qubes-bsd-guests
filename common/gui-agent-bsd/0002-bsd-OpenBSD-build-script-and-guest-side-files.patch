@@ -13,10 +13,10 @@ Assisted-by: Claude (Anthropic)
 ---
 diff --git a/bsd/build-openbsd.sh b/bsd/build-openbsd.sh
 new file mode 100755
-index 0000000000000000000000000000000000000000..9b13ce7a69a1c905ef1a1b434711b3c497165975
+index 0000000000000000000000000000000000000000..cb3282d149ee83a342707bc7c8a79415036d9c43
 --- /dev/null
 +++ b/bsd/build-openbsd.sh
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,125 @@
 +#!/bin/sh
 +# build-openbsd.sh -- BSD first pass of the Qubes GUI agent, OpenBSD 8.0 builder.
 +# XROOT: the X sets and packages unpacked (xbase/xserv/xfont/xshare, png,
@@ -133,6 +133,7 @@ index 0000000000000000000000000000000000000000..9b13ce7a69a1c905ef1a1b434711b3c4
 +install -m 755 "$T/bsd/gui5/qubes-icon-sender-run" "$O/usr/local/libexec/qubes/qubes-icon-sender-run"
 +install -m 755 "$T/bsd/gui5/20-qubes-gui-agent.sh" "$O/etc/qubes/post-install.d/20-qubes-gui-agent.sh"
 +install -m 644 "$T/bsd/gui5/profile-display.sh" "$O/usr/local/share/qubes-gui/profile-display.sh"
++install -m 644 "$T/bsd/gui5/kshrc" "$O/usr/local/share/qubes-gui/kshrc"
 +mkdir -p "$O/usr/local/share/applications" && install -m 644 "$T/bsd/gui5/xterm.desktop" "$O/usr/local/share/applications/xterm.desktop"
 +
 +install -m 644 "$T/bsd/xorg-qubes.conf.template" "$O/usr/local/share/qubes-gui/"
@@ -1143,16 +1144,22 @@ index 0000000000000000000000000000000000000000..094e56c27ff9a901c9cffd338d1dcc45
 +wait-for-session=1
 diff --git a/bsd/gui5/rpc/qubes-desktop-run b/bsd/gui5/rpc/qubes-desktop-run
 new file mode 100755
-index 0000000000000000000000000000000000000000..2078d61649fe76c29bc602817db662f75a83e386
+index 0000000000000000000000000000000000000000..28c223048c5be08870bf8f39fcb14f024ef8b85a
 --- /dev/null
 +++ b/bsd/gui5/rpc/qubes-desktop-run
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,62 @@
 +#!/bin/sh
 +# qubes-desktop-run ID|FILE -- BSD GUI agent (gui10c): start a .desktop entry on :0,
 +# as upstream's qubesagent.xdg launch does for qubes.StartApp: the Exec line
 +# without its field codes (%f %F %u %U and the like; %% stays a %), in an
 +# xterm when Terminal=true, detached from the caller. Run as the session user.
-+PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin
++for _d in /opt/qubes/bin /opt/qubes/libexec /usr/local/bin /usr/local/libexec/qubes /usr/X11R6/bin /sbin /usr/sbin /bin /usr/bin; do
++	case ":${PATH:-}:" in
++	*:"$_d":*) ;;
++	*) PATH="${PATH:+$PATH:}$_d" ;;
++	esac
++done
++unset _d
 +export PATH
 +# gui10c: the agent may start the service without a usable HOME (the bench's FreeBSD StartApp
 +# searched only XDG_DATA_DIRS). Take the user's home from passwd, so ~/.local/share/applications
@@ -1458,17 +1465,21 @@ index 0000000000000000000000000000000000000000..b8c615c807527e1efe5157910a6ee612
 +exit 0
 diff --git a/bsd/gui5/rpc/qubes.StartApp b/bsd/gui5/rpc/qubes.StartApp
 new file mode 100755
-index 0000000000000000000000000000000000000000..1b39aae14ba2f4954389ddf41f4d56aa83fe5a24
+index 0000000000000000000000000000000000000000..fb9bc20d054ff8236b51550d5f4545d9cebf3729
 --- /dev/null
 +++ b/bsd/gui5/rpc/qubes.StartApp
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,14 @@
 +#!/bin/sh
 +# qubes.StartApp+<id> -- BSD GUI agent (gui5); as core-agent-linux v4.3.48's (python):
 +# starts the .desktop entry <id> found in the XDG data dirs, as the user.
 +# Not ported: the app-dispvm override (/hash-app-dispvm, /qubes-service/app-dispvm.*,
 +# /usr/share/qubes/xdg-override), which needs the DispVM xdg overrides these guests lack.
-+PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin
++PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/sbin:/usr/sbin:/bin:/usr/bin
 +export PATH
++# Match the GUI environment used by VMExec, including DISPLAY and the per-user D-Bus session.
++QUBES_VMSHELL_USER=$(/usr/bin/id -un); export QUBES_VMSHELL_USER
++[ ! -r /usr/local/libexec/qubes/qubes-vmshell-hook ] || . /usr/local/libexec/qubes/qubes-vmshell-hook
++: "${ENV:=/usr/local/share/qubes-gui/kshrc}"; export ENV
 +arg=${1:-${QREXEC_SERVICE_ARGUMENT:-}}
 +if [ -z "$arg" ]; then echo 'This service requires an argument' >&2; exit 1; fi
 +exec qubes-desktop-run "$arg"
@@ -1494,10 +1505,10 @@ index 0000000000000000000000000000000000000000..3051e12f2c328fbfa9e1aa946095e980
 +exit 1
 diff --git a/bsd/gui5/rpc/qubes.VMShell.gui b/bsd/gui5/rpc/qubes.VMShell.gui
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a31e154eb6818e865df24e9fc94785b8de6d26d
+index 0000000000000000000000000000000000000000..ce58c3a8e3265cba7b83940a661eb1b069283c27
 --- /dev/null
 +++ b/bsd/gui5/rpc/qubes.VMShell.gui
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,29 @@
 +#!/bin/sh
 +# qubes.VMShell (BSD GUI agent, gui8): what qvm-run uses for 'CMD' (the command comes on
 +# stdin). As the shipped one (exec the shell), plus the environment a Linux qube's GUI
@@ -1506,6 +1517,7 @@ index 0000000000000000000000000000000000000000..6a31e154eb6818e865df24e9fc94785b
 +# in the agent's PATH) and GUI programs had no display (no fork server here).
 +PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/X11R6/bin:/usr/local/bin:/usr/local/sbin:/opt/qubes/bin
 +export PATH
++: "${ENV:=/usr/local/share/qubes-gui/kshrc}"; export ENV
 +if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X0 ]; then DISPLAY=:0; export DISPLAY; fi
 +# gui8: one D-Bus session bus per user, started on first use and ending with the X server
 +# (dbus-launch --exit-with-x11), so GTK/xfce programs (xfconf, xfce4-terminal's
@@ -1526,6 +1538,20 @@ index 0000000000000000000000000000000000000000..6a31e154eb6818e865df24e9fc94785b
 +case "$(uname -s)" in OpenBSD) s=/bin/ksh ;; *) s=/usr/local/bin/bash ;; esac
 +[ -x "$s" ] || s=/bin/sh
 +exec "$s"
+diff --git a/bsd/gui5/kshrc b/bsd/gui5/kshrc
+new file mode 100644
+index 0000000000000000000000000000000000000000..db8ad9e12f99529a9a60e829567c7202e2bc9b27
+--- /dev/null
++++ b/bsd/gui5/kshrc
+@@ -0,0 +1,8 @@
++# OpenBSD ksh defaults for interactive Qubes sessions.
++set -o emacs
++bind '^[[A'=up-history
++bind '^[[B'=down-history
++bind '^[[C'=forward-char
++bind '^[[D'=backward-char
++HISTFILE=$HOME/.sh_history
++HISTSIZE=1000
 diff --git a/bsd/gui5/xterm.desktop b/bsd/gui5/xterm.desktop
 new file mode 100644
 index 0000000000000000000000000000000000000000..5445249995d484740919aff267a022a19c1ddeb5

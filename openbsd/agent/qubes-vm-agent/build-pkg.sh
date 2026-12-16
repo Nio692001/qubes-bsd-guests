@@ -34,6 +34,7 @@
 # (a hash constant), so a doas.conf a 0.1.6.13-0.1.6.18 package installed stays "ours" by hash as well as by the marker.
 # 0.1.6.20 (2026-12-14, tester feedback): user-level doas ON by default in GUI app qubes: qubes-user-calls-setup treats an
 # absent qubes-user-doas service as on (explicit off still off; templates, net qubes and GUI-off qubes stay off).
+# 0.1.6.21: include the OpenBSD Wi-Fi key/join helpers by default for iwm(4) sys-net CLI control (no X11 tray).
 # Last line: BUILD-PKG OK <file> <sha256> or BUILD-PKG FAIL <why>.
 set -u
 export TZ=UTC   # 0.1.6.17: any time stamp a build step writes is UTC
@@ -114,16 +115,15 @@ strip $S/usr/local/sbin/qubes-gw-arp; chmod 555 $S/usr/local/sbin/qubes-gw-arp |
 [ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-mac)" = 2cf19ed019ca761ff496251f1b20ecc7cb617caf6ef3cd638c295e08b0b0f556 ] || die "qubes-wifi-mac is not v3 2cf19ed0"
 # 0.1.6.15 (2026-12-14, networking a92573f): qubes-uplink v2: a Wi-Fi card's hostname.<card> is read with ksh builtins and
 # its name and wpakey go to qubes-wifi-key on stdin (netstart put wpakey on ifconfig's command line); without the helper
-# it refuses Wi-Fi. Two scratch variants, neither cut: QUBES_WIFI_KEY=yes (A) builds the helper in (lab/wifi-key-reserve
-# 7dc8fea, source 9295b051), for when the real-card test passes; anything else (B, the default) leaves it out.
+# it refuses Wi-Fi. QUBES_WIFI_KEY=yes (the default) builds the helper in (source 0416b7f2);
+# QUBES_WIFI_KEY=no keeps the no-Wi-Fi variant for guests without a passed-through iwm(4) device.
 [ "$(sha256 -q $S/usr/local/sbin/qubes-uplink)" = 9f991fa9be2ed6042941a0469f3ecfc89798314c877671381247e1dd1d263642 ] || die "qubes-uplink is not v2 a92573f 9f991fa9"
-if [ "${QUBES_WIFI_KEY:-no}" = yes ]; then
-	[ "$(sha256 -q $H/src/wifi/qubes-wifi-key.c)" = 9295b0515b77d5478046cd2d2e53e244e0649632c8258f6d828d5dee85535c54 ] || die "qubes-wifi-key.c is not 9295b051"
+if [ "${QUBES_WIFI_KEY:-yes}" = yes ]; then
+	[ "$(sha256 -q $H/src/wifi/qubes-wifi-key.c)" = 0416b7f25a4755573e1379a9ed9e3d09a6bf13312349bba03e2cc94199aef57f ] || die "qubes-wifi-key.c is not 0416b7f2"
 	cc -O2 -Wall -Wextra -o $S/usr/local/sbin/qubes-wifi-key $H/src/wifi/qubes-wifi-key.c -lutil || die "cc qubes-wifi-key"
 	strip $S/usr/local/sbin/qubes-wifi-key; chmod 555 $S/usr/local/sbin/qubes-wifi-key || die "qubes-wifi-key mode"
-	# qubes-wifi-join (networking 5b79685 = lab/wifi-key-reserve fixture 2b6b241b): sys-net only, name and key on stdin to
-	# qubes-wifi-key; covered with the helper by the real-card test dev-or-nxwifi-obsd-1 (5/0)
-	[ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-join)" = 2b6b241b2d313073881584a63c77c9ce2a96edcdbe224db8a53ae49bdb93a321 ] || die "qubes-wifi-join is not 2b6b241b"
+	# Both join and --wipe require the sys-net role. Keep the installed helper pinned.
+	[ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-join)" = e9fd74196e05bdac039e55299dec4dca4dfa8fa4d25e48950a073ef63a9a4fe5 ] || die "qubes-wifi-join is not e9fd7419"
 	chmod 555 $S/usr/local/sbin/qubes-wifi-join || die "qubes-wifi-join mode"
 	echo "variant A: qubes-wifi-key and qubes-wifi-join built in"
 else rm -f $S/usr/local/sbin/qubes-wifi-join; echo "variant B: no qubes-wifi-key, no qubes-wifi-join (qubes-uplink refuses Wi-Fi)"; fi

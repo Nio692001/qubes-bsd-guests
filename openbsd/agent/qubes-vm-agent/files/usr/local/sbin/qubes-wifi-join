@@ -19,7 +19,20 @@ PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
 OS=$(uname -s); D=/var/run/qubes-wifi; QWK=${QUBES_WIFI_KEY:-/usr/local/sbin/qubes-wifi-key}
 h8() { if [ $OS = OpenBSD ]; then print -rn -- "$1" | sha256 -q | cut -c1-8; else printf '%s' "$1" | sha256 -q 2>/dev/null | cut -c1-8 || printf '%s' "$1" | sha256 | cut -c1-8; fi; }
 left() { n=0; [ -e $D/wpa.conf ] && n=$((n+1)); for f in /etc/hostname.iwm0 /etc/wpa_supplicant.conf /rw/config/qubes-uplink/hostname.iwm0 /rw/config/qubes-uplink/wpa_supplicant.conf; do [ -e $f ] && n=$((n+1)); done; echo $n; }
+require_sysnet() {
+	_ip=""
+	_rc=127
+	if [ -x /usr/local/bin/qubesdb-read ]; then
+		_ip=$(/usr/local/bin/qubesdb-read /qubes-ip 2>/dev/null); _rc=$?
+	elif [ -x /opt/qubes/bin/qubesdb-read ]; then
+		_ip=$(/opt/qubes/bin/qubesdb-read /qubes-ip 2>/dev/null); _rc=$?
+	fi
+	# exit 2 means /qubes-ip does not exist (no netvm -> sys-net role)
+	[ "$_rc" -eq 2 ] && [ -z "$_ip" ] && return 0
+	return 1
+}
 if [ "${1:-}" = --wipe ]; then
+	require_sysnet || { echo "WIPE-FAILED not-a-sys-net (sys-net role required)"; exit 7; }
 	case $OS in
 	OpenBSD) ifconfig iwm0 -wpakey >/dev/null 2>&1; ifconfig iwm0 nwid '' >/dev/null 2>&1; ifconfig iwm0 -inet -inet6 down >/dev/null 2>&1 ;;
 	FreeBSD) pkill -f 'wpa_supplicant.*wlan0' 2>/dev/null; pkill -f 'dhclient: wlan0' 2>/dev/null; sleep 1
@@ -28,10 +41,18 @@ if [ "${1:-}" = --wipe ]; then
 	logger -t qubes-wifi-join "wiped"
 	echo "WIPED $OS left=$(left)"; exit 0
 fi
-IFS= read -r S || S=""; IFS= read -r P || P=""
-# role: a sys-net only (a qube with a netvm has /qubes-ip); the card check follows per OS
-ip=$(/usr/local/bin/qubesdb-read /qubes-ip 2>/dev/null) || ip=$(/opt/qubes/bin/qubesdb-read /qubes-ip 2>/dev/null) || ip=""
-[ -z "$ip" ] || { P=""; S=""; echo "JOIN-FAILED none not-a-sys-net (this qube has a netvm)"; exit 7; }
+# role: a sys-net only (qubesdb-read /qubes-ip must exit 2: absent / no netvm); the card check follows per OS
+require_sysnet || { echo "JOIN-FAILED none not-a-sys-net (this qube has a netvm or unknown role)"; exit 7; }
+if ! IFS= read -r S; then
+	S=""; P=""
+	echo "JOIN-FAILED none truncated-ssid"
+	exit 2
+fi
+if ! IFS= read -r P; then
+	S=""; P=""
+	echo "JOIN-FAILED none missing-or-unterminated-passphrase"
+	exit 2
+fi
 [ -n "$S" ] || { echo "JOIN-FAILED none no-ssid"; exit 2; }
 H=$(h8 "$S")
 case $OS in

@@ -36,6 +36,7 @@ static int readline(char *buf, size_t sz)
 		if (n + 1 >= sz) return -1;
 		buf[n++] = (char)c;
 	}
+	if (c != '\n') return -1;
 	buf[n] = '\0';
 	return (int)n;
 }

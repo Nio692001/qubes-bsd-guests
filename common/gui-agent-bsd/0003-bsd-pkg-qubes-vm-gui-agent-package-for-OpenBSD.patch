@@ -11,11 +11,11 @@ Assisted-by: Claude (Anthropic)
 ---
 diff --git a/bsd/pkg/VERSION b/bsd/pkg/VERSION
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9715f5304ace810b8118ccd17bf4d099c057c0e
+index 0000000000000000000000000000000000000000..955ad5e773985a94d40d4d8f01225ec07ba0a4c3
 --- /dev/null
 +++ b/bsd/pkg/VERSION
 @@ -0,0 +1 @@
-+0.1.0.9
++0.1.0.13
 diff --git a/bsd/pkg/build-pkg-openbsd.sh b/bsd/pkg/build-pkg-openbsd.sh
 new file mode 100755
 index 0000000000000000000000000000000000000000..a0855578ed637469e3de48501f1f22a935409ef8
@@ -313,11 +313,11 @@ index 0000000000000000000000000000000000000000..b6cb2045c687e996a119c682d5bca678
 +exit 0
 diff --git a/bsd/pkg/vmshell.d/20-qubes-gui.sh b/bsd/pkg/vmshell.d/20-qubes-gui.sh
 new file mode 100644
-index 0000000000000000000000000000000000000000..71fa4faeaae3529efa48437ef0bd2f1ae59f4870
+index 0000000000000000000000000000000000000000..81b271e7c7fe81b23b648a916c2dd6af904356f0
 --- /dev/null
 +++ b/bsd/pkg/vmshell.d/20-qubes-gui.sh
-@@ -0,0 +1,28 @@
-+# 20-qubes-gui.sh -- qubes-vm-gui-agent (LAB): sourced (not run) by qubes-vm-agent's qubes.VMShell and
+@@ -0,0 +1,31 @@
++# 20-qubes-gui.sh -- qubes-vm-gui-agent: sourced (not run) by qubes-vm-agent's qubes.VMShell and
 +# qubes.VMRootShell (FreeBSD >= 0.1.4.5, OpenBSD >= 0.1.6.5) from /etc/qubes/vmshell.d before they exec the
 +# shell. Gives a qvm-run command the environment a Linux qube's GUI session gives it (these guests run no
 +# qrexec-fork-server, so a call inherits nothing from the session): the X11 and local bin dirs in PATH,
@@ -326,7 +326,10 @@ index 0000000000000000000000000000000000000000..71fa4faeaae3529efa48437ef0bd2f1a
 +# QUBES_VMSHELL_USER: root or the user name, exported by the core package's VMShell.
 +case ":${PATH:-}:" in *:/usr/X11R6/bin:*) ;; *) PATH=${PATH:+$PATH:}/usr/X11R6/bin ;; esac
 +case ":$PATH:" in *:/usr/local/bin:*) ;; *) PATH=$PATH:/usr/local/bin ;; esac
++case ":$PATH:" in *:/sbin:*) ;; *) PATH=$PATH:/sbin ;; esac
++case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH=$PATH:/usr/sbin ;; esac
 +export PATH
++: "${ENV:=/usr/local/share/qubes-gui/kshrc}"; export ENV
 +# wc56: a UTF-8 locale when none is set (OpenBSD's default login class sets no LANG), as the session
 +[ -n "${LC_ALL:-}${LC_CTYPE:-}${LANG:-}" ] || { LANG=C.UTF-8; export LANG; }
 +if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X0 ]; then DISPLAY=:0; export DISPLAY; fi

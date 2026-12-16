@@ -1,11 +1,11 @@
-# Qubes OS guests: OpenBSD (tester drop 2)
+# Qubes OS guests: OpenBSD (tester drop 2.1)
 
 Status: **early testing, Qubes OS 4.3 only.** Not for daily use or production networks yet.
 
 This repository holds the source of everything in the OpenBSD 8.0 template for Qubes OS 4.3 that is not
 stock OpenBSD: the Xen kernel patch series, the Qubes agents and their build, the GUI agent port, the audio
 agent, the user-level file copy and open tools, and the template recipe. It is a source snapshot of tester
-drop 2; the template package itself is published separately. Other guest systems may follow later.
+drop 2.1. The template package itself is published separately. Other guest systems may follow later.
 
 What the template gives you:
 
@@ -22,8 +22,8 @@ Start with [docs/TESTER-GUIDE.md](docs/TESTER-GUIDE.md). How the template compar
 |---|---|---|
 | OpenBSD | 8.0, errata up to 035 | `openbsd/pins/`, `openbsd/kernel-patches/SERIES` |
 | Xen kernel (bsd.xen, OpenBSD 8.0 GENERIC.MP with the Xen patch series) | 8.0.35.11 | `openbsd/kernel-patches/`, `openbsd/kernel/` |
-| Qubes VM agent | 0.1.6.20 | `openbsd/agent/`, `openbsd/agent-build/`, `common/qrexec-bsd/`, `openbsd/user-qrexec/`, `common/audio-sndio/` |
-| Qubes GUI agent | 0.1.0.12 | `common/gui-agent-bsd/` |
+| Qubes VM agent | 0.1.6.21 | `openbsd/agent/`, `openbsd/agent-build/`, `common/qrexec-bsd/`, `openbsd/user-qrexec/`, `common/audio-sndio/` |
+| Qubes GUI agent | 0.1.0.13 | `common/gui-agent-bsd/` |
 | X | OpenBSD 8.0 X sets (xbase, xfont, xserv, xshare) | stock |
 | Template recipe | drop 2 | `openbsd/template/` |
 

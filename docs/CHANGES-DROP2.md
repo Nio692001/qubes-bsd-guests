@@ -22,4 +22,19 @@ Thanks to the testers who reported the first four problems below in the forum th
 - Kernel 8.0.35.11 also passes disk trim (discard) to Qubes' virtual disks and keeps the kernel the qube was running as
   `/bsd.xen.prev` across updates.
 
-Versions: kernel 8.0.35.11, Qubes VM agent 0.1.6.20, Qubes GUI agent 0.1.0.12. Upgrade with `qvm-template upgrade openbsd-8`.
+## Drop 2.1 (tester feedback follow-up)
+
+- **Template updates (`qubes-update-env` in agent 0.1.6.21):** waits up to 10 seconds for the root-owned Qubes updates
+  proxy listener on `127.0.0.1:8082` while verifying ownership on each check, avoiding early connection failures when
+  running updates right after startup.
+- **Application menu launches (`qubes.StartApp` in GUI agent 0.1.0.13):** exports the full X11/system `PATH`, runs the
+  GUI environment hook (`DISPLAY`, `LANG=C.UTF-8`, and per-user D-Bus session), and sets `ENV=/usr/local/share/qubes-gui/kshrc`
+  so menu-launched apps match `qubes.VMExec` / `qubes.VMShell` launches.
+- **Interactive Korn shell editing (`kshrc` in GUI agent 0.1.0.13):** `qubes.VMShell`, `qubes.StartApp`, and the `vmshell.d`
+  GUI hook set `ENV=/usr/local/share/qubes-gui/kshrc`, enabling `emacs` line editing, arrow-key history/navigation bindings,
+  and persistent command history (`~/.sh_history`) in interactive OpenBSD `ksh` sessions.
+- **Default `iwm(4)` Wi-Fi CLI helpers (`qubes-wifi-key`/`qubes-wifi-join` in agent 0.1.6.21):** includes the root-side
+  command-line Wi-Fi helpers by default in `qubes-vm-agent` (`QUBES_WIFI_KEY=no` keeps the non-Wi-Fi variant) while
+  enforcing the `sys-net` role check on both join and `--wipe`. (No X11 tray is included in Drop 2.1.)
+
+Versions: kernel 8.0.35.11, Qubes VM agent 0.1.6.21, Qubes GUI agent 0.1.0.13. Upgrade with `qvm-template upgrade openbsd-8`.
