@@ -1,0 +1,3 @@
+qvhci (USB attach for FreeBSD/OPNsense guests): qvhci.c, qvhci.h, Makefile, usbpolicy.h, and qvhci-import.c.
+qubes.USBAttach and qubes.USBDetach in files/etc/qubes-rpc call /opt/qubes/libexec/qvhci-import.
+The driver registers its USB bus as octusb0.

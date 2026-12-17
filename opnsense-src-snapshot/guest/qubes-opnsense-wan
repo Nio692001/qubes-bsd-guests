@@ -1,0 +1,145 @@
+<?php
+
+/*
+ * qubes-opnsense-wan IF ADDRESS GATEWAY [DNS...]: make OPNsense's WAN the Qubes uplink, from qubesdb values
+ * (called by the early hook 30-qubes). Uses OPNsense's own config API (OPNsense\Core\Config and the Gateways
+ * model) and saves only when something differs, so OPNsense's config history shows each change.
+ * WAN: interface IF, static ADDRESS/32, gateway QUBES_GW; blockpriv and blockbogons off (Qubes addresses are
+ * private). A LAN assigned to the same card (the image's default) is removed. QUBES_GW: GATEWAY on wan, far
+ * gateway (it is outside the /32), default, no monitoring. DNS servers: as given.
+ */
+
+use OPNsense\Core\Config;
+use OPNsense\Routing\Gateways;
+
+// Read-only path for early boot and lease refresh. Distinguish a missing
+// assignment from an unreadable config, and ignore LAN or other <if> nodes.
+if (($argv[1] ?? '') === '--wan-if') {
+    $xml = simplexml_load_file('/conf/config.xml', 'SimpleXMLElement', LIBXML_NONET);
+    if ($xml === false) {
+        exit(1);
+    }
+    echo trim((string)($xml->interfaces->wan->if ?? '')), "\n";
+    exit(0);
+}
+
+$force = ($argv[1] ?? '') === '--force-xen';
+if ($force) {
+    array_splice($argv, 1, 1);
+}
+if (count($argv) < 4) {
+    fwrite(STDERR, "usage: qubes-opnsense-wan [--force-xen] IF ADDRESS GATEWAY [DNS...]\n");
+    exit(2);
+}
+$if = $argv[1];
+$ip = $argv[2];
+$gw = $argv[3];
+$dns = array_slice($argv, 4);
+if (!preg_match('/^xn[0-9]+$/D', $if)) {
+    fwrite(STDERR, "bad interface name\n");
+    exit(2);
+}
+foreach (array_merge([$ip, $gw], $dns) as $a) {
+    if (filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+        fwrite(STDERR, "bad address: $a\n");
+        exit(2);
+    }
+}
+
+require_once('script/load_phalcon.php');
+$cfg = Config::getInstance();
+$current = trim((string)($cfg->object()->interfaces->wan->if ?? ''));
+if (!$force && $current !== '' && !preg_match('/^xn[0-9]+$/D', $current)) {
+    echo "qubes-opnsense-wan: preserving WAN $current (manual --force-xen required)\n";
+    exit(0);
+}
+$changes = [];
+
+function want($node, $key, $value, $label, &$changes)
+{
+    if ((string)$node->$key !== $value) {
+        $node->$key = $value;
+        $changes[] = "$label.$key=$value";
+    }
+}
+
+// the Gateways model first: building a model reads the config, then the interfaces and DNS on that config
+$m = new Gateways();
+$item = null;
+foreach ($m->gateway_item->iterateItems() as $g) {
+    if ((string)$g->name === 'QUBES_GW') {
+        $item = $g;
+    }
+}
+if ($item === null) {
+    $item = $m->gateway_item->Add();
+    $changes[] = 'gateway QUBES_GW added';
+}
+$values = [
+    'name' => 'QUBES_GW', 'descr' => 'Qubes upstream netvm', 'interface' => 'wan', 'ipprotocol' => 'inet',
+    'gateway' => $gw, 'defaultgw' => '1', 'fargw' => '1', 'monitor_disable' => '1',
+];
+foreach ($values as $k => $v) {
+    if ((string)$item->$k !== $v) {
+        $item->$k = $v;
+        $changes[] = "gw.$k=$v";
+    }
+}
+
+$x = $cfg->object();
+// A LAN on the uplink card, or on a card this qube does not have (the nano image's placeholder "mismatch0"),
+// goes: otherwise OPNsense's boot sees an interface mismatch and assigns the only card to LAN again.
+$present = preg_split('/\s+/', trim((string)shell_exec('/sbin/ifconfig -l')));
+if (isset($x->interfaces->lan)) {
+    $lanif = (string)$x->interfaces->lan->if;
+    if ($lanif === $if || !in_array($lanif, $present)) {
+        unset($x->interfaces->lan);
+        $changes[] = "lan removed (it was on $lanif)";
+    }
+}
+if (!isset($x->interfaces->wan)) {
+    $x->interfaces->addChild('wan');
+}
+$w = $x->interfaces->wan;
+want($w, 'enable', '1', 'wan', $changes);
+want($w, 'if', $if, 'wan', $changes);
+want($w, 'descr', 'Qubes uplink', 'wan', $changes);
+want($w, 'ipaddr', $ip, 'wan', $changes);
+want($w, 'subnet', '32', 'wan', $changes);
+want($w, 'gateway', 'QUBES_GW', 'wan', $changes);
+foreach (['blockpriv', 'blockbogons'] as $k) {
+    if (isset($w->$k)) {
+        unset($w->$k);
+        $changes[] = "wan.$k removed";
+    }
+}
+
+$cur = [];
+foreach ($x->system->dnsserver as $d) {
+    $cur[] = (string)$d;
+}
+if ($cur !== $dns) {
+    while (isset($x->system->dnsserver)) {
+        unset($x->system->dnsserver[0]);
+    }
+    foreach ($dns as $d) {
+        $x->system->addChild('dnsserver', $d);
+    }
+    $changes[] = 'dns=' . implode(',', $dns);
+}
+
+if (count($changes) == 0) {
+    echo "qubes-opnsense-wan: OPNsense config already matches qubesdb ($if $ip via $gw)\n";
+    exit(0);
+}
+$msgs = $m->performValidation();
+foreach ($msgs as $msg) {
+    fwrite(STDERR, "validation: " . $msg->getField() . ": " . $msg->getMessage() . "\n");
+}
+if (count($msgs) > 0) {
+    fwrite(STDERR, "qubes-opnsense-wan: not saved\n");
+    exit(1);
+}
+$m->serializeToConfig();
+$cfg->save();
+echo "qubes-opnsense-wan: saved: " . implode('; ', $changes) . "\n";

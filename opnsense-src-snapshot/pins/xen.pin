@@ -1,0 +1,5 @@
+kind: tarball
+xen-4.21.0.tar.gz sha256 6b92967972576c87e210e4a3b9d6f3cf0080739971efcf3c114fe07a2681fe92
+xen-4.20.1.tar.gz sha256 458dc14ee738a9da9471c5a739daac1bef5ec5dde0e4131942de716a5f02a05e
+use: upstream Xen 4.21.0 tarball built for libxenvchan by pkg/qubes-vm-agent/xenvchan/build-xenvchan.sh (build host also installs FreeBSD xen-tools 4.21 package).
+verified: SHA-256 pinned here; verify the upstream .sig signature in a download qube when fetching.

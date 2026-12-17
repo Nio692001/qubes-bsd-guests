@@ -1,0 +1,125 @@
+#!/bin/sh
+# qubes-opn-netvm status | enable | disable | recheck | boot  (qubes-vm-agent-opnsense 0.1.3.12, 2026-12-12)
+# 0.1.3.17 (2026-12-14): the shipped script is vif-route-qubes v5 (v5, 1e481a21: v4 + the gateway
+# /32 on each client vif, so clients that do not pin the gateway get an ARP answer). V4/V4SUM keep their names and mean
+# "the shipped script". OLDSUMS lists scripts earlier packages shipped (v4 28683499): a live one counts as ours, so boot
+# replaces it with v5 when the switch is on and the wait is on, and disable/boot put the original back over it.
+# The Qubes net-qube switch for OPNsense. The package ships vif-route-qubes v4/v5
+# INACTIVE at /usr/local/share/qubes/netvm/vif-route-qubes; installing or
+# upgrading the package never touches the live /etc/xen/scripts/vif-route-qubes or /boot/loader.conf.local.
+# v4 and the kernel's hotplug wait are a pair (series 0002 hw.xnb.hotplug_wait, in OPNsense kernel and our PVH kernel):
+# v4 writes hotplug-status=connected after its route/firewall setup and refuses every vif unless hw.xnb.hotplug_wait=1;
+# with the wait on and a script that never writes hotplug-status, client vifs hang in InitWait (earlier builds).
+# (The "hook" is xl devd, which qubes-netvm-setup-opnsense starts and which runs the script dom0 names per vif:
+# /etc/xen/scripts/vif-route-qubes; there is no separate devd file, as in freebsd build/base/netvm-files.sh.)
+#   enable: refuses, changing nothing, unless the kernel the qube boots NEXT has the tunable (the configured kernel
+#     file from loader.conf/.local, its strings must name hotplug_wait; QUBES_NETVM_KERNEL names the file); then
+#     /etc/xen/scripts/vif-route-qubes -> v4 (the file that was there kept once in /var/backups/qubes-opn-netvm/
+#     vif-route-qubes.orig, or .absent recorded) and a marked block in /boot/loader.conf.local with
+#     hw.xnb.hotplug_wait="1" (earlier hotplug_wait lines moved out; the file copied to /var/backups first).
+#     The running kernel is reported; the change takes effect at the next restart.
+#   disable: the block out, the script back as it was (only while it is still v4: a script changed since is left).
+#   recheck: when enabled but the configured kernel has no tunable (e.g. a kernel package was disabled), disable.
+# QUBES_ROOT=<dir>: act on that root (image builds, tests).
+set -u
+R=${QUBES_ROOT:-}; F=$R/boot/loader.conf.local; S=$R/etc/xen/scripts/vif-route-qubes
+V4=$R/usr/local/share/qubes/netvm/vif-route-qubes; V4SUM=38fd906cd9181fc8cb7056bc2d7035d17f9782b8189411d2a00eb6a8602097d8
+OLDSUMS='28683499949f2fbe390ea9d2d6d85909f8eecdb751b6f17e87c28f977ca4f525 1e481a2193fe139ee72f255f236b2f70e8a40d3ba0b8b5a712b1a0afdc5d2b87'
+BK=$R/var/backups/qubes-opn-netvm
+B='# >>> qubes-opn-netvm (Qubes net qube: vif-route-qubes v4 + hotplug wait; remove with qubes-opn-netvm disable)'; E='# <<< qubes-opn-netvm'
+sum() { sha256 -q "$1" 2>/dev/null || sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+# ours FILE: the shipped script or one an earlier package shipped
+ours() { x=$(sum "$1"); [ "$x" = $V4SUM ] && return 0; for o in $OLDSUMS; do [ "$x" = $o ] && return 0; done; return 1; }
+# the kernel file the loader boots next: the last kernel= in loader order (0.1.3.11; FreeBSD 15
+# /boot/defaults/loader.conf: loader_conf_files (/boot/loader.conf), loader_conf_dirs (/boot/loader.conf.d/*.conf),
+# then local_loader_conf_files (/boot/loader.conf.local)); default "kernel"
+kfile() {
+	[ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && [ -n "${QUBES_NETVM_KERNEL:-}" ] && { echo "$QUBES_NETVM_KERNEL"; return; }   # test hook only with the flag
+	k=$(cat $R/boot/loader.conf $(ls $R/boot/loader.conf.d/*.conf 2>/dev/null | sort) $R/boot/loader.conf.local 2>/dev/null |
+	    sed -n 's/^[ \t]*kernel[ \t]*=[ \t]*"\{0,1\}\([^"# \t]*\)"\{0,1\}.*/\1/p' | tail -1)
+	echo "$R/boot/${k:-kernel}/kernel"
+}
+kok() { f=$(kfile); [ -f "$f" ] && strings "$f" 2>/dev/null | grep -q hotplug_wait; }
+on() { [ -f "$F" ] && grep -qxF "$B" "$F"; }
+strip() {   # loader.conf.local without our block and without other hotplug_wait lines (arg: also those)
+	[ -f "$F" ] || { : > "$F.qtmp"; return 0; }
+	awk -v b="$B" -v e="$E" -v k="${1:-}" '$0==b {s=1; next} $0==e {s=0; next} s {next}
+		k && /^[ \t]*hw\.xnb\.hotplug_wait=/ { print "qubes-opn-netvm: moved out: " $0 > "/dev/stderr"; next } { print }' "$F" > "$F.qtmp"
+}
+backupconf() { [ -f "$F" ] || return 0; mkdir -p "$R/var/backups" && cp -p "$F" "$R/var/backups/loader.conf.local-$(date +%Y%m%d%H%M%S)"; }
+# install_v4: the live script -> v4, the earlier one kept once in $BK (or .absent recorded)
+install_v4() {
+	if ! { [ -f "$S" ] && cmp -s "$S" "$V4"; }; then
+		mkdir -p "$BK" || return 1
+		if [ ! -e "$BK/vif-route-qubes.orig" ] && [ ! -e "$BK/vif-route-qubes.absent" ]; then
+			if [ -e "$S" ]; then cp -p "$S" "$BK/vif-route-qubes.orig" || return 1; else : > "$BK/vif-route-qubes.absent"; fi
+		fi
+		mkdir -p "${S%/*}" && install -m 555 "$V4" "$S.new" && mv "$S.new" "$S" || { rm -f "$S.new"; echo "qubes-opn-netvm: could not install $S" >&2; return 1; }
+	fi
+	[ "$(sum "$S")" = $V4SUM ] || { echo "qubes-opn-netvm: $S is not v5 after the install" >&2; return 1; }
+}
+# restore_old: v4 out of the live place, the earlier script back (only from the backup enable made)
+restore_old() {
+	if [ -e "$BK/vif-route-qubes.orig" ]; then cp -p "$BK/vif-route-qubes.orig" "$S.new" && mv "$S.new" "$S" && rm -f "$BK/vif-route-qubes.orig"
+	elif [ -e "$BK/vif-route-qubes.absent" ]; then rm -f "$S" "$BK/vif-route-qubes.absent"
+	else return 1; fi
+}
+case "${1:-status}" in
+status)
+	s=$( [ -f "$S" ] && sum "$S" || echo absent ); o=other; [ "$s" = $V4SUM ] && o=v5; case " $OLDSUMS " in *" $s "*) o="v4, earlier package: v5 goes live at the next boot with the switch on";; esac
+	echo "enabled: $(on && echo yes || echo no)"; echo "script: /etc/xen/scripts/vif-route-qubes $s ($o); backup: $(ls "$BK" 2>/dev/null | tr '\n' ' ')"
+	echo "next kernel: $(kfile | sed "s|^$R||") tunable: $(kok && echo yes || echo no)"
+	[ -z "$R" ] && echo "running kernel: $(sysctl -n kern.bootfile 2>/dev/null) tunable: $(sysctl -N hw.xnb.hotplug_wait >/dev/null 2>&1 && echo "yes ($(sysctl -n hw.xnb.hotplug_wait))" || echo no)"
+	exit 0 ;;
+enable)
+	kok || { echo "qubes-opn-netvm: REFUSED: the kernel booted next ($(kfile | sed "s|^$R||")) has no hw.xnb.hotplug_wait (series 0002); v5 would refuse every client vif. Nothing changed." >&2; exit 2; }
+	[ "$(sum "$V4")" = $V4SUM ] || { echo "qubes-opn-netvm: $V4 missing or not v5" >&2; exit 1; }
+	# Deferred live install (2026-12-12): on a live qube whose RUNNING kernel has no hotplug_wait=1, v4 would refuse every new
+	# client vif from now until the restart (and after a fallback boot to an older kernel). Then only the loader
+	# block is written; the early hook 40-qubes-netvm (qubes-opn-netvm boot) puts v4 live at the next boot, once
+	# the booted kernel has the wait on. Image builds (QUBES_ROOT) install v4 into the root as before.
+	if [ -z "$R" ] && [ "$(sysctl -n hw.xnb.hotplug_wait 2>/dev/null)" != 1 ]; then
+		backupconf; strip moveout || exit 1; { echo "$B"; echo 'hw.xnb.hotplug_wait="1"'; echo "$E"; } >> "$F.qtmp"
+		mv "$F.qtmp" "$F" && chmod 644 "$F" || exit 1
+		echo "qubes-opn-netvm: enabled for the next boot: hw.xnb.hotplug_wait=1 written; vif-route-qubes v5 goes live at boot (40-qubes-netvm) when the booted kernel has the wait on; the live script is unchanged until then; restart the qube"
+		exit 0
+	fi
+	install_v4 || exit 1
+	backupconf; strip moveout || exit 1; { echo "$B"; echo 'hw.xnb.hotplug_wait="1"'; echo "$E"; } >> "$F.qtmp"
+	mv "$F.qtmp" "$F" && chmod 644 "$F" || exit 1
+	r=; [ -z "$R" ] && r=" (running kernel: tunable $(sysctl -N hw.xnb.hotplug_wait >/dev/null 2>&1 && echo yes || echo no))"
+	echo "qubes-opn-netvm: enabled: vif-route-qubes v5 + hw.xnb.hotplug_wait=1; restart the qube for it to take effect$r" ;;
+boot)
+	# Early-boot sync: run by 40-qubes-netvm before 50-qubes starts xl devd. Makes the live script match the
+	# kernel that actually booted: switch on and the wait on -> v4 live; v4 live but the wait not on (a fallback
+	# boot, or the block removed) -> the script from before enable back, so clients keep their network.
+	[ -z "$R" ] || { echo "qubes-opn-netvm: boot is for the running qube only" >&2; exit 64; }
+	w=$(sysctl -n hw.xnb.hotplug_wait 2>/dev/null)
+	if on && [ "$w" = 1 ]; then
+		if ! { [ -f "$S" ] && [ "$(sum "$S")" = $V4SUM ]; }; then
+			[ "$(sum "$V4")" = $V4SUM ] && install_v4 && echo "qubes-opn-netvm: boot: vif-route-qubes v5 put live (hotplug_wait=1)"
+		fi
+	elif [ -f "$S" ] && ours "$S" && [ "$w" != 1 ]; then
+		restore_old && echo "qubes-opn-netvm: boot: the booted kernel has no hotplug_wait=1 (${w:-no tunable}): the earlier vif-route-qubes is back, v5 waits"
+	fi
+	exit 0 ;;
+disable)
+	# 0.1.3.12 (follow-up): on a live qube whose RUNNING kernel has the wait on, the original script would make every
+	# new client vif hang (it never writes hotplug-status) until the restart: disable then only stages (block out, switch
+	# off) and leaves v4 live; 40-qubes-netvm (boot) puts the original back once the booted kernel has no wait. recheck and
+	# the kernel package's delete (qubes-opn-kernel disable -> recheck) take this path too. Without the wait running,
+	# v4 already refuses every vif, so the original comes back at once as before.
+	if [ -f "$S" ] && ours "$S" && [ -z "$R" ] && [ "$(sysctl -n hw.xnb.hotplug_wait 2>/dev/null)" = 1 ]; then
+		echo "qubes-opn-netvm: the running kernel has hw.xnb.hotplug_wait=1: vif-route-qubes (ours) stays live until the restart; the original comes back at the next boot (40-qubes-netvm)"
+	elif [ -f "$S" ] && ours "$S"; then
+		restore_old
+	elif [ -e "$BK/vif-route-qubes.orig" ] || [ -e "$BK/vif-route-qubes.absent" ]; then
+		echo "qubes-opn-netvm: $S was changed after enable: left as it is (backup kept in $BK)" >&2
+	fi
+	if on; then backupconf; strip || exit 1; mv "$F.qtmp" "$F" && chmod 644 "$F" || exit 1; else rm -f "$F.qtmp"; fi
+	echo "qubes-opn-netvm: disabled: script $( [ -f "$S" ] && sum "$S" | cut -c1-8 || echo absent), no hotplug_wait block; restart the qube for it to take effect" ;;
+recheck)
+	on && ! kok && { echo "qubes-opn-netvm: the kernel booted next has no hotplug_wait: disabling the net-qube switch" >&2; exec "$0" disable; }
+	exit 0 ;;
+*) echo "usage: qubes-opn-netvm status | enable | disable | recheck | boot" >&2; exit 64 ;;
+esac

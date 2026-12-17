@@ -1,0 +1,13 @@
+diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
+index 2df8e71..1e0e4c2 100644
+--- a/agent/qrexec-agent.c
++++ b/agent/qrexec-agent.c
+@@ -390,7 +390,7 @@ static int my_sd_notify(int unset_environment, const char *state) {
+         return -1;
+     }
+ 
+-    if (connect(fd, &addr, sizeof(addr)) == -1) {
++    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
+         PERROR("sd_notify connect");
+         goto out;
+     }

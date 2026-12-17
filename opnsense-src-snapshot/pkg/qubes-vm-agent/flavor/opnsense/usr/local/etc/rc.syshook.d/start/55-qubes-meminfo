@@ -1,0 +1,16 @@
+#!/bin/sh
+# OPNsense start hook (rc.syshook.d/start, after 50-qubes): Qubes memory reporting (2026-12-11).
+# Runs the freebsd repo's meminfo-writer (guest/meminfo, built by its build/base/meminfo.sh, installed at
+# /opt/qubes/bin/meminfo-writer) when dom0 enables the meminfo-writer service, i.e. the qube's maxmem > 0, so
+# qmemman balances this qube; OPNsense's kernel (GENERIC + SMP extras) has xenballoon(4), which follows
+# memory/target. A qube with a PCI device (sys-net position) gets no balancing from dom0 (maxmem ignored), as
+# on Linux. Supervised like 50-qubes' qubesdb check: a shell loop under daemon(8), restarted 5 s after it exits.
+P=/opt/qubes/bin; R=/var/run/qubes; L=/var/log/qubes/meminfo-writer.log
+export XENSTORED_PATH=/dev/xen/xenstore
+mkdir -p /var/log/qubes $R
+[ -x $P/meminfo-writer ] || { echo "$(date): no $P/meminfo-writer" >> $L; exit 0; }
+[ "$(timeout 5 $P/qubesdb-read /qubes-service/meminfo-writer 2>/dev/null)" = 1 ] || { echo "$(date): meminfo-writer service off (maxmem 0?)" >> $L; exit 0; }
+[ -f $R/meminfo-writer.sup.pid ] && pkill -F $R/meminfo-writer.sup.pid
+pkill -U 0 -x meminfo-writer
+/usr/sbin/daemon -f -P $R/meminfo-writer.sup.pid -o $L \
+    /bin/sh -c 'export XENSTORED_PATH=/dev/xen/xenstore; while :; do '$P'/meminfo-writer 30000 100000; echo "$(date): meminfo-writer exited ($?), starting it again in 5 s"; sleep 5; done'

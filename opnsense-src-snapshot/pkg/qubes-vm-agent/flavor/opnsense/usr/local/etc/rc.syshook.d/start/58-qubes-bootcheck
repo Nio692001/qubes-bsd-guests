@@ -1,0 +1,10 @@
+#!/bin/sh
+# OPNsense start hook (2026-12, 2026-12-11; qubes-vm-agent-opnsense 0.1.3.5): one line on the console after the agent
+# start (50-qubes) so a boot where qrexec never answers dom0 still shows why in the qube's console log:
+# which agents run, the library the agents link vchan from, and the agent log's last lines. Changes nothing.
+sleep 3
+a=$(pgrep -U 0 -x qrexec-agent | tr '\n' ' '); d=$(pgrep -U 0 -x qubesdb-daemon | tr '\n' ' ')   # 0.1.3.13: root's only
+v=$(sha256 -q /opt/qubes/lib/libxenvchan.so.4.21 2>/dev/null | cut -c1-16)
+echo "qubes boot check: qrexec-agent=[${a% }] qubesdb-daemon=[${d% }] libxenvchan=${v:-none} hooks=$(ls /usr/local/etc/rc.syshook.d/start | grep qubes | tr '\n' ' ')"
+tail -4 /var/log/qubes/qrexec-agent.log 2>/dev/null | sed 's/^/qubes boot check: agent log: /'
+exit 0

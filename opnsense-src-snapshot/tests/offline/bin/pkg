@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Offline stand-in for FreeBSD pkg(8), for running the package suites on a Linux workstation (2026-12-16).
+
+For trusted local fixtures only. Package scripts run as the caller.
+NOT pkg: an emulation of the few verbs the qubes-vm-agent / qubes-vm-kernel-opnsense build scripts and suites call,
+with the script order pkg 2.x uses. A green run here is an offline signal only; the builder run with the real pkg
+stays the release gate.
+
+Verbs:
+  pkg create -M MANIFEST -p PLIST -r ROOT -o OUTDIR        -> OUTDIR/<name>-<version>.pkg (a tar: +MANIFEST + files)
+  pkg [-r ROOT] add [-f] [-M] FILE                          install / upgrade / reinstall (scripts with PKG_ROOTDIR)
+  pkg [-r ROOT] delete [-y] [-f] NAME                       pre-deinstall, remove files, post-deinstall
+  pkg [-r ROOT] query FMT NAME                              %n %v %o
+  pkg query -F FILE FMT                                     %n %v %o %Fp
+  pkg info -F FILE -R --raw-format ucl                      scripts as "key = <<EOD ... EOD;" blocks
+Upgrade order (pkg 2.x add over an installed package): old pre-deinstall, new pre-install, extract over the old
+files, remove old files the new package lacks, new post-install. A failing pre-* script aborts (rc 1); a failing
+post-* script is reported and gives rc 1 with the change kept.
+"""
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+
+DBREL = 'var/db/offline-pkg'
+
+
+def die(msg, rc=1):
+    sys.stderr.write('pkg(offline): %s\n' % msg)
+    sys.exit(rc)
+
+
+def parse_manifest(text):
+    m = {}
+    for key in ('name', 'version', 'origin'):
+        r = re.search(r'^%s:\s*"([^"]*)"' % key, text, re.M)
+        m[key] = r.group(1) if r else ''
+    scripts = {}
+    s = re.search(r'^scripts:\s*\{\s*$', text, re.M)
+    if s:
+        lines = text[s.end():].splitlines()
+        i = 0
+        while i < len(lines):
+            h = re.match(r'^\s*([a-z-]+):\s*<<(\w+)\s*$', lines[i])
+            if h:
+                key, tag = h.group(1), h.group(2)
+                body = []
+                i += 1
+                while i < len(lines) and lines[i] != tag:
+                    body.append(lines[i])
+                    i += 1
+                scripts[key] = '\n'.join(body) + '\n'
+            elif lines[i].strip() == '}':
+                break
+            i += 1
+    m['scripts'] = scripts
+    return m
+
+
+def read_pkg(path):
+    if not os.path.isfile(path):
+        die('no package file %s' % path)
+    with tarfile.open(path) as t:
+        man = t.extractfile('+MANIFEST').read().decode()
+        files = [n.name for n in t.getmembers() if n.name != '+MANIFEST' and not n.isdir()]
+    m = parse_manifest(man)
+    m['raw'] = man
+    m['files'] = sorted('/' + f.lstrip('/') for f in files)
+    return m
+
+
+def cmd_create(args):
+    man = plist = root = out = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == '-M':
+            man = args[i + 1]; i += 2
+        elif a == '-p':
+            plist = args[i + 1]; i += 2
+        elif a == '-r':
+            root = args[i + 1]; i += 2
+        elif a == '-o':
+            out = args[i + 1]; i += 2
+        else:
+            i += 1
+    if not (man and plist and root and out):
+        die('create needs -M -p -r -o')
+    text = open(man).read()
+    m = parse_manifest(text)
+    if not m['name'] or not m['version']:
+        die('manifest without name/version')
+    os.makedirs(out, exist_ok=True)
+    dest = os.path.join(out, '%s-%s.pkg' % (m['name'], m['version']))
+    with tarfile.open(dest, 'w') as t:
+        data = text.encode()
+        ti = tarfile.TarInfo('+MANIFEST'); ti.size = len(data); ti.mode = 0o644
+        t.addfile(ti, io.BytesIO(data))
+        for line in open(plist).read().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            mode = None
+            dm = re.match(r'^@dir\(([^,]*),([^,]*),([0-7]+)\)\s+(\S+)$', line)
+            if dm:
+                ti = tarfile.TarInfo('/' + dm.group(4).lstrip('/') + '/')
+                ti.type = tarfile.DIRTYPE; ti.mode = int(dm.group(3), 8)
+                t.addfile(ti)
+                continue
+            fm = re.match(r'^@\(([^,]*),([^,]*),([0-7]+)\)\s+(\S+)$', line)
+            if fm:
+                mode = int(fm.group(3), 8); path = fm.group(4)
+            else:
+                path = line
+            src = root + path
+            ti = t.gettarinfo(src, arcname='/' + path.lstrip('/'))
+            ti.name = '/' + path.lstrip('/')   # absolute member names, as pkg writes them
+            ti.uname = 'root'; ti.gname = 'wheel'; ti.uid = 0; ti.gid = 0
+            if mode is not None and ti.isfile():
+                ti.mode = mode
+            if ti.isfile():
+                with open(src, 'rb') as f:
+                    t.addfile(ti, f)
+            else:
+                t.addfile(ti)
+    return 0
+
+
+def run_script(m, key, root):
+    body = m.get('scripts', {}).get(key)
+    if not body:
+        return 0
+    env = dict(os.environ)
+    env['PKG_ROOTDIR'] = root
+    env['PKG_PREFIX'] = '/'
+    p = subprocess.run(['/bin/sh', '-c', body], env=env)
+    if p.returncode != 0:
+        sys.stderr.write('pkg(offline): %s script failed (rc %d)\n' % (key.upper(), p.returncode))
+    return p.returncode
+
+
+def dbdir(root):
+    return os.path.join(root or '/', DBREL)
+
+
+def db_get(root, name):
+    f = os.path.join(dbdir(root), name + '.json')
+    if not os.path.isfile(f):
+        return None
+    return json.load(open(f))
+
+
+def db_put(root, m):
+    os.makedirs(dbdir(root), exist_ok=True)
+    keep = {k: m[k] for k in ('name', 'version', 'origin', 'scripts', 'files')}
+    json.dump(keep, open(os.path.join(dbdir(root), m['name'] + '.json'), 'w'))
+
+
+def db_del(root, name):
+    try:
+        os.unlink(os.path.join(dbdir(root), name + '.json'))
+    except OSError:
+        pass
+
+
+def destination(root, name):
+    rel = name.lstrip('/')
+    if not rel or '..' in rel.split('/'):
+        die('unsafe package path')
+    dst = os.path.join(root, rel)
+    parent = os.path.realpath(os.path.dirname(dst))
+    if os.path.commonpath([root, parent]) != root:
+        die('package path escapes test root')
+    return dst
+
+
+def extract(path, root):
+    with tarfile.open(path) as t:
+        for ti in t.getmembers():
+            if ti.name == '+MANIFEST':
+                continue
+            dst = destination(root, ti.name)
+            if ti.isdir():
+                os.makedirs(dst, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.lexists(dst):
+                if os.path.isdir(dst) and not os.path.islink(dst):
+                    die('refusing to overwrite a directory')
+                else:
+                    os.unlink(dst)
+            if ti.issym():
+                os.symlink(ti.linkname, dst)
+            else:
+                with t.extractfile(ti) as src, open(dst, 'wb') as out:
+                    shutil.copyfileobj(src, out)
+                os.chmod(dst, ti.mode & 0o7777)
+
+
+def remove_files(root, files):
+    for f in files:
+        p = destination(root, f)
+        if os.path.lexists(p) and not (os.path.isdir(p) and not os.path.islink(p)):
+            try:
+                os.unlink(p)
+            except OSError as e:
+                sys.stderr.write('pkg(offline): cannot remove %s: %s\n' % (p, e))
+        if not root:
+            continue
+        d = os.path.dirname(p)
+        # pkg removes directories it created when they end up empty; here: empty parents inside the scratch root
+        while d and d != root and d.startswith(root + '/'):
+            try:
+                os.rmdir(d)
+            except OSError:
+                break
+            d = os.path.dirname(d)
+
+
+def cmd_add(root, args):
+    force = '-f' in args
+    files = [a for a in args if not a.startswith('-')]
+    if len(files) != 1:
+        die('add needs one file')
+    m = read_pkg(files[0])
+    old = db_get(root, m['name'])
+    if old and old['version'] == m['version'] and not force:
+        print('the most recent version of %s-%s is already installed' % (m['name'], m['version']))
+        return 0
+    if old:
+        if run_script(old, 'pre-deinstall', root) != 0:
+            return 1
+    if run_script(m, 'pre-install', root) != 0:
+        return 1
+    extract(files[0], root)
+    if old:
+        gone = sorted(set(old['files']) - set(m['files']))
+        remove_files(root, gone)
+        run_script(old, 'post-deinstall', root)
+    db_put(root, m)
+    print('Installing %s-%s... done' % (m['name'], m['version']))
+    return 1 if run_script(m, 'post-install', root) != 0 else 0
+
+
+def cmd_delete(root, args):
+    names = [a for a in args if not a.startswith('-')]
+    rc = 0
+    for n in names:
+        old = db_get(root, n)
+        if not old:
+            sys.stderr.write('No package(s) matching %s\n' % n)
+            rc = 1
+            continue
+        if run_script(old, 'pre-deinstall', root) != 0:
+            rc = 1
+            continue
+        remove_files(root, old['files'])
+        if run_script(old, 'post-deinstall', root) != 0:
+            rc = 1
+        db_del(root, n)
+        print('Deinstalling %s-%s... done' % (old['name'], old['version']))
+    return rc
+
+
+def fmt(m, f):
+    if f == '%Fp':
+        return '\n'.join(m['files'])
+    return f.replace('%n', m['name']).replace('%v', m['version']).replace('%o', m.get('origin', ''))
+
+
+def cmd_query(root, args):
+    if args and args[0] == '-F':
+        m = read_pkg(args[1])
+        print(fmt(m, args[2]))
+        return 0
+    f, name = args[0], args[1]
+    m = db_get(root, name)
+    if not m:
+        return 1
+    print(fmt(m, f))
+    return 0
+
+
+def cmd_info(root, args):
+    if '-F' not in args:
+        die('info: only -F FILE -R --raw-format ucl')
+    m = read_pkg(args[args.index('-F') + 1])
+    if '-l' in args:
+        print('\n'.join(m['files']))
+        return 0
+    print('name = "%s";\nversion = "%s";\nscripts {' % (m['name'], m['version']))
+    for k, v in m['scripts'].items():
+        sys.stdout.write('    %s = <<EOD\n%sEOD;\n' % (k, v))
+    print('}')
+    return 0
+
+
+def main(argv):
+    root = ''
+    if len(argv) >= 2 and argv[0] == '-r':
+        root = os.path.realpath(argv[1]) if argv[1] else ''
+        argv = argv[2:]
+    if not argv:
+        die('no verb')
+    verb, rest = argv[0], argv[1:]
+    if verb == 'create':
+        return cmd_create(rest)
+    if verb in ('add', 'delete') and (not root or os.path.realpath(root) == '/'):
+        die('explicit scratch root required')
+    if verb == 'version' and len(rest) == 3 and rest[0] == '-t':
+        a, b = (tuple(map(int, v.split('.'))) for v in rest[1:])
+        print('<' if a < b else '>' if a > b else '=')
+        return 0
+    if verb == 'info' and rest[:1] == ['-e']:
+        return 0 if db_get(root, rest[1]) else 1
+    if verb == 'add':
+        return cmd_add(root, rest)
+    if verb == 'delete':
+        return cmd_delete(root, rest)
+    if verb == 'query':
+        return cmd_query(root, rest)
+    if verb == 'info':
+        return cmd_info(root, rest)
+    die('verb %s not emulated' % verb)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

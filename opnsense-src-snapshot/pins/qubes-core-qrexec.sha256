@@ -1,0 +1,7 @@
+2ec95170232548e74a5c3a004a37b58f5291ad8256d616795ca4fd4c7021c534 0001-libqrexec-use-faccessat-AT_EACCESS-instead-of-euidac.patch
+34ef506801d70c4d04fb90dd1339e4e06fa02b5dd7cd7e153562c87a6c5d04cf 0002-libqrexec-include-netinet-in.h-for-IPPROTO_TCP.patch
+b10fcdb3ea1ab988c3cfc72a500f65f821e3558850809cb86b5f5ba46f90a6b6 0003-libqrexec-accept-both-strerror_r-variants-in-qrexec_.patch
+9f57d19db22f585a2eaeabde2a8c900304156a8a90491d88f6d95def65995717 0004-agent-declare-environ-in-qrexec-agent.c.patch
+09b7c026c3c5df4dbb762de261d7099d30f85d4a96870bdcd28d4bf45da5fe88 0005-agent-cast-the-sd_notify-address-to-struct-sockaddr.patch
+59eb7c3ca908bea4c8dd2162c873042e966024559e6687e8fee2834a1d808665 0006-agent-take-the-shell-s-name-without-basename.patch
+9d9921933e564b8fe02ad7e201d80401deab41f4e74911684818b559f0d662c1 0007-agent-compute-the-sockaddr_un-length-portably.patch

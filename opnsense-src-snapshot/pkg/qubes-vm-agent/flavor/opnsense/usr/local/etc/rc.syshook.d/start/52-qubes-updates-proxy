@@ -1,0 +1,23 @@
+#!/bin/sh
+# OPNsense start hook (rc.syshook.d/start, after 50-qubes: qubesdb and the qrexec agent are up; 2026-12, 2026-12-16; 2026-12-16): with the Qubes service qubes-updates-proxy on (this qube serves the templates' updates: sys-net by the default
+# policy), the updates proxy on 127.0.0.1:8082 (/opt/qubes/bin/qubes-updates-proxy with OPNsense's python3; qubes.UpdatesProxy
+# connects there), under daemon(8), restarted 5 s after it exits. A proxy root already runs (another starter) is left alone.
+# With the service off, the copy this hook started is stopped. FreeBSD's qubes-netvm-setup does the same in a FreeBSD net qube.
+P=/opt/qubes; R=/var/run/qubes; PY=/usr/local/bin/python3; L=/var/log/qubes/updates-proxy-hook.log
+mkdir -p $R /var/log/qubes
+q() { timeout 3 $P/bin/qubesdb-read "$@" 2>/dev/null; }
+echo "start $(date '+%F %T')" > $L
+if [ "$(q /qubes-service/qubes-updates-proxy)" = 1 ]; then
+	if [ ! -x $PY ] || [ ! -x $P/bin/qubes-updates-proxy ]; then
+		echo "qubes-updates-proxy wanted, but no $PY or $P/bin/qubes-updates-proxy" >> $L
+	elif pgrep -U 0 -f "^$PY $P/bin/qubes-updates-proxy([[:space:]]|$)" > /dev/null; then
+		echo "qubes-updates-proxy already running" >> $L
+	else
+		/usr/sbin/daemon -f -r -R 5 -P $R/qubes-updates-proxy.pid -o /var/log/qubes/qubes-updates-proxy.log $PY $P/bin/qubes-updates-proxy &&
+			echo "qubes-updates-proxy started on 127.0.0.1:8082" >> $L
+	fi
+else
+	echo "Qubes service qubes-updates-proxy off" >> $L
+	[ -f $R/qubes-updates-proxy.pid ] && pkill -U 0 -F $R/qubes-updates-proxy.pid && rm -f $R/qubes-updates-proxy.pid && echo "stopped our qubes-updates-proxy" >> $L
+fi
+exit 0

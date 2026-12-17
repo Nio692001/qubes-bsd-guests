@@ -1,0 +1,40 @@
+--- a/tools/libs/vchan/io.c
++++ b/tools/libs/vchan/io.c
+@@ -361,10 +361,33 @@
+ {
+ 	if (!ctrl)
+ 		return;
+-	if (ctrl->read.order >= PAGE_SHIFT)
+-		munmap(ctrl->read.buffer, 1 << ctrl->read.order);
+-	if (ctrl->write.order >= PAGE_SHIFT)
+-		munmap(ctrl->write.buffer, 1 << ctrl->write.order);
++	/*
++	 * Unmap the buffers through the grant API, not with a bare munmap():
++	 * on FreeBSD a munmap() of a gntdev mapping leaves the grants mapped
++	 * until the device is closed (and then unmaps them from a task), so
++	 * the peer frees them while they are still mapped here.  Guard both
++	 * the buffer pointer and the grant handle on early init failures.
++	 */
++	if (ctrl->read.buffer && ctrl->read.order >= PAGE_SHIFT) {
++		if (ctrl->is_server) {
++			if (ctrl->gntshr)
++				xengntshr_unshare(ctrl->gntshr, ctrl->read.buffer,
++				                  1 << (ctrl->read.order - PAGE_SHIFT));
++		} else if (ctrl->gnttab) {
++			xengnttab_unmap(ctrl->gnttab, ctrl->read.buffer,
++			                1 << (ctrl->read.order - PAGE_SHIFT));
++		}
++	}
++	if (ctrl->write.buffer && ctrl->write.order >= PAGE_SHIFT) {
++		if (ctrl->is_server) {
++			if (ctrl->gntshr)
++				xengntshr_unshare(ctrl->gntshr, ctrl->write.buffer,
++				                  1 << (ctrl->write.order - PAGE_SHIFT));
++		} else if (ctrl->gnttab) {
++			xengnttab_unmap(ctrl->gnttab, ctrl->write.buffer,
++			                1 << (ctrl->write.order - PAGE_SHIFT));
++		}
++	}
+ 	if (ctrl->ring) {
+ 		if (ctrl->is_server) {
+ 			ctrl->ring->srv_live = 0;

@@ -1,0 +1,20 @@
+diff --git a/sys/dev/xen/evtchn/evtchn_dev.c b/sys/dev/xen/evtchn/evtchn_dev.c
+index 3796c8c9c611b..d9d8e035b8ec4 100644
+--- a/sys/dev/xen/evtchn/evtchn_dev.c
++++ b/sys/dev/xen/evtchn/evtchn_dev.c
+@@ -474,6 +474,7 @@ evtchn_ioctl(struct cdev *dev, unsigned long cmd, caddr_t arg,
+ 		mtx_lock(&u->bind_mutex);
+ 		evtchn = find_evtchn(u, unbind->port);
+ 		if (evtchn == NULL) {
++			mtx_unlock(&u->bind_mutex);
+ 			error = ENOTCONN;
+ 			break;
+ 		}
+@@ -495,6 +496,7 @@ evtchn_ioctl(struct cdev *dev, unsigned long cmd, caddr_t arg,
+ 		mtx_lock(&u->bind_mutex);
+ 		evtchn = find_evtchn(u, notify->port);
+ 		if (evtchn == NULL) {
++			mtx_unlock(&u->bind_mutex);
+ 			error = ENOTCONN;
+ 			break;
+ 		}

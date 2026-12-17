@@ -1,0 +1,11 @@
+diff --git a/client/qdb-client.c b/client/qdb-client.c
+index 9bed63e..1406c83 100644
+--- a/client/qdb-client.c
++++ b/client/qdb-client.c
+@@ -1,5 +1,6 @@
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <lmcons.h>

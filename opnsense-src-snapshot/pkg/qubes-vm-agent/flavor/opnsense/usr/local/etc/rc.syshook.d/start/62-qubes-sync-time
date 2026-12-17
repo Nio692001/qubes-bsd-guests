@@ -1,0 +1,28 @@
+#!/bin/sh
+# OPNsense start hook (rc.syshook.d/start, after 50-qubes has started the qrexec agent; 2026-12, 2026-12-16; 2026-12-16): the clock from dom0. qubes-sync-time (qubes.GetDate to @default, checked strictly) every 5 s until it succeeds, for
+# up to 60 s, then every 6 h: FreeBSD's rc.d qubes_sync_time plus its /etc/crontab line in one daemon(8) loop (OPNsense starts
+# no rc.d script of ours and writes cron from its own config). Not when this qube has the Qubes service clocksync on: then it
+# is the time source (OPNsense's NTP) and dom0 asks it, not the other way. dom0's own push is qubes.SetDateTime.
+P=/opt/qubes; R=/var/run/qubes; L=/var/log/qubes/sync-time-hook.log
+mkdir -p $R /var/log/qubes
+q() { timeout 3 $P/bin/qubesdb-read "$@" 2>/dev/null; }
+echo "start $(date '+%F %T')" > $L
+if [ -f "$R/qubes-sync-time.pid" ]; then
+	pkill -U 0 -F "$R/qubes-sync-time.pid" 2>/dev/null
+	i=0
+	while pgrep -U 0 -F "$R/qubes-sync-time.pid" >/dev/null 2>&1 && [ "$i" -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	rm -f "$R/qubes-sync-time.pid"
+fi
+if [ "$(q /qubes-service/clocksync)" = 1 ]; then
+	echo "Qubes service clocksync on: this qube keeps its own clock (NTP); no sync from dom0" >> $L
+	exit 0
+fi
+[ -x $P/bin/qubes-sync-time ] || { echo "no $P/bin/qubes-sync-time" >> $L; exit 0; }
+/usr/sbin/daemon -f -P $R/qubes-sync-time.pid -o /var/log/qubes/qubes-sync-time.log /bin/sh -c \
+    'i=0; while [ $i -lt 12 ]; do /opt/qubes/bin/qubes-sync-time && { echo "$(date): boot sync ok"; break; }; i=$((i+1)); sleep 5; done
+     while sleep 21600; do /opt/qubes/bin/qubes-sync-time || echo "$(date): sync failed"; done' &&
+	echo "clock sync loop started" >> $L
+exit 0

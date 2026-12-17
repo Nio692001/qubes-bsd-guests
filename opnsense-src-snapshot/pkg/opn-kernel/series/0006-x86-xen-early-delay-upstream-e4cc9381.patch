@@ -1,0 +1,31 @@
+diff --git a/sys/x86/xen/hvm.c b/sys/x86/xen/hvm.c
+index 8ef1f013963151..588783b1a3f843 100644
+--- a/sys/x86/xen/hvm.c
++++ b/sys/x86/xen/hvm.c
+@@ -51,6 +51,7 @@
+ #include <machine/smp.h>
+ 
+ #include <x86/apicreg.h>
++#include <x86/init.h>
+ 
+ #include <xen/xen-os.h>
+ #include <xen/error.h>
+@@ -64,6 +65,8 @@
+ #include <contrib/xen/hvm/params.h>
+ #include <contrib/xen/vcpu.h>
+ 
++#include <dev/xen/timer/timer.h>
++
+ /*--------------------------- Forward Declarations ---------------------------*/
+ static void xen_hvm_cpu_init(void);
+ 
+@@ -302,6 +305,9 @@ xen_early_init(void)
+ 	if (xen_initial_domain())
+ 	    /* Fixup video console information in case Xen changed the mode. */
+ 	    fixup_console();
++
++	/* If the shared info page is mapped xen_delay() is usable. */
++	init_ops.early_delay = xen_delay;
+ }
+ 
+ static int

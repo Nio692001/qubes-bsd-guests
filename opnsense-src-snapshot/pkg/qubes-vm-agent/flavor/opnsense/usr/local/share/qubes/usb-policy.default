@@ -1,0 +1,4 @@
+# USB policy for OPNsense qubes (qubes-vm-agent-opnsense 0.1.3.11; owner 2026-12-12): no HID in a firewall qube
+# (keyboards, mice, any device with a HID interface, also as part of a composite device); storage and others attach.
+# To change it, root writes /etc/qubes/usb-policy (root-owned, not group/world writable); an empty one denies nothing.
+deny-class 03

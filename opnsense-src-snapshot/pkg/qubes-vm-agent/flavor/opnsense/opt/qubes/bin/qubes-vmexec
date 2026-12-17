@@ -1,0 +1,34 @@
+#!/bin/sh
+# qubes-vmexec, sh version for OPNsense (2026-12-11): same decoding as the C version in
+# src/qubes-vmexec.c and upstream v4.3.48 qubesagent/vmexec.py, for qubes whose FreeBSD ABI (OPNsense 26.7 is
+# FreeBSD 14) we have no compiler for yet. Parts split on '+'; only [A-Za-z0-9._-]; '--' is '-', '-HH'
+# (capital hex) is byte 0xHH (not 00); then exec.
+die() { echo "Decode error: $*" >&2; exit 1; }
+[ $# -eq 1 ] || { echo "This service requires exactly one argument" >&2; exit 1; }
+arg=$1
+case "$arg" in *[!A-Za-z0-9._+-]*) die "illegal characters found" ;; esac
+rest=$arg; more=1
+set --
+while [ $more = 1 ]; do
+	case "$rest" in
+	*+*) p=${rest%%+*}; rest=${rest#*+} ;;
+	*) p=$rest; more=0 ;;
+	esac
+	fmt=
+	while [ -n "$p" ]; do
+		c=${p%"${p#?}"}; p=${p#?}
+		if [ "$c" != - ]; then fmt=$fmt$c; continue; fi
+		case "$p" in
+		-*) fmt=$fmt-; p=${p#?} ;;
+		[0-9A-F][0-9A-F]*)
+			h=${p%"${p#??}"}; p=${p#??}
+			v=$((0x$h)); [ $v -eq 0 ] && die "NUL byte in argument"
+			fmt=$fmt\\$(printf %03o $v) ;;
+		*) die "'-' can be used only in '-HH' or '--'" ;;
+		esac
+	done
+	val=$(printf -- "${fmt}x"); val=${val%x}
+	set -- "$@" "$val"
+done
+[ -n "$1" ] || die "empty command"
+exec "$@"

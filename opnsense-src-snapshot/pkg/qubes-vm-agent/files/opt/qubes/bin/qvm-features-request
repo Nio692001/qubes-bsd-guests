@@ -1,0 +1,56 @@
+#!/bin/sh
+# qvm-features-request for BSD qubes (spec, 2026-12). sh port of upstream qubes-core-agent-linux
+# v4.3.48 misc/qvm-features-request (Python):
+#   qvm-features-request [--commit] [NAME=VALUE ...]
+# Each NAME=VALUE is written to qubesdb as /features-request/NAME (the path must be <= 63 chars); with
+# --commit, 'qrexec-client-vm dom0 qubes.FeaturesRequest' then asks dom0 to read them. As upstream: nothing is
+# done when qubesdb doesn't answer (an image build, a chroot), and the exit code is 1 if any request
+# was refused or the commit failed.
+# Checked here before anything is written (dom0 refuses the WHOLE request for one bad value, point 1):
+# NAME in [A-Za-z0-9._-], VALUE only [A-Za-z0-9-.,_= ] (may be empty). A refused pair is reported and skipped.
+# Test mode (no qubesdb, no dom0): QVM_FR_DIR=DIR writes each request to the file DIR/features-request/NAME
+# and --commit only appends 'commit' to DIR/commits.
+P=/opt/qubes/bin
+commit=0; err=0
+for a; do [ "$a" = --commit ] && commit=1; done
+# test hook (2026-12-12): test hooks only when QUBES_TEST_ROOT/.qubes-test-hooks exists (builder tests; never shipped)
+[ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] || QVM_FR_DIR=
+if [ -z "${QVM_FR_DIR:-}" ]; then
+	[ -x $P/qubesdb-write ] || { echo "qvm-features-request: no qubesdb-write" >&2; exit 1; }
+	# not a running qube (an image build, a chroot): no qubesdb to answer. (0.1.3.1: was a pgrep for the
+	# qrexec-agent process, which missed the agent as the FreeBSD images run it, so nothing reached dom0.)
+	$P/qubesdb-read /name >/dev/null 2>&1 || exit 0
+fi
+for a; do
+	[ "$a" = --commit ] && continue
+	case "$a" in
+	*=*) ;;
+	*) echo "qvm-features-request: invalid feature request token: '$a'" >&2; err=1; continue ;;
+	esac
+	name=${a%%=*}; value=${a#*=}
+	path=/features-request/$name
+	if [ -z "$name" ] || ! printf '%s' "$name" | grep -Eqx '[A-Za-z0-9._-]+'; then
+		echo "qvm-features-request: bad feature name '$name', ignoring" >&2; err=1; continue
+	fi
+	if [ ${#path} -gt 63 ]; then
+		echo "qvm-features-request: feature '$name' too long, ignoring" >&2; err=1; continue
+	fi
+	if [ -n "$value" ] && ! printf '%s' "$value" | grep -Eqx '[A-Za-z0-9.,_= -]+'; then
+		echo "qvm-features-request: value of '$name' has characters dom0 refuses, ignoring" >&2; err=1; continue
+	fi
+	case "$value" in *'
+'*) echo "qvm-features-request: value of '$name' has a newline, ignoring" >&2; err=1; continue ;; esac
+	if [ -n "${QVM_FR_DIR:-}" ]; then
+		mkdir -p "$QVM_FR_DIR/features-request" && printf '%s' "$value" > "$QVM_FR_DIR$path" || err=1
+	else
+		$P/qubesdb-write "$path" "$value" || { echo "qvm-features-request: qubesdb-write $path failed" >&2; err=1; }
+	fi
+done
+if [ $commit = 1 ]; then
+	if [ -n "${QVM_FR_DIR:-}" ]; then
+		echo commit >> "$QVM_FR_DIR/commits"
+	elif ! $P/qrexec-client-vm dom0 qubes.FeaturesRequest < /dev/null > /dev/null; then
+		echo "qvm-features-request: 'qrexec-client-vm dom0 qubes.FeaturesRequest' failed" >&2; err=1
+	fi
+fi
+exit $err

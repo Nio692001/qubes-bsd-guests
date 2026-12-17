@@ -1,0 +1,5 @@
+kind: git file
+upstream: https://github.com/QubesOS/qubes-core-agent-linux release4.3, commit e1cf5585 (short hash on record)
+file: qubesagent/firewall.py, unchanged, sha256 1c7f00bc60cbb5b6d240e46fa70815665607ccc0cb4e8f8f96eb90005c75396d (+ an empty qubesagent/__init__.py)
+use: installed next to guest/qubes-firewall-pf (the pf backend) in the FreeBSD netvms, OPNsense and OpenBSD. Bundled unchanged at pkg/qubes-vm-agent/flavor/freebsd/opt/qubes/lib/python/qubesagent/firewall.py (matching this sha256) and fetched/verified from commit e1cf5585 by build/build-agents-from-source.sh.
+verified: recorded sha256 of qubesagent/firewall.py from release4.3 commit e1cf5585 (not re-fetched from upstream when generating this snapshot); during future builds, build/build-agents-from-source.sh clones commit e1cf5585 and verifies this sha256 before staging.

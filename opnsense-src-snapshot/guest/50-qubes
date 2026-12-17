@@ -1,0 +1,22 @@
+#!/bin/sh
+# OPNsense start hook (rc.syshook.d/start, after OPNsense has configured the system): the qrexec agent, the
+# permanent ARP entry for the Qubes gateway on the uplink (the upstream netvm's side of a Qubes vif is always
+# fe:ff:ff:ff:ff:ff), and, when qubesdb says this qube provides network, the netvm part (qubes-netvm-setup-opnsense).
+# qubesdb-daemon was started by the early hook 30-qubes.
+P=/opt/qubes/bin; L=/var/log/qubes/start.log
+export XENSTORED_PATH=/dev/xen/xenstore
+mkdir -p /var/log/qubes /var/run/qubes
+echo "start $(date '+%F %T')" > $L
+pgrep -U 0 -x qubesdb-daemon >/dev/null || (nohup $P/qubesdb-daemon 0 > /var/log/qubes/qubesdb.log 2>&1 < /dev/null &)
+# v2 (v2, 2026-12-06): qubesdb-daemon forks itself when ready, so it can't sit under daemon(8)
+# directly; a check every 2 s (a shell loop under daemon(8), as the FreeBSD qubes_agent 7.1 has) starts it again
+# when no copy runs. qubes-firewall-pf v2 keeps its rules meanwhile and is restarted by its own supervisor.
+[ -f /var/run/qubes/qubesdb-sup.pid ] && pkill -U 0 -F /var/run/qubes/qubesdb-sup.pid
+/usr/sbin/daemon -f -P /var/run/qubes/qubesdb-sup.pid -o /var/log/qubes/qubesdb-sup.log \
+    /bin/sh -c 'export XENSTORED_PATH=/dev/xen/xenstore; while sleep 2; do pgrep -U 0 -x qubesdb-daemon >/dev/null && continue; echo "$(date): qubesdb-daemon gone, starting it"; '$P'/qubesdb-daemon 0 >> /var/log/qubes/qubesdb.log 2>&1; done'
+pkill -U 0 -x qrexec-agent; (nohup $P/qrexec-agent --no-fork-server > /var/log/qubes/qrexec-agent.log 2>&1 < /dev/null &)
+q() { timeout 3 $P/qubesdb-read "$@" 2>/dev/null; }
+gw=$(q /qubes-gateway) && IF=$(ifconfig -l | tr ' ' '\n' | grep -E '^xn[0-9]' | head -1) && [ -n "$IF" ] && {
+    q /net-config/$(ifconfig "$IF" ether | awk '/ether/ {print $2}')/custom >/dev/null || arp -S "$gw" fe:ff:ff:ff:ff:ff >> $L 2>&1
+    echo "uplink $IF gateway $gw" >> $L; }
+$P/qubes-netvm-setup-opnsense >> $L 2>&1

@@ -1,0 +1,31 @@
+#!/bin/sh
+# qubes.USBAttach for FreeBSD guests (qvhci, Qubes BSD 2026-12-11, v3): same contract as qubes-usb-proxy's
+# Linux service: stdin "BACKEND BUSID"; exits 0 once qvhci-import has plugged the device in. v2 waits for the
+# state file instead of a SIGHUP: OPNsense starts services with SIGHUP ignored, so a HUP trap never fired there.
+# v3: the bridge's stderr goes to a log next to the state file and is reported on failure.
+set -u
+PATH=/opt/qubes/bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
+trap '' HUP
+read domain busid
+case "$domain$busid" in *[!A-Za-z0-9_.:-]*) echo "bad argument" >&2; exit 1;; esac
+mkdir -p /var/run/qubes
+statefile="/var/run/qubes/usb-import-${domain}-${busid}.state"
+log="/var/run/qubes/usb-import-${domain}-${busid}.log"
+rm -f "$statefile"
+kldstat -q -n qvhci.ko || kldload qvhci || exit 1
+qrexec-client-vm "$domain" "qubes.USB+$busid" /opt/qubes/libexec/qvhci-import "$statefile" \
+    </dev/null >/dev/null 2>"$log" &
+pid=$!
+n=0
+while [ $n -lt 150 ]; do
+    [ -s "$statefile" ] && exit 0
+    if ! kill -0 $pid 2>/dev/null; then
+        wait $pid; rc=$?; [ $rc = 0 ] && rc=1
+        echo "qrexec-client-vm/qvhci-import ended (rc $rc): $(tail -3 "$log" | tr '\n' ' ' | tr -cd '[:print:]')" >&2
+        exit $rc
+    fi
+    sleep 0.2; n=$((n+1))
+done
+echo "attach timeout: $(tail -3 "$log" | tr '\n' ' ' | tr -cd '[:print:]')" >&2
+kill $pid 2>/dev/null
+exit 1

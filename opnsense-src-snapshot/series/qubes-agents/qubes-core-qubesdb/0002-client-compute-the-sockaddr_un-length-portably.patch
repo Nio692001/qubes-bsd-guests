@@ -1,0 +1,29 @@
+diff --git a/client/qdb-client.c b/client/qdb-client.c
+index 1406c83..356475d 100644
+--- a/client/qdb-client.c
++++ b/client/qdb-client.c
+@@ -1,5 +1,6 @@
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <stddef.h>
+ #include <string.h>
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -120,7 +121,7 @@ static int connect_to_daemon(struct qdb_handle *qh) {
+         snprintf(remote.sun_path, sizeof(remote.sun_path), QDB_DAEMON_LOCAL_RW_PATH);
+     }
+ 
+-    len = strlen(remote.sun_path) + sizeof(remote.sun_family);
++    len = offsetof(struct sockaddr_un, sun_path) + strlen(remote.sun_path);
+     if (connect(fd, (struct sockaddr *) &remote, len) != -1) {
+         goto success;
+     }
+@@ -142,7 +143,7 @@ static int connect_to_daemon(struct qdb_handle *qh) {
+         snprintf(remote.sun_path, sizeof(remote.sun_path), QDB_DAEMON_LOCAL_RO_PATH);
+     }
+ 
+-    len = strlen(remote.sun_path) + sizeof(remote.sun_family);
++    len = offsetof(struct sockaddr_un, sun_path) + strlen(remote.sun_path);
+     if (connect(fd, (struct sockaddr *) &remote, len) != -1) {
+         goto success;
+     }

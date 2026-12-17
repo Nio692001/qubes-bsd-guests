@@ -19,6 +19,12 @@ tree falls under one of the rows below.
 | `common/qrexec-bsd/` | QubesOS qubes-core-qrexec 662cbf08, qubes-core-qubesdb 54ce9b26 | GPL-2.0-or-later | |
 | `common/gui-agent-bsd/` | QubesOS qubes-gui-agent-linux 2ff799ab (after v4.4.2) | GPL-2.0-or-later | Patch 0001 changes `xf86-video-dummy/src/dummy_driver.c` and adds `noglamor.h`: that driver is MIT/X11 (its COPYING), and the change keeps that licence. `xf86-input-mfndev/src/qubes.c` carries both an X11 permission notice and a GPL-2.0-or-later notice; the change keeps both. |
 | `common/audio-sndio/` | sndio 1.10 (github.com/ratchov/sndio 602b48f5) | ISC | `sio_qubes.c` carries an ISC-style header |
+| `opnsense-src-snapshot/pkg/opn-kernel/series/`, `opnsense-src-snapshot/series/` | FreeBSD 15.1 / OPNsense 26.7.11 `sys/` | BSD-2-Clause / MIT | Matches each patched upstream kernel file |
+| `opnsense-src-snapshot/pkg/qubes-vm-agent/xenvchan/` | Xen 4.21.0 `libxenvchan` | LGPL-2.1-only | Upstream Xen userland library plus FreeBSD guards |
+| `opnsense-src-snapshot/pkg/qubes-vm-agent/`, `opnsense-src-snapshot/guest/`, `opnsense-src-snapshot/build/`, `opnsense-src-snapshot/tests/` | QubesOS `qubes-core-agent-linux` / `qrexec` / `qubesdb` | GPL-2.0-only / GPL-2.0-or-later | Matches upstream components (`firewall.py`, `qubesdb.py`, RPC scripts); standalone FreeBSD/OPNsense packaging helpers follow BSD-2-Clause |
+| `opnsense-src-snapshot/pkg/opn-kernel/pkg/`, `opnsense-src-snapshot/pkg/opn-kernel/build-opn-kernel-from-source.sh` | FreeBSD / OPNsense packaging | BSD-2-Clause | Kernel builder, package hooks, and `qubes-opn-kernel` helper |
+| `opnsense-src-snapshot/ovmfxen/` | TianoCore EDK II `edk2-stable202608` (`OvmfXen`) | BSD-2-Clause-Patent | Build script for unpatched upstream `OvmfXen` firmware |
+| `opnsense-src-snapshot/pins/` | data | (no licence needed) | Pinned upstream digests and signed OPNsense checksum manifests |
 | `docs/`, `dom0/`, `.github/`, top-level `*.md` | new | CC-BY-4.0 for text (suggested; owner's choice) | |
 
 ## What was checked, and how (2026-12-13)

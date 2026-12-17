@@ -1,0 +1,6 @@
+#!/bin/sh
+# qubes.VMRootShell (2026-12): as qubes.VMShell, run as root (rpc-config force-user root). 0.1.4.5: drop-ins in
+# /etc/qubes/vmshell.d first, with QUBES_VMSHELL_USER=root (a drop-in can skip the per-user D-Bus for root).
+QUBES_VMSHELL_USER=root; export QUBES_VMSHELL_USER
+. /opt/qubes/libexec/qubes-vmshell-hook
+exec /usr/local/bin/bash

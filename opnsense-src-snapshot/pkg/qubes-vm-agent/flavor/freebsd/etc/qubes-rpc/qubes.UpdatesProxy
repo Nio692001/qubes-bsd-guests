@@ -1,0 +1,8 @@
+#!/bin/sh
+# qubes.UpdatesProxy for BSD network qubes (2026-12-13): upstream links this service to
+# /dev/tcp/127.0.0.1/8082; here nc does the same (stdin to the proxy, -N: pass on the end of stdin).
+# qubes-vm-agent 0.1.4.14: only where this qube serves updates (Qubes service qubes-updates-proxy on, the proxy started by
+# qubes-netvm-setup in a network qube). Elsewhere 127.0.0.1:8082 is not the proxy: in a template it is the updates
+# forwarder (rc.d qubes_updates_proxy, inetd), which would send the call straight back out; so refuse instead.
+[ "$(/opt/qubes/bin/qubesdb-read /qubes-service/qubes-updates-proxy 2>/dev/null)" = 1 ] || { echo "qubes.UpdatesProxy: this qube does not serve updates (service qubes-updates-proxy is off)" >&2; exit 1; }
+exec nc -N 127.0.0.1 8082

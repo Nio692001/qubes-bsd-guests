@@ -1,0 +1,18 @@
+#!/bin/sh
+# upgrades-status-notify for BSD qubes (2026-12-11); as upstream v4.3.48 package-managers/upgrades-status-notify:
+# tells dom0 through qubes.NotifyUpdates whether updates are pending (echo 1) or not (echo 0); dom0 sets the
+# template's updates-available feature from it. 'started-by-init' as $1: run from the periodic check
+# (rc.d qubes_update_check); otherwise only in a template or standalone (/qubes-vm-persistence full).
+# 'skip-refresh' as $1 is passed to upgrades-installed-check.
+P=/opt/qubes
+if [ "${1:-}" != started-by-init ]; then
+	[ "$(timeout 3 $P/bin/qubesdb-read /qubes-vm-persistence 2>/dev/null)" = full ] || exit 0
+fi
+arg=; [ "${1:-}" = skip-refresh ] && arg=skip-refresh
+r=$($P/libexec/upgrades-installed-check $arg 2>/dev/null)
+case "$r" in
+true) v=0 ;;
+false) v=1 ;;
+*) logger -t qubes-update-check "could not tell whether updates are pending"; exit 0 ;;
+esac
+$P/bin/qrexec-client-vm dom0 qubes.NotifyUpdates /bin/sh -c "echo $v" && logger -t qubes-update-check "told dom0: updates-available=$v"

@@ -1,0 +1,444 @@
+#!/bin/sh
+# qubes-opn-kernel status | enable [hvm|pvh] | disable [--keep-mark]  (qubes-vm-kernel-opnsense, 2026-12-16)
+# The package puts the Qubes OPNsense kernel at /boot/kernel.pvh/kernel and changes nothing else: the image's own
+# /boot/kernel stays the one booted until 'enable'. enable writes a marked block into /boot/loader.conf.local
+# (OPNsense regenerates /boot/loader.conf, never .local): kernel="kernel.pvh", module_path /boot/kernel.pvh first (26.7.11_1
+# ships the kernel's own modules there; /boot/kernel stays behind it); 'enable pvh' adds the console keys a PVH boot through OvmfXen needs
+# (console="efi", no serial or dual console, no menu, no wait). Earlier lines for those keys are moved out (the file is
+# copied to /var/backups/loader.conf.local-<time> before each change). Then (26.7_4) it runs the agent's
+# 'qubes-opn-netvm enable' (agent >= 0.1.3.10): the net-qube pair vif-route-qubes v4 + hw.xnb.hotplug_wait=1, which
+# that command owns and checks against the kernel booted next (ours has series 0002). disable removes the block and
+# any line that still names kernel.pvh, so the image's kernel boots again, then 'qubes-opn-netvm recheck' (it turns
+# the pair off when the kernel booted next has no hotplug_wait). Takes effect at the next boot. The choice is
+# remembered in /var/db/qubes/opn-kernel.enabled (the package's post-install enables again after an upgrade);
+# disable --keep-mark (the package's pre-deinstall) keeps it. QUBES_ROOT=<dir>: act on that root (tests, image builds).
+# 26.7.11_1 refused a plain 'enable' on a qube running HVM (override file /usr/local/etc/qubes/opn-kernel-allow-hvm).
+# 26.7.11_4 (2026-12-16; HVM and PVH support: sys-net and sys-firewall, each HVM and PVH): both modes are supported, no
+# override file. 'enable hvm' manages only kernel= and module_path= (the owner's console, boot_serial ... lines stay where they
+# are: an HVM boot keeps its own console); 'enable pvh' adds the PVH console keys as before. Plain 'enable' picks the mode the qube
+# runs (the Xen platform PCI device is there, sysctl dev.xenpci: hvm; else pvh). Switching pvh -> hvm while enabled puts the
+# console-key lines enable pvh moved out back into loader.conf.local (they leave the saved file); hvm -> pvh moves them out once.
+# The mode file remembers the mode; the package's post-install re-enables with that mode word (never by detection), so an
+# upgrade keeps HVM or PVH as chosen. Test hook (A2 rule): QUBES_VIRT_MODE=pvh|hvm only with QUBES_TEST_ROOT/.qubes-test-hooks.
+# 26.7.11_2 (2026-12-13): enable keeps every line it moves out (kernel=, module_path=, console keys ...) in /var/db/qubes/opn-kernel.saved
+# (root 0600); disable (and so the package's pre-deinstall) puts exactly those lines back and removes the file, so the qube boots
+# what it booted before enable (for example kernel="kernel.2611r"), not the image's /boot/kernel. A second enable while
+# enabled keeps the saved originals (only lines moved out for the first time are added; our own block is never saved); lines that
+# name kernel.pvh are never saved. With no saved file disable behaves as before (stock: the image's kernel).
+set -u
+R=${QUBES_ROOT:-}; F=$R/boot/loader.conf.local; K=$R/boot/kernel.pvh/kernel; M=$R/var/db/qubes/opn-kernel.enabled
+N=$R/usr/local/sbin/qubes-opn-netvm; SV=$R/var/db/qubes/opn-kernel.saved
+B='# >>> qubes-vm-kernel-opnsense (qubes-opn-kernel enable; remove with qubes-opn-kernel disable)'; E='# <<< qubes-vm-kernel-opnsense'
+KEYS='kernel module_path'
+PKEYS='console boot_serial boot_multicons autoboot_delay beastie_disable'
+sum() { sha256 -q "$1" 2>/dev/null || sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+backup() { [ -f "$F" ] && [ ! -L "$F" ] || return 0; mkdir -p "$R/var/backups" && cp -p "$F" "$R/var/backups/loader.conf.local-$(date +%Y%m%d%H%M%S)"; }
+check_reg() { if [ -L "$1" ] || [ -e "$1" ]; then [ -f "$1" ] && [ ! -L "$1" ]; else return 0; fi; }
+IS_PVH_AWK='
+function normpath(p,   abs, n, segs, i, s, d, out, res) {
+	sub(/^[ \t]+/, "", p); sub(/[ \t]+$/, "", p)
+	if (p == "") return ""
+	abs = (substr(p, 1, 1) == "/") ? 1 : 0
+	n = split(p, segs, "/")
+	d = 0
+	for (i = 1; i <= n; i++) {
+		s = segs[i]
+		if (s == "" || s == ".") continue
+		if (s == "..") {
+			if (d > 0 && out[d] != "..") d--
+			else if (!abs) out[++d] = ".."
+			continue
+		}
+		out[++d] = s
+	}
+	res = abs ? "/" : ""
+	for (i = 1; i <= d; i++) res = res (i > 1 ? "/" : "") out[i]
+	return res
+}
+function is_pvh_path(p,   np) {
+	np = normpath(p)
+	if (np == "kernel.pvh" || np == "/boot/kernel.pvh" || np == "boot/kernel.pvh") return 1
+	if (substr(np, 1, 11) == "kernel.pvh/" || substr(np, 1, 17) == "/boot/kernel.pvh/" || substr(np, 1, 16) == "boot/kernel.pvh/") return 1
+	return 0
+}
+function is_pvh(line,   l, eq, key, r, q, i, len, c, val, n, parts, k) {
+	l = line; sub(/\r$/, "", l); sub(/^[ \t]+/, "", l)
+	if (l == "" || substr(l, 1, 1) == "#") return 0
+	eq = index(l, "="); if (eq <= 1) return 0
+	key = substr(l, 1, eq - 1); sub(/[ \t]+$/, "", key)
+	if (key != "kernel" && key != "module_path") return 0
+	r = substr(l, eq + 1); sub(/^[ \t]+/, "", r)
+	q = substr(r, 1, 1); val = ""; len = length(r)
+	if (q == "\"" || q == "\047") {
+		for (i = 2; i <= len; i++) {
+			c = substr(r, i, 1)
+			if (c == "\\" && i < len) { i++; val = val substr(r, i, 1) }
+			else if (c == q) break
+			else val = val c
+		}
+	} else {
+		for (i = 1; i <= len; i++) {
+			c = substr(r, i, 1)
+			if (c == "#" || c == " " || c == "\t") break
+			if (c == "\\" && i < len) { i++; val = val substr(r, i, 1) }
+			else val = val c
+		}
+	}
+	if (key == "kernel") return is_pvh_path(val)
+	n = split(val, parts, ";")
+	for (k = 1; k <= n; k++) {
+		if (is_pvh_path(parts[k])) return 1
+	}
+	return 0
+}
+function pvh_opt_idx(s) {
+	if (s == "console=\"efi\"") return 1
+	if (s == "boot_serial=\"NO\"") return 2
+	if (s == "boot_multicons=\"NO\"") return 3
+	if (s == "autoboot_delay=\"-1\"") return 4
+	if (s == "beastie_disable=\"YES\"") return 5
+	return 0
+}
+function damaged_prefix_len(   i, l1, l2, s, lastp, idx) {
+	if (blkn < 2) return 0
+	l1 = blk[1]; sub(/[ \t\r]+$/, "", l1)
+	l2 = (blkn >= 3 ? blk[2] : ""); sub(/[ \t\r]+$/, "", l2)
+	if (l1 != "kernel=\"kernel.pvh\"") return 0
+	if (l2 != "module_path=\"/boot/kernel.pvh;/boot/kernel;/boot/modules\"" && pvh_opt_idx(l2) == 0) return 0
+	i = (l2 == "module_path=\"/boot/kernel.pvh;/boot/kernel;/boot/modules\"" ? 3 : 2)
+	lastp = 0
+	while (i < blkn) {
+		s = blk[i]; sub(/[ \t\r]+$/, "", s)
+		idx = pvh_opt_idx(s)
+		if (idx > lastp) { lastp = idx; i++; continue }
+		break
+	}
+	return i
+}
+'
+# without our block; keys given: also without lines setting those keys
+strip() {
+	rm -f "$F.qmoved" "$F.qtmp" 2>/dev/null || return 1
+	( : > "$F.qmoved" && : > "$F.qtmp" ) 2>/dev/null || return 1
+	[ -f "$F" ] || return 0
+	awk -v b="$B" -v e="$E" -v mv="$F.qmoved" -v keys="$*" "$IS_PVH_AWK"'
+	BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) want[k[i]] = 1 }
+	function emit(raw,   l, key) {
+		l = raw; sub(/\r$/, "", l); sub(/^[ \t]+/, "", l)
+		key = l; sub(/[ \t]*=.*/, "", key)
+		if ((key in want) && l ~ /=/) {
+			print "qubes-opn-kernel: moved out: " raw > "/dev/stderr"
+			print raw > mv
+			return
+		}
+		print raw
+	}
+	function flush_unclosed(   i, d) {
+		if (keys == "") {
+			d = damaged_prefix_len()
+			if (d > 0) {
+				for (i = d; i < blkn; i++) emit(blk[i])
+				return
+			}
+		}
+		print blk[0]
+		for (i = 1; i < blkn; i++) emit(blk[i])
+	}
+	{
+		l = $0; sub(/\r$/, "", l)
+		if (!inblk && l == b) { inblk = 1; blkn = 0; blk[blkn++] = $0; next }
+		if (inblk) {
+			if (l == e) { inblk = 0; blkn = 0; next }
+			if (l == b) {
+				flush_unclosed()
+				blkn = 0
+				blk[blkn++] = $0
+				next
+			}
+			blk[blkn++] = $0; next
+		}
+		emit($0)
+	}
+	END {
+		if (inblk) flush_unclosed()
+	}' "$F" > "$F.qtmp" || return 1
+}
+on() {
+	[ -f "$F" ] && [ ! -L "$F" ] || return 1
+	awk -v b="$B" -v e="$E" '{ l = $0; sub(/\r$/, "", l); if (l == b) { inblk = 1; next } if (inblk && l == e) { f = 1; exit 0 } } END { exit (f ? 0 : 1) }' "$F"
+}
+filter_non_pvh() {
+	awk "$IS_PVH_AWK"'
+	!is_pvh($0) { print }
+	' "$1" > "$2"
+}
+netvm() { [ -x "$N" ] || { echo "qubes-opn-kernel: no $N (qubes-vm-agent-opnsense >= 0.1.3.10): the net-qube pair is not set" >&2; return 1; }; QUBES_ROOT="$R" "$N" "$@"; }
+case "${1:-status}" in
+status)
+	[ -f "$K" ] && [ ! -L "$K" ] && echo "kernel: /boot/kernel.pvh/kernel $(sum "$K")" || echo "kernel: none in /boot/kernel.pvh"
+	[ -f "$R/boot/kernel.pvh.prev/kernel" ] && [ ! -L "$R/boot/kernel.pvh.prev/kernel" ] && echo "previous: /boot/kernel.pvh.prev/kernel (boot it once with: boot kernel.pvh.prev at the loader prompt)"
+	if on; then
+		if [ -f "$M" ] && [ ! -L "$M" ]; then
+			sm=$(cat "$M" 2>/dev/null || echo ?)
+		elif [ -L "$M" ] || [ -e "$M" ]; then
+			sm="invalid(non-regular)"
+		else
+			sm="?"
+		fi
+		echo "enabled: yes ($sm)"
+		awk -v b="$B" -v e="$E" '{ l = $0; sub(/\r$/, "", l); if (!inblk && l == b) { inblk = 1; blkn = 0; blk[blkn++] = $0; next } if (inblk) { if (l == e) { for (i = 0; i < blkn; i++) print blk[i]; print $0; inblk = 0; blkn = 0; next } if (l == b) { blkn = 0; blk[blkn++] = $0; next } blk[blkn++] = $0; next } }' "$F"
+	else
+		echo "enabled: no"
+	fi
+	[ -f "$SV" ] && [ ! -L "$SV" ] && [ -s "$SV" ] && { echo "saved (put back by disable):"; sed 's/^/  /' "$SV"; }
+	netvm status 2>&1 | sed 's/^/netvm /'
+	[ -z "$R" ] && echo "running: $(sysctl -n kern.bootfile 2>/dev/null) $(uname -v 2>/dev/null)"
+	exit 0 ;;
+enable)
+	[ "$#" -le 2 ] || exit 64
+	case "${2:-}" in
+	pvh|hvm) mode=$2 ;;
+	'') mode= ;;
+	*) echo "usage: qubes-opn-kernel status | enable [hvm|pvh] | disable [--keep-mark]" >&2; exit 64 ;;
+	esac
+	[ -f "$K" ] && [ ! -L "$K" ] || { echo "qubes-opn-kernel: no $K" >&2; exit 1; }
+	virt=; [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && virt=${QUBES_VIRT_MODE:-}
+	[ -n "$virt" ] || { sysctl -N dev.xenpci >/dev/null 2>&1 && virt=hvm || virt=pvh; }
+	case "$virt" in hvm|pvh) ;; *) echo "qubes-opn-kernel: FAILED: unknown virtualization mode '$virt'" >&2; exit 1 ;; esac
+	[ -n "$mode" ] || { mode=$virt; echo "qubes-opn-kernel: this qube runs $virt: $mode mode" >&2; }
+	keys=$KEYS; [ $mode = pvh ] && keys="$KEYS $PKEYS"
+	for _p in "$F" "$SV" "$M" "$SV.qbak" "$M.qbak" "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$F.qrestore" "$SV.qtmp" "$SV.qtmp2" "$M.qtmp"; do
+		check_reg "$_p" || { echo "qubes-opn-kernel: FAILED: $_p is not a regular file" >&2; exit 1; }
+	done
+	rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$F.qrestore" "$SV.qtmp" "$SV.qtmp2" "$M.qtmp" 2>/dev/null || { echo "qubes-opn-kernel: FAILED to clear staging files" >&2; exit 1; }
+	was=0; trailing_unclosed=0; bad_unclosed=0
+	if [ -f "$F" ]; then
+		awk -v b="$B" -v e="$E" "$IS_PVH_AWK"'
+		{ l = $0; sub(/\r$/, "", l)
+		  if (!inblk && l == b) { inblk = 1; blkn = 0; tp = 0; blk[blkn++] = $0; next }
+		  if (inblk) {
+		    if (l == e) { hc = 1; inblk = 0; blkn = 0; tp = 0; next }
+		    if (l == b) {
+		      if (tp || damaged_prefix_len() > 0) bad = 1
+		      blkn = 0; tp = 0; blk[blkn++] = $0; next
+		    }
+		    if (is_pvh($0)) tp = 1
+		    blk[blkn++] = $0; next
+		  }
+		}
+		END {
+		  if (inblk && (tp || damaged_prefix_len() > 0)) bad = 1
+		  exit 10 + (hc ? 1 : 0) + (inblk ? 2 : 0) + (bad ? 4 : 0)
+		}' "$F"
+		orc=$?
+		case "$orc" in
+		10) was=0; trailing_unclosed=0; bad_unclosed=0 ;;
+		11) was=1; trailing_unclosed=0; bad_unclosed=0 ;;
+		12) was=0; trailing_unclosed=1; bad_unclosed=0 ;;
+		13) was=1; trailing_unclosed=1; bad_unclosed=0 ;;
+		14) was=0; trailing_unclosed=0; bad_unclosed=1 ;;
+		15) was=1; trailing_unclosed=0; bad_unclosed=1 ;;
+		16) was=0; trailing_unclosed=1; bad_unclosed=1 ;;
+		17) was=1; trailing_unclosed=1; bad_unclosed=1 ;;
+		*) echo "qubes-opn-kernel: FAILED to inspect $F" >&2; exit 1 ;;
+		esac
+	fi
+	if [ "$bad_unclosed" = 1 ] || { [ "$trailing_unclosed" = 1 ] && { [ -f "$SV" ] || [ "$was" = 1 ]; }; }; then
+		echo "qubes-opn-kernel: FAILED: unclosed managed block in $F while recovery or kernel.pvh state exists; repair $F or run disable first" >&2
+		exit 1
+	fi
+	backup || { echo "qubes-opn-kernel: FAILED to back up $F" >&2; exit 1; }
+	# Create public state dirs before umask 077 so non-root status can read opn-kernel.enabled.
+	mkdir -m 755 -p "${SV%/*}" "${M%/*}" || { echo "qubes-opn-kernel: FAILED to create state directory" >&2; exit 1; }
+	# Scratch files can contain settings from the private saved file.
+	original_umask=$(umask)
+	umask 077
+	strip $keys || { rm -f "$F.qtmp" "$F.qmoved"; echo "qubes-opn-kernel: FAILED to read $F" >&2; exit 1; }
+	# keep what was moved out (not kernel.pvh lines); keep existing saved originals and preserve key-winner ordering
+	( : > "$SV.qtmp" ) 2>/dev/null || { rm -f "$F.qtmp" "$F.qmoved" "$SV.qtmp"; echo "qubes-opn-kernel: FAILED to stage $SV" >&2; exit 1; }
+	has_sv_in=0
+	if [ -s "$SV" ]; then
+		filter_non_pvh "$SV" "$SV.qtmp" || { rm -f "$F.qtmp" "$F.qmoved" "$SV.qtmp"; echo "qubes-opn-kernel: FAILED to filter existing saved lines" >&2; exit 1; }
+		[ -s "$SV.qtmp" ] && has_sv_in=1
+	fi
+	filter_non_pvh "$F.qmoved" "$F.qmoved2" || {
+		rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp"
+		echo "qubes-opn-kernel: FAILED to filter moved lines" >&2
+		exit 1
+	}
+	if [ $has_sv_in = 0 ]; then
+		cat "$F.qmoved2" > "$SV.qtmp" || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp"; exit 1; }
+	else
+		while IFS= read -r l || [ -n "$l" ]; do
+			grep -qxF -- "$l" "$SV.qtmp"
+			mrc=$?
+			if [ "$mrc" -gt 1 ]; then
+				rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp"
+				echo "qubes-opn-kernel: FAILED to deduplicate saved lines" >&2
+				exit 1
+			fi
+			skip=0
+			if [ "$mrc" -eq 0 ]; then
+				QLINE="$l" awk '
+				function getkey(s,   t) { t = s; sub(/\r$/, "", t); sub(/^[ \t]+/, "", t); if (index(t, "=") == 0) return ""; sub(/[ \t]*=.*/, "", t); return t }
+				BEGIN { line = ENVIRON["QLINE"]; tk = getkey(line); has_last = 0 }
+				{ if (tk != "" && getkey($0) == tk) { last = $0; has_last = 1 } }
+				END { exit (has_last && last == line ? 0 : 1) }
+				' "$SV.qtmp"
+				arc=$?
+				if [ "$arc" -eq 0 ]; then
+					skip=1
+				elif [ "$arc" -ne 1 ]; then
+					rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp"
+					echo "qubes-opn-kernel: FAILED to check saved key order" >&2
+					exit 1
+				fi
+			fi
+			if [ "$skip" -eq 0 ]; then
+				printf '%s\n' "$l" >> "$SV.qtmp" || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp"; exit 1; }
+			fi
+		done < "$F.qmoved2"
+	fi
+	# hvm: console-key lines an earlier 'enable pvh' moved out go back into loader.conf.local (an HVM boot uses them) and
+	# leave the saved file; kernel= and module_path= stay saved
+	if [ $mode = hvm ] && [ -s "$SV.qtmp" ]; then
+		awk -v pk="$PKEYS" -v rs="$F.qrestore" '
+		BEGIN { n = split(pk, a, " "); for (i = 1; i <= n; i++) p[a[i]] = 1 }
+		{ t = $0; sub(/\r$/, "", t); sub(/^[ \t]+/, "", t); k = ""
+		  if (index(t, "=") > 0) { k = t; sub(/[ \t]*=.*/, "", k) }
+		  if (k in p) print > rs; else print }' "$SV.qtmp" > "$SV.qtmp2" &&
+		mv "$SV.qtmp2" "$SV.qtmp" || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$F.qrestore" "$SV.qtmp" "$SV.qtmp2" "$M.qtmp"; echo "qubes-opn-kernel: FAILED to split saved console lines" >&2; exit 1; }
+		if [ -s "$F.qrestore" ]; then
+			# Keep any newer console settings outside the block last.
+			cat "$F.qtmp" >> "$F.qrestore" && mv "$F.qrestore" "$F.qtmp" || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$F.qrestore" "$SV.qtmp" "$M.qtmp"; echo "qubes-opn-kernel: FAILED to put back console lines" >&2; exit 1; }
+			echo "qubes-opn-kernel: restored saved console settings (hvm)" >&2
+		fi
+		rm -f "$F.qrestore"
+	fi
+	{ echo "$B"; echo 'kernel="kernel.pvh"'; echo 'module_path="/boot/kernel.pvh;/boot/kernel;/boot/modules"'
+	  [ $mode = pvh ] && printf '%s\n' 'console="efi"' 'boot_serial="NO"' 'boot_multicons="NO"' 'autoboot_delay="-1"' 'beastie_disable="YES"'
+	  echo "$E"; } >> "$F.qtmp" || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp"; exit 1; }
+	( echo "$mode" > "$M.qtmp" ) 2>/dev/null || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp"; echo "qubes-opn-kernel: FAILED to stage $M" >&2; exit 1; }
+	chmod 600 "$SV.qtmp" && chmod 644 "$F.qtmp" && chmod 644 "$M.qtmp" || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp"; echo "qubes-opn-kernel: FAILED to set file permissions" >&2; exit 1; }
+	m_bak=0; m_existed=0
+	if [ -f "$M" ]; then
+		m_existed=1
+		rm -f "$M.qbak" && cp -p "$M" "$M.qbak" && m_bak=1 || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp" "$M.qbak"; echo "qubes-opn-kernel: FAILED to back up $M" >&2; exit 1; }
+	fi
+	sv_bak=0; sv_existed=0
+	if [ -f "$SV" ]; then
+		sv_existed=1
+		rm -f "$SV.qbak" && cp -p "$SV" "$SV.qbak" && sv_bak=1 || { rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp" "$SV.qbak" "$M.qbak"; echo "qubes-opn-kernel: FAILED to back up $SV" >&2; exit 1; }
+	fi
+	if ! mv "$M.qtmp" "$M"; then
+		rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$M.qtmp" "$SV.qbak" "$M.qbak"
+		echo "qubes-opn-kernel: FAILED to save $M" >&2
+		exit 1
+	fi
+	if ! mv "$SV.qtmp" "$SV"; then
+		rm -f "$F.qtmp" "$F.qmoved" "$F.qmoved2" "$SV.qtmp" "$SV.qbak"
+		if [ $m_bak = 1 ]; then
+			if mv "$M.qbak" "$M"; then
+				echo "qubes-opn-kernel: FAILED to save $SV (rolled back $M)" >&2
+			else
+				echo "qubes-opn-kernel: CRITICAL: FAILED to save $SV and FAILED to roll back $M; recovery copy kept at $M.qbak" >&2
+			fi
+		elif [ $m_existed = 0 ]; then
+			if rm -f "$M" && [ ! -e "$M" ] && [ ! -L "$M" ]; then
+				echo "qubes-opn-kernel: FAILED to save $SV (removed new $M)" >&2
+			else
+				echo "qubes-opn-kernel: CRITICAL: FAILED to save $SV and FAILED to remove new $M; check $M manually" >&2
+			fi
+		else
+			echo "qubes-opn-kernel: FAILED to save $SV" >&2
+		fi
+		exit 1
+	fi
+	rm -f "$F.qmoved" "$F.qmoved2"
+	if ! mv "$F.qtmp" "$F"; then
+		rm -f "$F.qtmp"
+		if [ $sv_bak = 1 ]; then
+			if mv "$SV.qbak" "$SV"; then
+				echo "qubes-opn-kernel: FAILED to install $F (rolled back $SV)" >&2
+			else
+				echo "qubes-opn-kernel: CRITICAL: FAILED to install $F and FAILED to roll back $SV; recovery copy kept at $SV.qbak" >&2
+			fi
+		elif [ $sv_existed = 0 ]; then
+			if rm -f "$SV" && [ ! -e "$SV" ] && [ ! -L "$SV" ]; then
+				echo "qubes-opn-kernel: FAILED to install $F (removed new $SV)" >&2
+			else
+				echo "qubes-opn-kernel: CRITICAL: FAILED to install $F and FAILED to remove new $SV; check $SV manually" >&2
+			fi
+		else
+			echo "qubes-opn-kernel: FAILED to install $F" >&2
+		fi
+		if [ $m_bak = 1 ]; then
+			if mv "$M.qbak" "$M"; then
+				echo "qubes-opn-kernel: rolled back $M after $F failure" >&2
+			else
+				echo "qubes-opn-kernel: CRITICAL: FAILED to install $F and FAILED to roll back $M; recovery copy kept at $M.qbak" >&2
+			fi
+		elif [ $m_existed = 0 ]; then
+			if rm -f "$M" && [ ! -e "$M" ] && [ ! -L "$M" ]; then
+				echo "qubes-opn-kernel: removed new $M after $F failure" >&2
+			else
+				echo "qubes-opn-kernel: CRITICAL: FAILED to install $F and FAILED to remove new $M; check $M manually" >&2
+			fi
+		fi
+		exit 1
+	fi
+	rm -f "$SV.qbak" "$M.qbak" || echo "qubes-opn-kernel: WARNING: could not remove backup files $SV.qbak $M.qbak" >&2
+	echo "qubes-opn-kernel: enabled ($mode): kernel.pvh boots at the next start"
+	umask "$original_umask"
+	netvm enable || echo "qubes-opn-kernel: WARNING: the net-qube pair (vif-route-qubes v4 + hotplug wait) was not set; a client qube's vif may not connect" >&2
+	exit 0 ;;
+disable)
+	check_reg "$F.qsv" || { echo "qubes-opn-kernel: FAILED: $F.qsv is not a regular file" >&2; exit 1; }
+	rm -f "$F.qsv" 2>/dev/null && [ ! -e "$F.qsv" ] && [ ! -L "$F.qsv" ] || { echo "qubes-opn-kernel: FAILED to clear $F.qsv" >&2; exit 1; }
+	for _p in "$F" "$SV" "$F.qtmp" "$F.qtmp2" "$F.qmoved"; do
+		check_reg "$_p" || { echo "qubes-opn-kernel: FAILED: $_p is not a regular file" >&2; exit 1; }
+	done
+	if [ "${2:-}" != --keep-mark ]; then
+		check_reg "$M" || { echo "qubes-opn-kernel: FAILED: $M is not a regular file" >&2; exit 1; }
+	fi
+	rm -f "$F.qtmp" "$F.qtmp2" "$F.qmoved" 2>/dev/null || { echo "qubes-opn-kernel: FAILED to clear staging files" >&2; exit 1; }
+	if [ "${2:-}" = --keep-mark ]; then
+		backup || echo "qubes-opn-kernel: WARNING: could not back up $F; continuing deinstall restore to keep system bootable" >&2
+	else
+		backup || { echo "qubes-opn-kernel: FAILED to back up $F" >&2; exit 1; }
+	fi
+	strip || { rm -f "$F.qtmp" "$F.qmoved" "$F.qsv"; echo "qubes-opn-kernel: FAILED to read $F" >&2; exit 1; }
+	# a kernel.pvh line outside our block (set by hand or by a bench script) would leave nothing to boot without us
+	filter_non_pvh "$F.qtmp" "$F.qtmp2" || {
+		rm -f "$F.qtmp" "$F.qtmp2" "$F.qmoved"
+		echo "qubes-opn-kernel: FAILED to filter $F" >&2
+		exit 1
+	}
+	mv "$F.qtmp2" "$F.qtmp" || { rm -f "$F.qtmp" "$F.qtmp2" "$F.qmoved"; echo "qubes-opn-kernel: FAILED to stage $F" >&2; exit 1; }
+	rm -f "$F.qmoved"
+	# put back the filtered lines enable moved out (never restore a kernel.pvh entry from legacy saved state)
+	rs=0
+	rm -f "$F.qsv"
+	if [ -s "$SV" ]; then
+		filter_non_pvh "$SV" "$F.qsv" || { rm -f "$F.qtmp" "$F.qsv"; echo "qubes-opn-kernel: FAILED to filter saved lines" >&2; exit 1; }
+		if [ -s "$F.qsv" ]; then
+			cat "$F.qsv" >> "$F.qtmp" && rs=1 || { rm -f "$F.qtmp" "$F.qsv"; echo "qubes-opn-kernel: FAILED to restore saved lines" >&2; exit 1; }
+		fi
+	fi
+	chmod 644 "$F.qtmp" && mv "$F.qtmp" "$F" || { rm -f "$F.qtmp" "$F.qsv"; echo "qubes-opn-kernel: FAILED to install restored $F" >&2; exit 1; }
+	[ $rs = 1 ] && sed 's/^/qubes-opn-kernel: put back: /' "$F.qsv" >&2
+	rm_err=0
+	rm -f "$F.qsv" && [ ! -e "$F.qsv" ] && [ ! -L "$F.qsv" ] || { echo "qubes-opn-kernel: FAILED to remove $F.qsv" >&2; rm_err=1; }
+	if [ -e "$SV" ] || [ -L "$SV" ]; then
+		rm -f "$SV" && [ ! -e "$SV" ] && [ ! -L "$SV" ] || { echo "qubes-opn-kernel: FAILED to remove $SV after restoring $F" >&2; rm_err=1; }
+	fi
+	if [ "${2:-}" != --keep-mark ] && { [ -e "$M" ] || [ -L "$M" ]; }; then
+		rm -f "$M" && [ ! -e "$M" ] && [ ! -L "$M" ] || { echo "qubes-opn-kernel: FAILED to remove $M after restoring $F" >&2; rm_err=1; }
+	fi
+	if [ $rs = 1 ]; then echo "qubes-opn-kernel: disabled: the kernel set before enable boots at the next start ($(sed -n 's/^[[:space:]]*kernel[[:space:]]*=[[:space:]]*//p' "$F" | tr -d '\r' | tail -1))"
+	else echo "qubes-opn-kernel: disabled: the image's /boot/kernel boots at the next start"; fi
+	netvm recheck
+	[ "$rm_err" -eq 0 ] || exit 1
+	exit 0 ;;
+*) echo "usage: qubes-opn-kernel status | enable [hvm|pvh] | disable [--keep-mark]" >&2; exit 64 ;;
+esac

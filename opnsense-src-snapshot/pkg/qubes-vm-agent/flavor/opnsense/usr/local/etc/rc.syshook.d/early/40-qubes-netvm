@@ -1,0 +1,7 @@
+#!/bin/sh
+# OPNsense early hook (after 30-qubes, before the start hook 50-qubes starts xl devd; 2026-12, 2026-12-12):
+# make the live vif-route-qubes match the kernel that booted (qubes-opn-netvm boot): v4 goes live once a kernel with
+# hw.xnb.hotplug_wait=1 has booted after `qubes-opn-netvm enable`; after a fallback boot without the wait, the earlier
+# script is put back so clients keep their network. Logs to /var/log/qubes/early.log. Never fails the boot.
+[ -x /usr/local/sbin/qubes-opn-netvm ] && /usr/local/sbin/qubes-opn-netvm boot >> /var/log/qubes/early.log 2>&1
+exit 0

@@ -1,0 +1,7 @@
+#!/bin/sh
+# qubes.VMRootExec (2026-12): as qubes.VMExec, run as root (rpc-config force-user root). 0.1.4.5: drop-ins
+# of /etc/qubes/vmshell.d first with QUBES_VMSHELL_USER=root; argument also from QREXEC_SERVICE_ARGUMENT.
+if [ $# -eq 0 ] && [ -n "${QREXEC_SERVICE_ARGUMENT:-}" ]; then set -- "$QREXEC_SERVICE_ARGUMENT"; fi
+QUBES_VMSHELL_USER=root; export QUBES_VMSHELL_USER
+. /opt/qubes/libexec/qubes-vmshell-hook
+exec /opt/qubes/bin/qubes-vmexec "$@"

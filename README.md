@@ -1,4 +1,4 @@
-# Qubes OS guests: OpenBSD (tester drop 2.1)
+# Qubes OS guests: OpenBSD (tester drop 2.1) & OPNsense 26.7.11 (from source)
 
 Status: **early testing, Qubes OS 4.3 only.** Not for daily use or production networks yet.
 
@@ -54,12 +54,25 @@ report and the patch in this repo it stands for.
 | `openbsd/agent-build/` | how the qrexec and qubesdb binaries are built: compat shims, Xen userland subset build, the Xen library patch |
 | `openbsd/user-qrexec/` | qvm-copy, qvm-move, qvm-open-in-vm and their root wrappers and doas rules, with the patches to the Qubes sources they build from |
 | `openbsd/template/` | the recipe that makes the tester template image |
-| `openbsd/pins/` | the pinned upstream inputs (OpenBSD release, Qubes tags, Xen, packages) |
+| `openbsd/pins/` | pinned upstream inputs (OpenBSD release, Qubes tags, Xen, packages) |
+| `opnsense-src-snapshot/` | OPNsense 26.7.11 from-source guest runtime, Xen kernel patches, agent build recipes, `OvmfXen` builder, and pinned inputs |
 | `common/qrexec-bsd/` | patches to qubes-core-qrexec and qubes-core-qubesdb |
 | `common/gui-agent-bsd/` | the GUI agent port, as a patch series against qubes-gui-agent-linux |
 | `common/audio-sndio/` | the audio agent: a Qubes device for sndio |
-| `docs/` | tester guide, parity table, install steps, upstream reports, keys |
+| `docs/` | tester guide, parity table, install steps, upstream reports, keys, OPNsense from-source guide ([docs/OPNSENSE-GUIDE.md](docs/OPNSENSE-GUIDE.md)), and OPNsense scan report ([docs/SCAN-REPORT-OPNSENSE.md](docs/SCAN-REPORT-OPNSENSE.md)) |
 | `dom0/` | the repository file for dom0 |
+
+## OPNsense 26.7.11 (from official media and public sources)
+
+No prebuilt OPNsense images or binary packages are shipped here. Everything builds strictly from official OPNsense/FreeBSD installation media and pinned upstream sources:
+
+- **Step-by-step build & setup guide:** [docs/OPNSENSE-GUIDE.md](docs/OPNSENSE-GUIDE.md)
+- **Source & packaging recipes:** `opnsense-src-snapshot/`
+- **Release scan report:** [docs/SCAN-REPORT-OPNSENSE.md](docs/SCAN-REPORT-OPNSENSE.md)
+- **Supported matrix (Qubes OS 4.3, early testing):**
+  - `sys-net` (`HVM` with PCI passthrough): supported (`sys-net` `PVH` is unsupported because Xen/Qubes OS do not support PCI passthrough in `PVH` mode).
+  - `sys-firewall` (`HVM`): supported and live-verified end-to-end.
+  - `sys-firewall` (`PVH` via unpatched `edk2-stable202608` `OvmfXen`, zero stubdomain): supported and live-verified end-to-end with `GPT` + UEFI `ESP`.
 
 ## How it was built
 

@@ -1,0 +1,49 @@
+diff --git a/libqrexec/log.c b/libqrexec/log.c
+index 5e605fe..181a602 100644
+--- a/libqrexec/log.c
++++ b/libqrexec/log.c
+@@ -31,6 +31,27 @@
+ 
+ #include "libqrexec-utils.h"
+ 
++/*
++ * strerror_r() returns the message (GNU) or an int, 0 on success, after
++ * filling buf (POSIX).  Which one string.h declared depends on the libc and
++ * the feature macros in effect when it was included, so pick by the type.
++ */
++static const char *strerror_r_int(int ret, const char *buf)
++{
++    return ret == 0 ? buf : NULL;
++}
++
++static const char *strerror_r_ptr(const char *ret, const char *buf)
++{
++    (void)buf;
++    return ret;
++}
++
++#define strerror_r_msg(errnum, buf, len) \
++    _Generic(strerror_r((errnum), (buf), (len)), \
++             int: strerror_r_int, \
++             char *: strerror_r_ptr)(strerror_r((errnum), (buf), (len)), (buf))
++
+ static const char *qrexec_program_name = "qrexec";
+ 
+ static void log_time(void) {
+@@ -57,14 +78,14 @@ qrexec_logv(__attribute__((unused)) int level, int errnoval,
+             const char *func, const char *fmt, va_list ap) {
+ #define buf_len 64
+     char buf[buf_len];
+-    char *err;
++    const char *err;
+     int _errno = errno;
+ 
+     log_time();
+     fprintf(stderr, "%s[%d]: ", qrexec_program_name, getpid());
+     fprintf(stderr, "%s:%d:%s: ", file, line, func);
+     vfprintf(stderr, fmt, ap);
+-    if (errnoval >= 0 && (err = strerror_r(errnoval, buf, buf_len)))
++    if (errnoval >= 0 && (err = strerror_r_msg(errnoval, buf, buf_len)))
+         fprintf(stderr, ": %s", err);
+     fprintf(stderr, "\n");
+     fflush(stderr);

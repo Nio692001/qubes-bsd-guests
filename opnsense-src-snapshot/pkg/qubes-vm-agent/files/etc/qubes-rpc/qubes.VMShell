@@ -1,0 +1,6 @@
+#!/bin/sh
+# qubes.VMShell (2026-12): bash reading the commands on stdin. 0.1.4.5: drop-ins in /etc/qubes/vmshell.d first
+# (/opt/qubes/libexec/qubes-vmshell-hook; QUBES_VMSHELL_USER is the calling user).
+QUBES_VMSHELL_USER=$(id -un); export QUBES_VMSHELL_USER
+. /opt/qubes/libexec/qubes-vmshell-hook
+exec /usr/local/bin/bash

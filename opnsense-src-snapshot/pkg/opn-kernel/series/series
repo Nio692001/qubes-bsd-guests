@@ -1,0 +1,19 @@
+# The OPNsense kernel's Xen series for build-opn-kernel-from-source.sh (2026-12, 2026-12-16; clean-room build), applied in
+# this order with patch -p1 on opnsense/src tag 26.7.11 (650e2eeef1259d7f464e71df1cf5bbf10e31f71a). Canonical
+# Xen kernel series for OPNsense (0001-0004, 0006-0011). FreeBSD-specific test/discard patches
+# (0005 and 0012) are not part of the OPNsense kernel.
+# 0001-0004: FreeBSD main's 2026-12-11 landings for PRs 300888-300891 (eaeda02e, 6972d728, 3e992e3e, be79ae56).
+0001-xen-gntdev-fix-boundary-calculation-overflow-upstream-eaeda02e.patch
+0002-xen-gntdev-correctly-size-allocations-upstream-6972d728.patch
+0003-xen-intr-remove-the-handler-when-the-owner-unbinds-upstream-3e992e3e.patch
+0004-xen-evtchn-fix-race-in-get_evtchn_from_port-upstream-be79ae56.patch
+# 0006: FreeBSD main's 2026-12-15 landing for PR 300921 (e4cc9381, PVH early DELAY).
+0006-x86-xen-early-delay-upstream-e4cc9381.patch
+# 0007 (formerly OPNsense 0002, SHA-256 06b0f665): xnb hotplug wait v2 (hw.xnb.hotplug_wait="1", vif-route-qubes v3+).
+0007-xen-netback-optionally-wait-for-the-hotplug-script.patch
+# 0008-0009: gntdev cleanup fixes.
+0008-xen-gntdev-avoid-stale-gref_previous-roger-rp25.patch
+0009-xen-gntdev-free-individual-gntdev-elements-roger-rp25.patch
+# 0010-0011: FreeBSD main's 2026-12-15 landings for PRs 301829 (0c10a78d, with the "!uiomove" ring-wrap fix) and 301831 (0a8ea228).
+0010-xen-evtchn-fix-lost-wakeup-upstream-0c10a78d-uiomove-fix.patch
+0011-xen-evtchn-release-bind-mutex-upstream-0a8ea228.patch

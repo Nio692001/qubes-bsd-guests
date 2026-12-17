@@ -1,0 +1,2 @@
+opn-guest/50-qubes: pinned fallback copy of guest/50-qubes (with qrexec-agent --no-fork-server and -U 0 process matching).
+build-pkg.sh prefers guest/50-qubes when it matches OPN_HOOK50_PIN or OPN_START_HOOK=guest is set.

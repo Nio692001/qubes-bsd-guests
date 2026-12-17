@@ -1,0 +1,22 @@
+diff --git a/tools/libs/vchan/init.c b/tools/libs/vchan/init.c
+index a081dd4c9ab0..463507a94245 100644
+--- a/tools/libs/vchan/init.c
++++ b/tools/libs/vchan/init.c
+@@ -335,7 +335,7 @@ struct libxenvchan *libxenvchan_server_init(struct xentoollog_logger *logger,
+ 	if (left_min > MAX_RING_SIZE || right_min > MAX_RING_SIZE)
+ 		return 0;
+
+-	ctrl = malloc(sizeof(*ctrl));
++	ctrl = calloc(1, sizeof(*ctrl));
+ 	if (!ctrl)
+ 		return 0;
+
+@@ -413,7 +413,7 @@
+ struct libxenvchan *libxenvchan_client_init(struct xentoollog_logger *logger,
+                                             int domain, const char* xs_path)
+ {
+-	struct libxenvchan *ctrl = malloc(sizeof(struct libxenvchan));
++	struct libxenvchan *ctrl = calloc(1, sizeof(struct libxenvchan));
+ 	struct xs_handle *xs = NULL;
+ 	char buf[64];
+ 	char *ref;

@@ -1,0 +1,213 @@
+#!/bin/sh
+# qubes-update-run: install updates in a FreeBSD or OPNsense template (2026-12-11). The guest side of
+# Qubes 4.3's qubes-vm-update and of qubes.InstallUpdatesGUI.
+# Takes the options dom0's update agent entrypoint takes (qubes-core-admin-linux v4.3.26 vmupdate/agent/source/args.py)
+# and answers with its exit codes (vmupdate/agent/source/common/exit_codes.py):
+#   0 updated, 100 nothing to update, 23 refresh failed, 24 upgrade failed, 25 cleanup failed, 64 usage.
+# Steps: refresh (pkg update; skipped with --no-refresh), upgrade, remove what is no longer needed (pkg autoremove;
+# skipped with --leave-obsolete), clean the cache (pkg clean; skipped with --no-cleanup), then tell dom0
+# (upgrades-status-notify skip-refresh). A refresh error stops the run unless --force-upgrade.
+#   FreeBSD on pkgbase (15.x images): pkg upgrade covers the base system and the packages. Our patched kernel in
+#     /boot/kernel.qubes belongs to no package and is not touched (kernel fixes need a kernel rebuild).
+#   FreeBSD without pkgbase: freebsd-update fetch install for the base, then pkg upgrade.
+#   OPNsense: opnsense-update -bp (base set and packages, OPNsense's own tool, through the proxy like pkg; never -k:
+#     our kernel stays, keeping the custom kernel); 'updated' is judged by the package list AND opnsense-version / freebsd-version -u,
+#     since a base-set update changes no package. Shown only with a stand-in opnsense-update (test/test-opn.sh).
+#     Then pkg upgrade -r qubes when our signed repo is enabled (opnsense-update does not know it).
+#   The agents themselves come from the signed repo 'qubes' (repos/qubes.conf, off until it is hosted): pkg checks
+#     the catalogue's signature and each package's checksum, so a tampered package is refused (exit 24; a bad
+#     catalogue signature stops the refresh, exit 23). test/test-repo.sh.
+# Log: /var/log/qubes/qubes-update/update-agent.log (dom0's qubes-vm-update reads that file back).
+# 0.1.4.9 : one lock for the update run and the update check (both lock and unlock our packages around
+# their general pass, so a check during a run could unlock what the run locked): taken here with lockf(1) on
+# /var/run/qubes/qubes-update.lock; a nested call (the run's own upgrades-status-notify) already holds it
+if [ -z "${QUBES_UPDATE_LOCK:-}" ]; then
+	mkdir -p /var/run/qubes
+	QUBES_UPDATE_LOCK=1 lockf -k -t 900 /var/run/qubes/qubes-update.lock "$0" "$@"; r=$?
+	[ $r = 75 ] && { echo "qubes-update-run: another update run or check holds /var/run/qubes/qubes-update.lock (waited 900 s)" >&2; exit 24; }
+	exit $r
+fi
+P=/opt/qubes
+LOGDIR=/var/log/qubes/qubes-update; LOG=$LOGDIR/update-agent.log
+refresh=1; force=0; cleanup=1; obsolete=1; show=0; quiet=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--log) shift ;;
+	--log=*) ;;
+	--no-refresh) refresh=0 ;;
+	--force-upgrade|-f) force=1 ;;
+	--no-cleanup) cleanup=0 ;;
+	--leave-obsolete) obsolete=0 ;;
+	--show-output|--verbose|-v) show=1 ;;
+	--quiet|-q) quiet=1 ;;
+	--no-progress|--just-print-progress) ;;
+	*) echo "qubes-update-run: unknown option $1" >&2; exit 64 ;;
+	esac
+	shift
+done
+mkdir -p $LOGDIR && : > $LOG
+log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >> $LOG; [ $quiet = 1 ] || echo "$*"; }
+# Hold (2026-12-12): dom0's updater (qubes-vm-update / Qubes Update, through vmupdate-python3 or
+# qubes.InstallUpdatesGUI) never updates a qube that is serving as a network qube, or one with a hold file: on
+# an OPNsense qube this would run opnsense-update -bp in the live firewall, and Qubes Update may restart it after,
+# cutting every client. Such qubes are updated in their own change window (the template, or an owner's run).
+# Override for one qube: touch /usr/local/etc/qubes/allow-netvm-update. Exit 100, "nothing to update" (merge into
+# 0.1.3.11 / 0.1.4.8: 24 would show as a failed update on every Qubes Update run; 100 is what dom0 reports as no
+# updates, and it does not restart a qube for it); the log says why. A template-based OPNsense's TemplateVM serves no clients, so it updates as usual.
+HOLD=/usr/local/etc/qubes/update-hold; ALLOW=/usr/local/etc/qubes/allow-netvm-update
+held=
+[ -e "$HOLD" ] && held="hold file $HOLD"
+if [ -z "$held" ] && [ ! -e "$ALLOW" ]; then
+	# only qubesdb-read's exit code 2 (the key is absent) means "not a network qube"; a qubesdb that does not
+	# answer holds too (as qubes-netvm-setup-opnsense reads the same key)
+	timeout 3 $P/bin/qubesdb-read /qubes-netvm-gateway >/dev/null 2>&1; nrc=$?
+	case $nrc in
+	0) held="this qube serves as a network qube (qubesdb /qubes-netvm-gateway); override: touch $ALLOW" ;;
+	2) ;;
+	*) held="qubesdb did not answer (qubesdb-read exit $nrc), so it is not known whether this qube serves as a network qube; override: touch $ALLOW" ;;
+	esac
+fi
+if [ -n "$held" ]; then
+	log "qubes-update-run: HELD, nothing changed: $held"
+	exit 100
+fi
+# run CMD...: output to the log, and to stdout with --show-output
+run() {
+	log "run: $*"
+	if [ $show = 1 ] && [ $quiet = 0 ]; then
+		{ "$@" 2>&1; echo "rc=$?" > $LOGDIR/.rc; } | tee -a $LOG
+	else
+		{ "$@" >> $LOG 2>&1; echo "rc=$?" > $LOGDIR/.rc; }
+	fi
+	r=$(sed 's/rc=//' $LOGDIR/.rc); rm -f $LOGDIR/.rc
+	return $r
+}
+. $P/libexec/qubes-update-env
+export ASSUME_ALWAYS_YES=yes PAGER=cat
+# Upgrades through the updates proxy may stall on slow links; pkg reads
+# FETCH_TIMEOUT (default 30 s; with libcurl, OPNsense's pkg 2.3.1, a transfer that stalls that long is dropped) and FETCH_RETRY
+# (default 3) from the environment like any pkg.conf option. A template's downloads go through two hops (qrexec to the netvm,
+# tinyproxy there, Timeout 60 idle) and often a laptop's Wi-Fi: a longer timeout and more retries; the owner's settings win.
+export FETCH_TIMEOUT=${FETCH_TIMEOUT:-120} FETCH_RETRY=${FETCH_RETRY:-5}
+log "qubes-update-run: flavor $qubes_flavor, pkgbase $qubes_pkgbase, proxy ${QUBES_UPDATES_PROXY:-none}"
+# next version: the repositories as pkg will use them (after qubes-update-env's SRV override), for the record
+repos_seen() { pkg -vv 2>/dev/null | sed -n '/^Repositories:/,$p' | grep -E '^[[:space:]]+([^[:space:]]+: \{|url[[:space:]]*:|mirror_type[[:space:]]*:|enabled[[:space:]]*:)' | sed 's/^[[:space:]]*/  /'; }
+[ -n "${QUBES_UPDATES_PROXY:-}" ] && { log "repositories (REPOS_DIR ${REPOS_DIR:-default}):"; repos_seen >> $LOG; }
+# A failed refresh leaves pkg's debug lines in the log (pkg 2.3.1 says only "An error occurred
+# while fetching package: No error"; -dd shows each URL and the fetch result)
+refresh_diag() { log "refresh failed: pkg -dd update -f (debug, last 40 lines):"; pkg -dd update -f 2>&1 | tail -40 >> $LOG; }
+
+
+# is an optional local 'qubes' repository enabled in pkg configuration?
+# (pkg -vv's repository block; its layout differs between pkg versions, so read it loosely)
+qubes_repo_on() {
+	pkg -vv 2>/dev/null | awk '/^[[:space:]]*"?qubes"?[[:space:]]*:[[:space:]]*\{/ { f = 1; next }
+		f && /^[[:space:]]*\}/ { exit } f && tolower($0) ~ /enabled/ { print; exit }' | grep -qiE 'yes|true'
+}
+# Refresh. pkg 2.x reports a catalogue with a bad signature ("Invalid signature, removing repository") but exits 0.
+# When general refresh fails, refresh an enabled 'qubes' repository alone; if that works (when a local
+# or extra signed 'qubes' repository is configured), our packages are still updated from it and only the
+# general pass (base system and other packages, which need the remote repositories) is skipped; the run then ends with
+# 23 ("check failed", dom0's code for a failed refresh) after doing ours. 23 and not 0/100: the other repositories
+# could not be checked, so "updated" or "no updates" would claim the template is up to date when that is not known;
+# not 24: nothing failed to install. The log says whether ours changed. Why the remotes fail is not the runner's
+# business (e.g. in an isolated template whose updates proxy refuses remote hosts).
+remote_failed=0
+if [ $refresh = 1 ]; then
+	n0=$(wc -l < $LOG)
+	if ! run pkg update -f || sed "1,${n0}d" $LOG | grep -qE 'signature verification failure|Invalid signature'; then
+		n1=$(wc -l < $LOG)
+		if qubes_repo_on && run pkg update -f -r qubes && ! sed "1,${n1}d" $LOG | grep -qE 'signature verification failure|Invalid signature'; then
+			remote_failed=1
+			log "refresh failed for the other repositories; the qubes repository refreshed: our packages are updated from it, the general pass is skipped"
+		else
+			refresh_diag
+			log "refresh failed"
+			[ $force = 1 ] || exit 23
+		fi
+	fi
+fi
+state() { { pkg query '%n-%v' 2>/dev/null | sort; /usr/local/sbin/opnsense-version -v 2>/dev/null; freebsd-version -u 2>/dev/null; } | sha256; }
+before=$(state)
+# next version: our packages' versions, to re-advertise after the run when they changed (see the end)
+ov() { pkg query '%n-%v' 2>/dev/null | grep '^qubes-vm-' | sort | sha256; }
+ovb=$(ov)
+# 0.1.4.5: our packages (qubes-vm-*) come only from the 'qubes' repository: locked during the general pass (only the
+# ones not already locked by the owner, and unlocked again however the pass ends), then upgraded with -r qubes.
+ours=$(qubes_ours); locked=
+for p in $ours; do [ "$(pkg query '%k' $p 2>/dev/null)" = 0 ] && pkg lock -y $p >/dev/null 2>&1 && locked="$locked $p"; done
+unlock() { for p in $locked; do pkg unlock -y $p >/dev/null 2>&1; done; locked=; }
+trap unlock EXIT
+[ -n "$locked" ] && log "locked for the general pass:$locked"
+if [ $remote_failed = 1 ]; then
+	log "general pass skipped (the other repositories did not refresh)"
+else
+# next version: an upgrade that failed on a package FETCH is run once more (the packages already fetched stay in pkg's cache, so
+# the second run continues where the first stopped); if that fails on a fetch too, pkg -dd fetches the package that failed
+# (named in the "Fetching <pkg>-<version>:" line) and the debug tail goes to the log: the error pkg 2.3.1 does not print.
+fetch_failed() { sed "1,${1}d" $LOG | grep -q 'An error occurred while fetching package'; }
+fetch_diag() {
+	f=$(sed "1,${1}d" $LOG | grep -oE 'Fetching [^ :]+:' | tail -1 | sed -E 's/^Fetching //; s/:$//; s/-[^-]+$//')
+	[ -n "$f" ] || return 0
+	log "the fetch of $f failed twice: pkg -dd fetch -y $f (debug, last 40 lines):"
+	pkg -dd fetch -y "$f" 2>&1 | tail -40 >> $LOG
+}
+upgrade_once_more() {   # label command...
+	l=$1; shift; n2=$(wc -l < $LOG)
+	run "$@" && return 0
+	fetch_failed $n2 || return 1
+	log "$l: a package fetch failed; once more (fetched packages are kept in pkg's cache)"
+	n3=$(wc -l < $LOG)
+	run "$@" && return 0
+	fetch_failed $n3 && fetch_diag $n3
+	return 1
+}
+case $qubes_flavor in
+opnsense)
+	upgrade_once_more opnsense-update /usr/local/sbin/opnsense-update -bp || { log "upgrade failed"; exit 24; } ;;
+*)
+	if [ $qubes_pkgbase = 0 ] && [ -x /usr/sbin/freebsd-update ]; then
+		run env PAGER=cat freebsd-update --not-running-from-cron fetch install || { log "base upgrade failed"; exit 24; }
+	fi
+	upgrade_once_more pkg-upgrade pkg upgrade -y || { log "upgrade failed"; exit 24; } ;;
+esac
+fi
+unlock
+# the pass for ours: every qubes-vm-* must be in the 'qubes' repository; a miss or a failure for any of them is
+# exit 24. With the repository off (no local or extra repository configured) there is no source for them: not updated.
+if [ -n "$ours" ] && qubes_repo_on; then
+	miss=; for p in $ours; do pkg rquery -r qubes '%n' $p 2>/dev/null | grep -qx "$p" || miss="$miss $p"; done
+	[ -z "$miss" ] || { log "not in the qubes repository:$miss"; exit 24; }
+	run pkg upgrade -y -r qubes $ours || { log "qubes repo upgrade failed"; exit 24; }
+elif [ -n "$ours" ]; then
+	log "the qubes repository is off: our packages ($(echo $ours)) not updated"
+fi
+after=$(state)
+
+rc=0
+if [ $obsolete = 1 ]; then
+	run pkg autoremove -y || { log "autoremove failed"; rc=25; }
+fi
+if [ $cleanup = 1 ]; then
+	run pkg clean -a -y || { log "cleanup failed"; rc=25; }
+fi
+
+$P/libexec/upgrades-status-notify skip-refresh >> $LOG 2>&1
+# On FreeBSD guests, re-advertise after package updates (pkg 2.9 kills background post-install processes, so
+# the install-time start never finished there; boot-time rc.d qubes_readvertise stays). OPNsense (pkg 2.3.1) keeps its
+# install-time start.
+if [ "$qubes_flavor" != opnsense ] && [ "$ovb" != "$(ov)" ] && [ -x $P/libexec/qubes-readvertise ]; then
+	daemon -f $P/libexec/qubes-readvertise 60 && log "our packages changed: advertising to dom0 in the background (/var/log/qubes/qubes-readvertise.log)"
+fi
+
+[ $rc = 0 ] || exit $rc
+if [ $remote_failed = 1 ]; then
+	if [ "$ovb" != "$(ov)" ]; then log "our packages updated; the other repositories could not be refreshed: exit 23"; else log "our packages had nothing to update; the other repositories could not be refreshed: exit 23"; fi
+	exit 23
+fi
+if [ "$before" = "$after" ]; then
+	log "no updates"
+	exit 100
+fi
+log "updated"
+exit 0

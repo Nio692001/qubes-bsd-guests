@@ -1,0 +1,3 @@
+kind: git
+upstream: https://github.com/opnsense/src tag 26.7.11 (tag object 629f2b9cb354181611d4c74282b67ea54dbd9c50, commit 650e2eeef1259d7f464e71df1cf5bbf10e31f71a; annotated, not PGP-signed)
+series: pkg/opn-kernel/series (0001-0004, 0006-0011; full-module build via pkg/opn-kernel/build-opn-kernel-from-source.sh)

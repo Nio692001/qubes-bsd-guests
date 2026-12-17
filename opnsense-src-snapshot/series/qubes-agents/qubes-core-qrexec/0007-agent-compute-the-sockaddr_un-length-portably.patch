@@ -1,0 +1,34 @@
+diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
+index ae91f4e..ae3aa0c 100644
+--- a/agent/qrexec-agent.c
++++ b/agent/qrexec-agent.c
+@@ -495,7 +495,7 @@ static int try_fork_server(int type, int connect_domain, int connect_port,
+         PERROR("socket");
+         goto fail;
+     }
+-    size_t len = strlen(remote.sun_path) + sizeof(remote.sun_family);
++    size_t len = offsetof(struct sockaddr_un, sun_path) + strlen(remote.sun_path);
+     if (connect(s, (struct sockaddr *) &remote, (socklen_t)len) == -1) {
+         if (errno != ECONNREFUSED && errno != ENOENT)
+             PERROR("connect");
+diff --git a/agent/qrexec-client-vm.c b/agent/qrexec-client-vm.c
+index 7edc4c3..db9ce15 100644
+--- a/agent/qrexec-client-vm.c
++++ b/agent/qrexec-client-vm.c
+@@ -23,6 +23,7 @@
+ #include <sys/wait.h>
+ #include <sys/un.h>
+ #include <stdio.h>
++#include <stddef.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+@@ -62,7 +63,7 @@ static int connect_unix_socket(const char *path)
+     remote.sun_family = AF_UNIX;
+     strncpy(remote.sun_path, path,
+             sizeof(remote.sun_path) - 1);
+-    len = strlen(remote.sun_path) + sizeof(remote.sun_family);
++    len = offsetof(struct sockaddr_un, sun_path) + strlen(remote.sun_path);
+     if (connect(s, (struct sockaddr *) &remote, (socklen_t)len) == -1) {
+         PERROR("connect");
+         exit(1);
