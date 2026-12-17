@@ -1,4 +1,9 @@
-# Tester guide: OpenBSD 8.0 template (drop 2)
+# Tester guide: OpenBSD 8.0 template (Drop 2.2)
+
+This guide targets `qubes-template-openbsd-8` **8.0.2-3**, with kernel **8.0.35.12**,
+VM agent **0.1.6.22** and GUI agent **0.1.0.14**. Check the available version before
+installing. The release image booted in both HVM and PVH on Qubes OS 4.3.
+The checks below also cover tasks that need tester feedback, such as keyboard layout and clipboard use.
 
 Time needed: about 20 minutes. Download: about 650 MB (the template unpacks to a 6 GiB root volume).
 
@@ -43,9 +48,55 @@ Now give it the memory and start-up time an OpenBSD HVM qube needs:
 
 A terminal window opens from the OpenBSD qube, with a green border.
 
+## Optional PVH mode
+
+The default hardware virtual machine (HVM) uses SeaBIOS, `biosboot` and `/boot`
+on the OpenBSD partition (type `0xa6`) of the master boot record (MBR) disk.
+Paravirtualized hardware (PVH) mode uses OvmfXen firmware with **zero stubdomains**.
+It loads `EFI/BOOT/BOOTX64.EFI` from the same disk's EFI system partition (ESP,
+type `0xef`). No repartitioning or guest kernel change is needed.
+
+**Keep `sys-net` in HVM.** Xen/Qubes PCI passthrough for a physical network card
+requires HVM in this setup. Use a test qube without PCI devices for PVH.
+
+1. In a trusted build qube with the [firmware build dependencies](OPNSENSE-GUIDE.md),
+   run the shared [OvmfXen builder](../opnsense-src-snapshot/ovmfxen/build-ovmfxen.sh)
+   from the repository root. It uses unpatched `edk2-stable202608`, commit
+   `2970e5699ba6267f3384ffab20f96647578aebc8`.
+
+       WORK=$(mktemp -d)
+       WORK="$WORK" bash opnsense-src-snapshot/ovmfxen/build-ovmfxen.sh
+       cat "$WORK/out/BUILD.txt"
+
+2. Transfer only the verified firmware (`out/vmlinuz`) and 4096-byte zero
+   `out/initramfs` to dom0. Compare both SHA-256 values with the build record
+   before installing. Skip installation if the same verified pair is already there.
+
+       sha256sum vmlinuz initramfs
+       sudo mkdir -p /var/lib/qubes/vm-kernels/ovmfxen-202608
+       sudo install -m 0644 vmlinuz initramfs /var/lib/qubes/vm-kernels/ovmfxen-202608/
+
+3. In dom0 replace `<qube>` with the test qube's name, for example `obsd-test`.
+   Shut it down before switching modes.
+
+       qvm-shutdown --wait <qube>
+       qvm-prefs <qube> virt_mode pvh
+       qvm-prefs <qube> kernel ovmfxen-202608
+       qvm-start <qube>
+
+4. To return to the default HVM boot path, clear the firmware selection.
+
+       qvm-shutdown --wait <qube>
+       qvm-prefs <qube> virt_mode hvm
+       qvm-prefs <qube> kernel ""
+       qvm-start <qube>
+
 ## 4. Basic checks (beside a Linux qube)
 
-Do each check on the OpenBSD qube and on a Linux qube of your own, and report any difference.
+For release verification, run these checks on the same image in HVM and PVH,
+then confirm it boots again after switching back to HVM. Compare with a Linux
+qube and report the boot mode and any differences. In PVH, check in dom0 that
+the qube has no device-model stubdomain.
 
 1. **Start and stop:** `qvm-start` and `qvm-shutdown --wait` finish without errors.
 2. **Windows:** `qvm-run obsd-test xterm` opens a window; typing works with your dom0 keyboard layout.
@@ -53,10 +104,27 @@ Do each check on the OpenBSD qube and on a Linux qube of your own, and report an
 4. **Files:** `qvm-copy` a file from the OpenBSD qube to a Linux qube; it lands in `~/QubesIncoming/obsd-test/`.
 5. **Network:** with a netvm set, `ping -c 3 9.9.9.9` and `ftp -o /dev/null https://www.openbsd.org/` work.
 6. **Persistence:** a file in your home directory survives a restart; a file in `/etc` does not (it comes from the template).
-7. **Memory:** `qvm-prefs obsd-test maxmem` above `memory`; the qube's memory follows the balancer in the Qube Manager.
+7. **Memory:** `qvm-prefs obsd-test maxmem` above `memory`; check the guest's `xenballoon` console lines for the target and actual memory after a change of at least 16 MB.
 8. **Time:** `date` in the qube matches dom0 within a few seconds.
 9. **Updates proxy:** in the template, `pkg_add -u` from a login shell (`su -l`) reaches the mirror through the updates proxy (the template itself has no netvm).
 10. **Files as the normal user:** `qvm-copy` and `qvm-open-in-vm` work as `user` in an app qube (see "User-level calls" below).
+11. **Application launch** Start a menu application from a halted qube, check the keyboard layout and close the application. Repeat after changing the layout.
+
+## Building packages from source
+
+1. **Kernel** Follow [SERIES](../openbsd/kernel-patches/SERIES) and use
+   [build-kern.sh](../openbsd/kernel/build-kern.sh) with `KREV=12`, level `035`,
+   the signed errata directory, `openbsd/kernel-patches` and an output directory.
+2. **VM agent** Follow the [agent build notes](../openbsd/agent-build/README.md)
+   for both vchan copies, then use [build-pkg.sh](../openbsd/agent/qubes-vm-agent/build-pkg.sh)
+   with `AGENT_BIN_DIR` and `PREVPKG`. The recipe also needs the pinned service,
+   audio and user-tool inputs and the external release check `../release/leak-guard.sh`.
+3. **GUI agent** Apply [patches 0001–0003](../common/gui-agent-bsd/) in order to
+   `qubes-gui-agent-linux`. Run `bsd/build-openbsd.sh` with `XROOT`, `QSTAGE` and
+   `OUT`, then `bsd/pkg/build-pkg-openbsd.sh "$OUT" "$PKGDIR"`.
+4. **OvmfXen** Use the [shared build recipe](#optional-pvh-mode) above for PVH.
+   The [image recipe](../openbsd/template/mkimg-tmplx-openbsd-rel.sh) populates
+   the existing ESP by default. `SKIP_ESP=1` is for HVM-only builds.
 
 ## How updates work in this drop
 
@@ -78,24 +146,23 @@ network qubes never get it. To switch it off for one qube, in dom0:
 
 ## Known issues
 
-- **HVM only.** PVH needs a different dom0 setup and is not part of this drop.
 - **Window icons:** windows get a generic icon. Per-application icons need a user-level helper that is switched off in this template.
 - **Terminal:** `xterm` is the terminal (open it from the menu or with `qvm-run`); xfce4-terminal is not included. From drop 2 no xterm opens by itself when the qube starts.
 - **USB:** the first `qvm-usb attach` to a new qube takes a few seconds longer (the device node is made then).
 - **X and its libraries** are only updated with a new template package (they are OpenBSD's X sets, not packages).
 - **Network qubes:** using this template as `sys-net` or `sys-firewall` is not part of this drop.
-- **External monitor (fix included, not yet confirmed):** Firefox context menus could open shifted upward. GUI agent
-  0.1.0.12 refreshes the qube's screen layout after dom0 sends the monitor arrangement. If menus still shift, run `xrandr`
+- **External monitor (fix included, not yet confirmed):** Firefox context menus could open shifted upward. The GUI agent
+  refreshes the qube's screen layout after dom0 sends the monitor arrangement. If menus still shift, run `xrandr`
   once in the qube after it starts and tell us, with your monitor arrangement and your dom0 desktop.
 
 ## Security review findings
 
 Two findings from the security review of the OpenBSD code apply to this project:
 
-1. **Block devices from other qubes (fixed in drop 2, kernel 8.0.35.11).** When a disk that another qube provided was
+1. **Block devices from other qubes (fixed in drop 2).** When a disk that another qube provided was
    removed by force from a running OpenBSD qube, the block driver could hand memory pages back to the kernel while that
    other qube still had access to them. The driver now keeps those pages until the other qube has let go of them. Drop 1
    users: upgrade the template (`qvm-template upgrade openbsd-8`) and restart your OpenBSD qubes.
 2. **Firewall rules on network re-attach (fixed in the agent; network qubes still not supported).** In the network-qube
-   code, re-attaching the uplink could replace the firewall ruleset. Agent 0.1.6.20 leaves the network qube's ruleset
+   code, re-attaching the uplink could replace the firewall ruleset. The agent leaves the network qube's ruleset
    alone; client qubes load theirs in one step. Using this template as a network qube is still not part of this drop.

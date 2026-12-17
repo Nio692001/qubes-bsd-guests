@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:30:00 -0800
+Subject: [PATCH 39/40] xenballoon: one console line per target change
+
+Upstream-Status: Pending
+
+Report the requested and held memory when the balloon settles after a
+target change of at least 16 MB. Include the previous size and flag a
+shortage of free pages. This makes the guest's actual allocation visible
+even when dom0 reports only the configured memory.
+---
+--- a/sys/dev/pv/xenballoon.c
++++ b/sys/dev/pv/xenballoon.c
+@@ -246,7 +246,8 @@
+ xbal_thread(void *arg)
+ {
+ 	unsigned long long kb;
+-	u_long want, held, moved;
++	u_long want, held, moved, shown = 0, from = 0;
++	int settling = 0;
+ 
+ 	TAILQ_INIT(&xbal.sc_pages);
+ 	xbal.sc_boot = physmem;
+@@ -264,6 +265,13 @@
+ 		moved = 0;
+ 		want = xbal_wanted();
+ 		held = xbal.sc_boot - xbal.sc_npages;
++		/* one console line per target change of 16 MB or more (0039) */
++		if (want != 0 && !settling &&
++		    (want > shown ? want - shown : shown - want) >=
++		    atop(16UL << 20)) {
++			settling = 1;
++			from = held;
++		}
+ 		if (want != 0 && want < held)
+ 			moved = xbal_shrink(held - want);
+ 		else if (want > held)
+@@ -272,6 +280,15 @@
+ 		if (moved != 0) {
+ 			yield();	/* not there yet: next chunk */
+ 			continue;
++		}
++		if (settling) {
++			settling = 0;
++			shown = want;
++			held = xbal.sc_boot - xbal.sc_npages;
++			printf("xenballoon: target %lu MB, holding %lu MB "
++			    "(was %lu MB)%s\n", ptoa(want) >> 20,
++			    ptoa(held) >> 20, ptoa(from) >> 20,
++			    held == want ? "" : ", short of free pages");
+ 		}
+ 		tsleep_nsec(&xbal, PWAIT, "xbal", SEC_TO_NSEC(1));
+ 	}

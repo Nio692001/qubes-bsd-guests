@@ -1,40 +1,9 @@
 #!/bin/ksh
-# build-pkg.sh OUTDIR [CODE_GUEST] [VMEXEC_PY]: build the OpenBSD qubes-vm-agent package with pkg_create (LAB,
-# 2026-12-11). Runs in the OpenBSD build machine as root. The package holds what mkimg5.sh puts in the templates as the
-# Qubes agent layer, plus the advertising and update-path pieces of this branch:
-#   agents from this builder's base (as mkimg5.sh takes them): qubesdb-daemon, qubes-sync-time,
-#     qrexec-agent, qrexec-client-vm, qubesdb-cmd (+6 links), qubes.SetDateTime (0.1.6.9, r18 M2: qubes-supervise is
-#     ours in files/, v1.3 with --no-fork-server; qrexec-fork-server is no longer shipped: nothing started it);
-#   CODE_GUEST/svc (code-git openbsd a70d341, checked against svc/SHA256SUMS): VMExec, VMRootExec (+ rpc-config),
-#     WaitForRunningSystem, WaitForNetworkUplink, qubes-vmexec; vmexec.py (upstream v4.3.48, pinned by hash);
-#   files/: qubes.PostInstall, post-install.d, qvm-features-request, qubes.InstallUpdatesGUI, the update scripts,
-#     rc.d qubes_update_check, marker-vm.
-# Not in the package (left to the image script): rc.local, root's crontab, /rw scripts, the netvm side, qfile-unpacker.
-# 0.1.6.10: Salt's openbsd-qube files byte-identical (user_salt v4.650 openbsd-qube/files/rw): qubes-set-timezone b1de78f2
-# (root:bin 555), /etc/inetd.conf.qubes-updates 4c08c6ee (644; rc.local still starts inetd with it: no inetd.conf edit),
-# qubes.Filecopy 44b60d1d and qubes.ResizeDisk 1cfa3670 (755). A separate version after 0.1.6.9 because the runner that
-# upgrades is the installed one: 0.1.6.9's pre-adopt moves Salt's unowned copies aside; 0.1.6.8's would stop on them.
-# 0.1.6.12 (2026-12-13): 0.1.6.11 + r06 F3 tree v3 (qubes-user-iconupdater, dom0 qubes.WindowIconUpdater, and its
-# doas.conf.qubes line), after bench dev-or-r06f3-icon passed 12/0.
-# 0.1.6.13: qubes-user-calls-setup (doas for user calls in GUI app qubes with the
-# qubes-user-doas service on, never netvms or templates), run by qubes-late-start; doas.conf.qubes v3 unchanged.
-# 0.1.6.14 (2026-12-13): the 0.1.6.13 tree with the audio agent back (AUDIO mandatory) and the file-list guard against
-# the previous release. 0.1.6.13 stays a test-only scratch name (two scratch builds without the audio agent); never released.
-# 0.1.6.15 (write-ahead, no cut): + the networking thread's net-qube and disk files (see the modes block), qubes-rw-setup
-# 48283a9f (networking 17b35f9: v3 + root-trim flag + boot-time /rw fstrim), guards on qubes.UpdatesProxy and the firewall agent start.
-# 0.1.6.17 (release scrub, 2026-12-14): no signing key and no repo config naming one in the package (PKG_KEY switch
-# below), a neutral COMMENT, DESCR and MAINTAINER, build-lab names out of the shipped comments, qubes-setup-network v9,
-# and the leak guard (../release/leak-guard.sh) on the built package.
-# 0.1.6.18 (2026-12-14): 0.1.6.17 with COMMENTS ONLY scrubbed (../release/scrub-comments.py on files/; the base agents'
-# scripts and the r06-f3 tree through overlay-0618/), one log message (qubes-xnb-net: no tracker
-# id); no code change. The pins above follow the scrubbed files. REUSE_BIN=<0.1.6.17 package>: every ELF file in the stage is
-# taken byte for byte from that package (the compiled helpers differ per build: retguard), after the same sources were pinned.
-# 0.1.6.19 (2026-12-14): 0.1.6.18 + doas.conf.qubes v4 (af6605b4: line 3's comment without its review/tracker reference;
-# line 1, the marker, unchanged) through overlay-0618/, and its v3 (412579d0) added to qubes-user-calls-setup's KNOWN list
-# (a hash constant), so a doas.conf a 0.1.6.13-0.1.6.18 package installed stays "ours" by hash as well as by the marker.
-# 0.1.6.20 (2026-12-14, tester feedback): user-level doas ON by default in GUI app qubes: qubes-user-calls-setup treats an
-# absent qubes-user-doas service as on (explicit off still off; templates, net qubes and GUI-off qubes stay off).
-# 0.1.6.21: include the OpenBSD Wi-Fi key/join helpers by default for iwm(4) sys-net CLI control (no X11 tray).
+# build-pkg.sh OUTDIR [CODE_GUEST] [VMEXEC_PY] builds qubes-vm-agent on OpenBSD as root.
+# 0.1.6.22 packages rebuilt qrexec and qubesdb binaries from AGENT_BIN_DIR
+# when supplied. The default uses the installed copies on the build machine.
+# 0.1.6.21 includes the iwm(4) Wi-Fi helpers by default for command-line use.
+# The image supplies rc.local, root's crontab and qfile-unpacker.
 # Last line: BUILD-PKG OK <file> <sha256> or BUILD-PKG FAIL <why>.
 set -u
 export TZ=UTC   # 0.1.6.17: any time stamp a build step writes is UTC
@@ -49,10 +18,34 @@ trap 'rm -rf $S $W' EXIT
 mkdir -p $OUT || die outdir
 (cd $H/files && tar cf - .) | (cd $S && tar xpf -) || die "copy files"
 mkdir -p $S/usr/local/sbin $S/usr/local/libexec/qubes $S/usr/local/bin $S/etc/qubes-rpc $S/etc/qubes/rpc-config
+AGENT_BIN_DIR=${AGENT_BIN_DIR:-}
+if [ -n "$AGENT_BIN_DIR" ]; then
+	# A trailing slash or /. makes test -L follow the final link.
+	while :; do
+		case $AGENT_BIN_DIR in
+		/|/.) AGENT_BIN_DIR=/; break ;;
+		*/|*/.) AGENT_BIN_DIR=${AGENT_BIN_DIR%/*} ;;
+		*) break ;;
+		esac
+	done
+	[ -d "$AGENT_BIN_DIR" ] && [ ! -L "$AGENT_BIN_DIR" ] || die "invalid AGENT_BIN_DIR $AGENT_BIN_DIR"
+	[ -z "${REUSE_BIN:-}" ] || die "REUSE_BIN would replace AGENT_BIN_DIR binaries"
+fi
 for f in /usr/local/sbin/qubesdb-daemon /usr/local/sbin/qubes-sync-time \
          /usr/local/libexec/qubes/qrexec-agent \
          /usr/local/bin/qrexec-client-vm /usr/local/bin/qubesdb-cmd /etc/qubes-rpc/qubes.SetDateTime; do   # 0.1.6.5: qubes.VMShell is ours (files/, vmshell.d)
-	install -m 755 $f $S$f || die "agent $f"
+	src=$f
+	if [ -n "$AGENT_BIN_DIR" ]; then
+		candidate=$AGENT_BIN_DIR/${f##*/}
+		case ${f##*/} in
+		qubes-sync-time|qubes.SetDateTime)
+			# An absent helper falls back to the installed copy. Reject dangling links.
+			if [ -e "$candidate" ] || [ -L "$candidate" ]; then src=$candidate; fi ;;
+		*) src=$candidate ;;
+		esac
+		[ -f "$src" ] && [ ! -L "$src" ] && [ -x "$src" ] || die "invalid AGENT_BIN_DIR input $src"
+	fi
+	install -m 755 "$src" "$S$f" || die "agent $src"
 done
 for t in read write rm multiread list watch; do ln -sf qubesdb-cmd $S/usr/local/bin/qubesdb-$t; done
 # 0.1.6.5: qubes.VMExec/VMRootExec are ours (files/: the vmshell.d drop-ins, QREXEC_SERVICE_ARGUMENT), the decoder stays
@@ -97,11 +90,11 @@ chmod 444 $S/etc/qubes/rpc-config/qubes.UpdatesProxy || die "UpdatesProxy rpc-co
 # exists"), falling back to the old way with a log line. The helper is pinned by its source (retguard changes the binary).
 # 0.1.6.16 (networking net/obsd-pvh-next c965b36): qubes-setup-network v8.1 (31ae8b77 there; here with /usr/local/bin: 93ddb3de)
 # 0.1.6.17 (networking net/obsd-pvh-next b7d5a01): v9 (3437bbc8 there: ra6_pf leaves a net qube's pf to qubes-xnb-net; an
-# uplink re-attach no longer replaces its ruleset); here with /usr/local/bin and build-lab names out of the comments: 847cfcd2
+# uplink re-attach no longer replaces its ruleset); here with /usr/local/bin and published comments: 847cfcd2
 [ "$(sha256 -q $S/usr/local/sbin/qubes-setup-network)" = 61658b187ca49a628965296bf321fc443cce72923da1b953e742d802fc3759d9 ] || die "qubes-setup-network is not v9 61658b18"
 [ "$(sha256 -q $H/src/net/qubes-gw-arp.c)" = abb78c94de882de513898312d83d384f92b385140d240e7a232d7be7037bfd9e ] || die "qubes-gw-arp.c is not abb78c94"
 cc -O2 -o $S/usr/local/sbin/qubes-gw-arp $H/src/net/qubes-gw-arp.c || die "cc qubes-gw-arp"
-# 0.1.6.15 (networking net/obsd-pvh-next a263ac4, proxy-ARP v2): xnb-proxyarp v2 (source ee2fe87d, here 536d0778: its first comment line without the lab reference; permanent entry, the
+# 0.1.6.15 (networking net/obsd-pvh-next a263ac4, proxy-ARP v2): xnb-proxyarp v2 (source ee2fe87d, here 536d0778: a revised introductory comment; permanent entry, the
 # caller's routing table, a stale entry replaced; the image's unowned v1 copy is moved aside by pre-adopt) and qubes-xnb-net
 # v6.10 (d566b373 there, + our firewall.py guard here: 111d72fa; logs each failed proxy-ARP add once)
 [ "$(sha256 -q $H/src/net/xnb-proxyarp.c)" = 536d07786c5ade861a8f18e5348e327dc0485b8b6953fdcdf921fdde62a0c43d ] || die "xnb-proxyarp.c is not v2 536d0778"
@@ -109,7 +102,7 @@ cc -O2 -o $S/usr/local/sbin/xnb-proxyarp $H/src/net/xnb-proxyarp.c || die "cc xn
 strip $S/usr/local/sbin/xnb-proxyarp; chmod 555 $S/usr/local/sbin/xnb-proxyarp || die "xnb-proxyarp mode"
 # 0.1.6.16 (c965b36): qubes-xnb-net v6.11 (8abc935f there: the gateway on vether127 when this qube has no netvm of its own,
 # not lo1: proxy ARP never reached a loopback-held gateway) + our firewall.py guard: b2febfa9
-# 0.1.6.17: the same code, build-lab names out of two comments: 229470ac
+# 0.1.6.17: the same code, two revised comments: 229470ac
 [ "$(sha256 -q $S/usr/local/sbin/qubes-xnb-net)" = b1e5d1de34894edc912638cde7277c78ccd25a37fbb99db8ea86d9336a03b34a ] || die "qubes-xnb-net is not v6.11+guard b1e5d1de"
 strip $S/usr/local/sbin/qubes-gw-arp; chmod 555 $S/usr/local/sbin/qubes-gw-arp || die "qubes-gw-arp mode"
 [ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-mac)" = 2cf19ed019ca761ff496251f1b20ecc7cb617caf6ef3cd638c295e08b0b0f556 ] || die "qubes-wifi-mac is not v3 2cf19ed0"
@@ -314,7 +307,7 @@ tar tzf $OUT/$NAME.tgz | grep -v '^+' | sort -u > $W/new.list
 gone=$(comm -23 $W/prev.list $W/new.list | while read -r f; do case " $KEEP_OUT " in (*" $f "*) ;; (*) echo "$f" ;; esac; done)
 [ -z "$gone" ] || die "files of $(basename $PREVPKG) missing from $NAME (not in KEEP_OUT): $(echo $gone)"
 echo "file-list guard: every file of $(basename $PREVPKG) is in $NAME (added: $(comm -13 $W/prev.list $W/new.list | wc -l | tr -d ' '))"
-# 0.1.6.17: the release leak guard on the built package (build-lab names and paths, the lab key, "lab" in the metadata)
+# 0.1.6.17: the release leak guard on the built package
 LG=$H/../release/leak-guard.sh; [ -f $LG ] || die "leak guard $LG missing"
 ksh $LG $OUT/$NAME.tgz > $W/leak.log 2>&1 || { cat $W/leak.log; die "leak guard"; }
 tail -1 $W/leak.log

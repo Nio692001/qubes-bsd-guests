@@ -9,7 +9,8 @@ qubes-rpc service as root whatever user was asked for, and the shell
 path called /bin/su, which the BSDs keep in /usr/bin.
 
 Switch to the target user before exec_qubes_rpc2() (setusercontext()
-on OpenBSD, initgroups/setgid/setuid elsewhere), set HOME, USER,
+on OpenBSD, initgroups/setgid/setuid elsewhere), start a new session with
+setsid() on both paths, set HOME, USER,
 LOGNAME and SHELL and change to the home directory, as su - would;
 treat an unknown user as a qrexec error on both paths; fall back to
 /usr/bin/su.
@@ -20,11 +21,11 @@ including the sockaddr_un length fix (0007) that outgoing calls need.
 
 Upstream-Status: Pending [not yet submitted upstream]
 ---
- agent/qrexec-agent.c | 40 ++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 38 insertions(+), 2 deletions(-)
+ agent/qrexec-agent.c | 41 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 39 insertions(+), 2 deletions(-)
 
 diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
-index ae3aa0c..1802a3a 100644
+index ae3aa0c..3609036 100644
 --- a/agent/qrexec-agent.c
 +++ b/agent/qrexec-agent.c
 @@ -34,6 +34,9 @@
@@ -37,8 +38,9 @@ index ae3aa0c..1802a3a 100644
  #include <grp.h>
  #include <sys/stat.h>
  #include <assert.h>
-@@ -354,11 +357,44 @@ error:
+@@ -354,11 +357,45 @@ error:
  #else
++    (void)setsid();
      /* call QUBESRPC if requested */
      if (prog) {
 +        /*

@@ -1,0 +1,5 @@
+# Unified diffs prefix blank and tab-indented context lines with one space.
+# test-drop2-2-pvh-release.sh pins the complete bodies of these imports.
+openbsd/kernel-patches/0039-xenballoon-one-console-line-per-target-change.patch whitespace=-blank-at-eol,-space-before-tab
+openbsd/kernel-patches/0040-xen-mask-evtchn-before-disestablish-and-fix-unmask-race.patch whitespace=-blank-at-eol,-space-before-tab
+openbsd/agent-build/xen-patches/0002-tools-libs-vchan-zero-initialize-ctrl-and-guard-munmap.patch whitespace=-blank-at-eol,-space-before-tab

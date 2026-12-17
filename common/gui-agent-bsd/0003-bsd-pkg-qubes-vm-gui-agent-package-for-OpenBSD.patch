@@ -11,11 +11,11 @@ Assisted-by: Claude (Anthropic)
 ---
 diff --git a/bsd/pkg/VERSION b/bsd/pkg/VERSION
 new file mode 100644
-index 0000000000000000000000000000000000000000..955ad5e773985a94d40d4d8f01225ec07ba0a4c3
+index 0000000000000000000000000000000000000000..2445495b130f732e03079253d1774c1251290017
 --- /dev/null
 +++ b/bsd/pkg/VERSION
 @@ -0,0 +1 @@
-+0.1.0.13
++0.1.0.14
 diff --git a/bsd/pkg/build-pkg-openbsd.sh b/bsd/pkg/build-pkg-openbsd.sh
 new file mode 100755
 index 0000000000000000000000000000000000000000..a0855578ed637469e3de48501f1f22a935409ef8

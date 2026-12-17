@@ -8,6 +8,33 @@
 # agent and takes it back (seen on the bench for Linux and FreeBSD).
 # - qubesdb-daemon is found by name and uid 0 only, so a user's process with that name can't stop the restart;
 # - back-off: a daemon is started again at once for its first 3 quick failures in a row, then once a minute.
+# v1.4: isolate the supervisor in its own session (setsid, forking if already a process-group
+# leader) and enable job-control process groups so children never inherit /etc/rc's pgrp/session.
+# Signals: ignore HUP; on TERM/INT exit cleanly without killing running qubesdb-daemon or
+# qrexec-agent so supervisor restarts do not sever active qrexec sessions.
+if [ "${QUBES_SUPERVISE_SID:-}" != "$$" ]; then
+	if [ ! -x "$0" ]; then
+		echo "$(date): qubes-supervise: warning: $0 not executable; skipping setsid" >&2
+	elif command -v perl >/dev/null 2>&1; then
+		exec perl -MPOSIX -e '
+			if (POSIX::setsid() < 0) {
+				my $p = fork();
+				die "qubes-supervise: fork: $!\n" unless defined $p;
+				exit 0 if $p;
+				POSIX::setsid() >= 0 or die "qubes-supervise: setsid: $!\n";
+			}
+			$ENV{QUBES_SUPERVISE_SID} = $$;
+			$SIG{INT} = "DEFAULT";
+			exec @ARGV or die "qubes-supervise: exec: $!\n";
+		' -- "$0" "$@"
+	else
+		echo "$(date): qubes-supervise: warning: perl unavailable; skipping setsid" >&2
+	fi
+fi
+unset QUBES_SUPERVISE_SID
+trap '' HUP
+trap 'exit 0' INT TERM
+set -o monitor 2>/dev/null || set -m 2>/dev/null || echo "$(date): qubes-supervise: warning: job control unavailable" >&2
 S=/usr/local/sbin; X=/usr/local/libexec/qubes
 L=/var/log/qubes
 R=/var/run/qubes

@@ -196,7 +196,7 @@ index 0000000000000000000000000000000000000000..dd7fca705fa7251866103cc657601dcd
 +# <<< qubes-gui (gui5)
 diff --git a/bsd/gui5/qubes-gui-selftest b/bsd/gui5/qubes-gui-selftest
 new file mode 100755
-index 0000000000000000000000000000000000000000..a023ded6c6bf77e5c66f9c59c186af67a272577f
+index 0000000000000000000000000000000000000000..d99ca95b2393aabc8f8eaef8ec5f1f9fb743a6a0
 --- /dev/null
 +++ b/bsd/gui5/qubes-gui-selftest
 @@ -0,0 +1,127 @@
@@ -289,7 +289,7 @@ index 0000000000000000000000000000000000000000..a023ded6c6bf77e5c66f9c59c186af67
 +	before=$(win | wc -l | tr -d ' ')
 +	id=$(asuser "$R/qubes.GetAppmenus" 2>/dev/null | grep -i ':Exec=qubes-desktop-run .*xterm' | head -n 1 | cut -d: -f1)
 +	id=${id%.desktop}; [ -n "$id" ] || id=xterm
-+	asuser "$R/qubes.StartApp $id" > /dev/null 2>&1
++	(asuser "$R/qubes.StartApp $id" </dev/null > /dev/null 2>&1 &)
 +	i=0; while [ $i -lt 20 ] && [ "$(win | wc -l | tr -d ' ')" -le "$before" ]; do sleep 0.5; i=$((i+1)); done
 +	after=$(win | wc -l | tr -d ' ')
 +	[ "$after" -gt "$before" ] && t StartApp PASS "StartApp+$id: windows $before -> $after" || t StartApp FAIL "StartApp+$id: windows $before -> $after"
@@ -876,7 +876,7 @@ index 0000000000000000000000000000000000000000..e791e739d322b2e948d8efa266d2eb6f
 +}
 diff --git a/bsd/gui5/qubes-keymap b/bsd/gui5/qubes-keymap
 new file mode 100644
-index 0000000000000000000000000000000000000000..94e4bfa0516651edeff1b5c2133537d069f6c749
+index 0000000000000000000000000000000000000000..8350b02d4ebd17e3f24a3afeaba7b59b3f31ddf7
 --- /dev/null
 +++ b/bsd/gui5/qubes-keymap
 @@ -0,0 +1,41 @@
@@ -902,7 +902,7 @@ index 0000000000000000000000000000000000000000..94e4bfa0516651edeff1b5c2133537d0
 +		KEYMAP_LAYOUT="$KEYMAP_LAYOUT,us"
 +		KEYMAP_VARIANT="$KEYMAP_VARIANT,"
 +	fi
-+	set -- -layout "$KEYMAP_LAYOUT"
++	set -- -rules evdev -model pc105 -layout "$KEYMAP_LAYOUT"
 +	[ -n "$KEYMAP_VARIANT" ] && set -- "$@" -variant "$KEYMAP_VARIANT"
 +	# a bare -option clears earlier options; upstream only clears when new ones are given, so going
 +	# back from "us++ctrl:nocaps" to "us++" kept ctrl:nocaps there
@@ -916,7 +916,7 @@ index 0000000000000000000000000000000000000000..94e4bfa0516651edeff1b5c2133537d0
 +}
 +
 +k=$(qubesdb-read /keyboard-layout 2>/dev/null)
-+[ -n "$k" ] && set_keyboard_layout "$k"
++set_keyboard_layout "${k:-us}"
 +while [ -S /tmp/.X11-unix/X0 ] && qubesdb-watch /keyboard-layout >/dev/null 2>&1; do
 +	k=$(qubesdb-read /keyboard-layout 2>/dev/null)
 +	[ -n "$k" ] && set_keyboard_layout "$k"
@@ -1144,15 +1144,16 @@ index 0000000000000000000000000000000000000000..094e56c27ff9a901c9cffd338d1dcc45
 +wait-for-session=1
 diff --git a/bsd/gui5/rpc/qubes-desktop-run b/bsd/gui5/rpc/qubes-desktop-run
 new file mode 100755
-index 0000000000000000000000000000000000000000..28c223048c5be08870bf8f39fcb14f024ef8b85a
+index 0000000000000000000000000000000000000000..d1da482dc7789670be2db9a62bd248ea3c99a3b0
 --- /dev/null
 +++ b/bsd/gui5/rpc/qubes-desktop-run
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,63 @@
 +#!/bin/sh
 +# qubes-desktop-run ID|FILE -- BSD GUI agent (gui10c): start a .desktop entry on :0,
 +# as upstream's qubesagent.xdg launch does for qubes.StartApp: the Exec line
 +# without its field codes (%f %F %u %U and the like; %% stays a %), in an
-+# xterm when Terminal=true, detached from the caller. Run as the session user.
++# xterm when Terminal=true. Stay in the foreground so a disposable qube
++# lives until the application exits and StartApp returns its exit status.
 +for _d in /opt/qubes/bin /opt/qubes/libexec /usr/local/bin /usr/local/libexec/qubes /usr/X11R6/bin /sbin /usr/sbin /bin /usr/bin; do
 +	case ":${PATH:-}:" in
 +	*:"$_d":*) ;;
@@ -1183,8 +1184,9 @@ index 0000000000000000000000000000000000000000..28c223048c5be08870bf8f39fcb14f02
 +	for dir in "$@"; do
 +		apps=${dir%/}/applications
 +		[ -d "$apps" ] || continue
-+		f=$( (cd "$apps" && find . -name '*.desktop' -type f) | while IFS= read -r rel; do
-+			r=${rel#./}; c=$(printf '%s' "${r%.desktop}" | tr / -)
++		f=$( (cd "$apps" && find . -name '*.desktop' \( -type f -o -type l \)) | while IFS= read -r rel; do
++			r=${rel#./}; [ -f "$apps/$r" ] || continue
++			c=$(printf '%s' "${r%.desktop}" | tr / -)
 +			[ "$c" = "$id" ] && { echo "$apps/$r"; break; }
 +		done)
 +		[ -n "$f" ] && { file=$f; break; }
@@ -1208,8 +1210,7 @@ index 0000000000000000000000000000000000000000..28c223048c5be08870bf8f39fcb14f02
 +[ -n "$EXEC" ] || { echo "$file has no Exec line" >&2; exit 1; }
 +[ -n "$WD" ] && cd "$WD" 2>/dev/null
 +if [ "$TERM_" = 1 ]; then EXEC="xterm -e $EXEC"; fi
-+nohup /bin/sh -c "exec $EXEC" > /dev/null 2>&1 < /dev/null &
-+exit 0
++exec /bin/sh -c "exec $EXEC" </dev/null
 diff --git a/bsd/gui5/rpc/qubes-gui-ask b/bsd/gui5/rpc/qubes-gui-ask
 new file mode 100755
 index 0000000000000000000000000000000000000000..c905727e92d5a648c3537a44c9f8d8a83f33cd96
@@ -1293,10 +1294,10 @@ index 0000000000000000000000000000000000000000..2ef1d8add5916f71010932ed5e1a41e9
 +exit 1
 diff --git a/bsd/gui5/rpc/qubes.GetAppmenus b/bsd/gui5/rpc/qubes.GetAppmenus
 new file mode 100755
-index 0000000000000000000000000000000000000000..43ea1bfa9ecfc95649c8985d1083a372034ead45
+index 0000000000000000000000000000000000000000..e0baefd8f3d30e4c212e9ec47482ef9a9924a55a
 --- /dev/null
 +++ b/bsd/gui5/rpc/qubes.GetAppmenus
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,63 @@
 +#!/bin/sh
 +# qubes.GetAppmenus -- BSD GUI agent (gui10b); port of core-agent-linux v4.3.48's (bash + gawk).
 +# Sends the .desktop entries of the directories that persist across restarts:
@@ -1345,8 +1346,9 @@ index 0000000000000000000000000000000000000000..43ea1bfa9ecfc95649c8985d1083a372
 +	rw-only) onrw "$dir" || continue ;;
 +	*) continue ;;
 +	esac
-+	(cd "$apps" && find . -name '*.desktop' -type f) | while IFS= read -r rel; do
-+		id=${rel#./}; id=$(printf '%s' "$id" | tr / -)
++	(cd "$apps" && find . -name '*.desktop' \( -type f -o -type l \)) | while IFS= read -r rel; do
++		rel=${rel#./}; [ -f "$apps/$rel" ] || continue
++		id=$(printf '%s' "$rel" | tr / -)
 +		awk -v id="$id" '
 +		/^\[/ { if (tolower($0) == "[desktop entry]" && !ingroup) { ingroup = 1; next } exit }
 +		!ingroup { next }
@@ -1779,19 +1781,15 @@ index 0000000000000000000000000000000000000000..9c827252d97093ec7f35aa98491cf76f
 +     if ( fd == -1 )
 diff --git a/bsd/qubes-rpc/qubes.WaitForSession b/bsd/qubes-rpc/qubes.WaitForSession
 new file mode 100644
-index 0000000000000000000000000000000000000000..2488f9d1813e4c6eeb6a451efe69b84e5706ecd4
+index 0000000000000000000000000000000000000000..7572358b04ff6e043177b34b405335dcf91de192
 --- /dev/null
 +++ b/bsd/qubes-rpc/qubes.WaitForSession
 @@ -0,0 +1,35 @@
 +#!/bin/sh
 +# qubes.WaitForSession -- BSD first pass of the Qubes GUI agent (FreeBSD and OpenBSD).
-+# Returns once the user's GUI session is up. Upstream waits for
-+# /var/run/qubes/qrexec-server.<user>.sock (the user's qrexec-fork-server); these
-+# guests run no fork server (wfs2: /dev/xen/* is root-only, so a user fork server
-+# breaks every user call), so it also accepts X :0 + qubes-gui running + the
-+# marker /var/run/qubes/gui-session-up.<user> that qubes-run-xorg writes as root
-+# once the session program runs (or the root window property _QUBES_SESSION_UP = 1). Exits 0 at once when
-+# qubesdb says the GUI is off. dom0 bounds the wait (qvm-run's timeout).
++# These guests have no per-user qrexec fork server. Wait for X :0, the root
++# GUI agent's connection and the user's session marker or X root property.
++# Exit immediately when the GUI is disabled. dom0 bounds the wait.
 +set -eu
 +PATH=/opt/qubes/bin:/usr/local/bin:/usr/local/sbin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
 +export PATH
@@ -1802,7 +1800,6 @@ index 0000000000000000000000000000000000000000..2488f9d1813e4c6eeb6a451efe69b84e
 +user=$(qubesdb-read /default-user 2>/dev/null || echo user)
 +# as qubes-run-xorg (wfs4): the GUI session never runs as root
 +case "$user" in ""|root|toor) user=user ;; esac
-+sock="/var/run/qubes/qrexec-server.$user.sock"
 +xup() {
 +	if [ "$(id -un)" = "$user" ]; then
 +		DISPLAY=:0 xprop -root _QUBES_SESSION_UP 2>/dev/null
@@ -1811,8 +1808,13 @@ index 0000000000000000000000000000000000000000..2488f9d1813e4c6eeb6a451efe69b84e
 +	fi | grep -q '= 1'
 +}
 +while :; do
-+	[ -S "$sock" ] && exit 0
-+	if [ -S /tmp/.X11-unix/X0 ] && pgrep -x qubes-gui >/dev/null 2>&1 && \
++	if [ -S /tmp/.X11-unix/X0 ] &&
++	    [ -f /var/run/qubes-rc-done ] &&
++	    [ ! -L /var/run/qubes-rc-done ] &&
++	    pgrep -U 0 -x qubes-gui >/dev/null 2>&1 &&
++	    [ -f /var/run/qubes/gui-agent.status ] &&
++	    [ ! -L /var/run/qubes/gui-agent.status ] &&
++	    grep -qx connected /var/run/qubes/gui-agent.status 2>/dev/null &&
 +	    { [ -f "/var/run/qubes/gui-session-up.$user" ] || { command -v xprop >/dev/null 2>&1 && xup; }; }; then
 +		exit 0
 +	fi
@@ -1820,10 +1822,10 @@ index 0000000000000000000000000000000000000000..2488f9d1813e4c6eeb6a451efe69b84e
 +done
 diff --git a/bsd/qubes-run-xorg b/bsd/qubes-run-xorg
 new file mode 100755
-index 0000000000000000000000000000000000000000..c816e57452c4390c4d731c44107e60af2066c3d6
+index 0000000000000000000000000000000000000000..80a7a0c8cf9247b56f39516e7c53ecffc9ad7142
 --- /dev/null
 +++ b/bsd/qubes-run-xorg
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,140 @@
 +#!/bin/sh
 +# qubes-run-xorg -- BSD first pass of the Qubes GUI agent (FreeBSD and OpenBSD).
 +# qubes-gui (root) runs this and watches its pid as the X server's.  It fills
@@ -1949,13 +1951,15 @@ index 0000000000000000000000000000000000000000..c816e57452c4390c4d731c44107e60af
 +if [ "$OS" = OpenBSD ]; then
 +	# wfs4, OpenBSD (tried in a chroot on the build machine 2026-12-11):
 +	# - "-sharevt is not supported with wscons": no -sharevts
-+	# - a PVH guest has no wsdisplay, and xf86OpenConsole then stops with "No
-+	#   console driver found"; conshim.so (LD_PRELOAD) answers its /dev/ttyC*
-+	#   open and ioctls with /dev/null and success. Used only when ttyC0 can't be opened.
++	# - on OpenBSD under Qubes (both PVH without wsdisplay and HVM with
++	#   wsdisplay), Xorg must not touch /dev/ttyC* or wscons raw keyboard/vt
++	#   ioctls; conshim.so (LD_PRELOAD) answers /dev/ttyC* opens and ioctls
++	#   with a stand-in fd and success.
 +	# - Xorg drops root (privsep, _x11) before drivers load, and xendev opens are
 +	#   root-only: open gntdev here as root and pass the fd (dummyqbs's gntshr
 +	#   takes QUBES_XENGNT_FD). Xorg as _x11 can then share pages through it.
-+	( : < /dev/ttyC0 ) 2>/dev/null || { LD_PRELOAD=/usr/local/lib/qubes-gui/conshim.so; export LD_PRELOAD; }
++	LD_PRELOAD=/usr/local/lib/qubes-gui/conshim.so
++	export LD_PRELOAD
 +	exec 9<>/dev/xen/gntdev && QUBES_XENGNT_FD=9 && export QUBES_XENGNT_FD
 +else
 +	XFLAGS="$XFLAGS -sharevts"
@@ -1964,10 +1968,10 @@ index 0000000000000000000000000000000000000000..c816e57452c4390c4d731c44107e60af
 +exec Xorg :0 $XFLAGS -config xorg-qubes.conf -logfile /var/log/Xorg.qubes.log 2>> /var/log/qubes/xorg-start.log
 diff --git a/bsd/rc.d/qubes_gui.openbsd b/bsd/rc.d/qubes_gui.openbsd
 new file mode 100644
-index 0000000000000000000000000000000000000000..631e4c5297c58b7d14b2bee6232190120a77dc59
+index 0000000000000000000000000000000000000000..9dd959a3fc3122a6129ee6144051717861ec9da2
 --- /dev/null
 +++ b/bsd/rc.d/qubes_gui.openbsd
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,31 @@
 +#!/bin/ksh
 +#
 +# qubes_gui -- BSD first pass of the Qubes GUI agent (OpenBSD rc.d).
@@ -1982,6 +1986,7 @@ index 0000000000000000000000000000000000000000..631e4c5297c58b7d14b2bee623219012
 +rc_reload=NO
 +rc_pre() {
 +	mkdir -p /var/run/qubes /var/log/qubes
++	rm -f /var/run/qubes/gui-agent.status
 +	# qubesdb comes up in the background from rc.local: wait up to 30 s
 +	i=0; while ! /usr/local/bin/qubesdb-read /name >/dev/null 2>&1 && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 +	en=$(/usr/local/bin/qubesdb-read /qubes-gui-enabled 2>/dev/null || echo True)
@@ -2255,10 +2260,10 @@ index 0000000000000000000000000000000000000000..d215da1c220e085be08f83ab4c8d7771
 +}
 diff --git a/bsd/xorg-qubes.conf.template b/bsd/xorg-qubes.conf.template
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a07dd811a4c93d8579a11fbf1f0fe728c54031a
+index 0000000000000000000000000000000000000000..5702a6d42c8c63747298a29aa44e699787869574
 --- /dev/null
 +++ b/bsd/xorg-qubes.conf.template
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,56 @@
 +# Qubes GUI agent, BSD first pass: as the Linux template, without glamor.
 +Section "Module"
 +        Load "fb"
@@ -2310,4 +2315,8 @@ index 0000000000000000000000000000000000000000..8a07dd811a4c93d8579a11fbf1f0fe72
 +Section "InputDevice"
 +        Identifier  "qubesdev pointer"
 +        Driver      "qubes"
++        Option "XkbRules" "evdev"
++        Option "XkbModel" "pc105"
++        Option "CorePointer" "true"
++        Option "CoreKeyboard" "true"
 +EndSection

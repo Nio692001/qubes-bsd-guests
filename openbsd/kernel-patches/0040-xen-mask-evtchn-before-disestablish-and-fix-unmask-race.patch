@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Subject: [PATCH 40/40] xen: mask evtchn before disestablish and fix unmask race
+
+When tearing down an event channel via xen_intr_disestablish(),
+xen_intsrc_remove() unlinked the xen_intsrc entry from sc_intrs without
+masking the port first, and xen_intr_unmask_release() dropped the entry's
+refcount before invoking EVTCHNOP_unmask.  A concurrent interrupt or late
+unmask could leave the port unmasked after removal, causing repeated
+"xen0: unhandled interrupt on port N" warnings.
+
+Serialize unmasking against removal under sc_islck with a dying flag,
+mask the port in xen_intsrc_remove() before dropping sc_islck, release
+the refcount after EVTCHNOP_unmask completes, and acquire-or-mask orphaned
+ports atomically under sc_islck in xen_intr() via xen_intsrc_acquire_or_mask().
+
+Upstream-Status: Pending
+---
+--- a/sys/dev/pv/xen.c
++++ b/sys/dev/pv/xen.c
+@@ -647,6 +647,24 @@ xen_intsrc_acquire(struct xen_softc *sc, evtchn_port_t port)
+ 	mtx_leave(&sc->sc_islck);
+ 	return (xi);
+ }
+ 
++static inline struct xen_intsrc *
++xen_intsrc_acquire_or_mask(struct xen_softc *sc, evtchn_port_t port)
++{
++	struct xen_intsrc *xi = NULL;
++
++	mtx_enter(&sc->sc_islck);
++	SLIST_FOREACH(xi, &sc->sc_intrs, xi_entry) {
++		if (xi->xi_port == port) {
++			refcnt_take(&xi->xi_refcnt);
++			break;
++		}
++	}
++	if (xi == NULL)
++		set_bit(port, &sc->sc_ipg->evtchn_mask[0]);
++	mtx_leave(&sc->sc_islck);
++	return (xi);
++}
++
+ static inline void
+ xen_intsrc_release(struct xen_softc *sc, struct xen_intsrc *xi)
+@@ -661,10 +679,13 @@ xen_intsrc_remove(struct xen_softc *sc, evtchn_port_t port)
+ 
+ 	mtx_enter(&sc->sc_islck);
+ 	SLIST_FOREACH(xi, &sc->sc_intrs, xi_entry) {
+ 		if (xi->xi_port == port) {
++			xi->xi_dying = 1;
++			xi->xi_masked = 1;
++			set_bit(xi->xi_port, &sc->sc_ipg->evtchn_mask[0]);
+ 			SLIST_REMOVE(&sc->sc_intrs, xi, xen_intsrc, xi_entry);
+ 			break;
+ 		}
+ 	}
+ 	mtx_leave(&sc->sc_islck);
+ 	if (xi != NULL)
+@@ -682,14 +703,19 @@ xen_intr_unmask_release(struct xen_softc *sc, struct xen_intsrc *xi)
+ static inline int
+ xen_intr_unmask_release(struct xen_softc *sc, struct xen_intsrc *xi)
+ {
+ 	struct evtchn_unmask eu;
++	int rv = 0;
+ 
+-	xi->xi_masked = 0;
+-	if (!test_bit(xi->xi_port, &sc->sc_ipg->evtchn_mask[0])) {
+-		xen_intsrc_release(sc, xi);
+-		return (0);
++	mtx_enter(&sc->sc_islck);
++	if (!xi->xi_dying) {
++		xi->xi_masked = 0;
++		if (test_bit(xi->xi_port, &sc->sc_ipg->evtchn_mask[0])) {
++			eu.port = xi->xi_port;
++			rv = xen_evtchn_hypercall(sc, EVTCHNOP_unmask, &eu,
++			    sizeof(eu));
++		}
+ 	}
+-	eu.port = xi->xi_port;
++	mtx_leave(&sc->sc_islck);
+ 	xen_intsrc_release(sc, xi);
+-	return (xen_evtchn_hypercall(sc, EVTCHNOP_unmask, &eu, sizeof(eu)));
++	return (rv);
+ }
+@@ -732,10 +758,10 @@ xen_intr(void)
+ 			if ((pending & 1) == 0)
+ 				continue;
+ 			port = (row * LONG_BIT) + bit;
+-			if ((xi = xen_intsrc_acquire(sc, port)) == NULL) {
++			if ((xi = xen_intsrc_acquire_or_mask(sc, port)) == NULL) {
+ 				printf("%s: unhandled interrupt on port %d\n",
+ 				    sc->sc_dev.dv_xname, port);
+ 				continue;
+ 			}
+ 			xi->xi_evcnt.ec_count++;
+ 			xen_intr_mask_acquired(sc, xi);
+--- a/sys/dev/pv/xenvar.h
++++ b/sys/dev/pv/xenvar.h
+@@ -45,8 +45,9 @@ struct xen_intsrc {
+ 	struct evcount		 xi_evcnt;
+ 	evtchn_port_t		 xi_port;
+ 	short			 xi_noclose;
+ 	short			 xi_masked;
++	short			 xi_dying;
+ 	struct refcnt		 xi_refcnt;
+ 	struct task		 xi_task;
+ 	struct taskq		*xi_taskq;
+ 	void			(*xi_handler)(void *);

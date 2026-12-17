@@ -1,33 +1,39 @@
 #!/bin/ksh
-# mkimg-tmplx-openbsd.sh -- the OpenBSD TESTER TEMPLATE (owner's decision 2026-12-13: one template per guest OS,
-# with X built in; no separate GUI template). An OpenBSD template image made only
-# from what testers get: a copy of the template base image (pinned by sha256), the
-# four signed X sets (xbase, xfont, xserv, xshare 8.0; signify-checked), fontconfig's conf.d links
-# from the base's xetc (without them "monospace" is DejaVu Math), then the packaged agent,
-# kernel and GUI agent from a package catalogue (REPO) installed with
-# the agent tgz's own qubes-adopt, as testers and the test bench do. No overlay files.
-# Why: fresh OpenBSD templates have no /usr/X11R6, and three of the X sets are over the Salt cap.
-# TAG / IMGNAME / REPO choose the tag, the image file and the catalogue dir; DRYRUN=1 checks inputs only.
-# Never touches /build/k5 (read only), the catalogue (copied), vnd0, or this builder's own root.
-# RELEASE COPY (tester drop 1, 2026-12-13; mkimg-tmplx-openbsd-rel.sh): the HVM base image (MBR, boots under
-# SeaBIOS: Qubes HVM with kernel none), the release packages from an UNSIGNED local catalogue (REPO, with SHA256; agent
-# and kernel release builds, GUI 0.1.0.7 unsigned; png, libunistring, libiconv signed by OpenBSD) installed with
-# pkg_add -D unsigned and no lab key; then lab leftovers of the base removed (the lab AI exec service, adopt backups,
-# build logs), comment-only scrub of rc.local and qubes-xnb-net, free space zero-filled, and a leftover scan.
-# RELEASE 2 (tester drop 2, 2026-12-14): the same steps with agent 0.1.6.20, kernel 8.0.35.11 and GUI 0.1.0.11;
-# checks the installed kernel (KSHA) and that the agent's package-repository config stays off; template login
-# shells get the updates proxy (/etc/profile); qubes-xnb-net is no longer edited here (the package ships it clean).
-# Ends "MKIMG-TMPLX: ok" or "MKIMG-TMPLX: FAIL <step>"; log $WORK/log/mk$TAG.log.
-# Settings (published copy: the private build's lab paths are settings here):
-#   BASE  the OpenBSD 8.0 HVM base image (MBR), BSUM its sha256; WORK a work directory; XSETS the directory with the
-#   signed X sets and SHA256.sig; REPO the local package catalogue (with SHA256); KSHA the release bsd.xen's sha256.
+# mkimg-tmplx-openbsd-rel.sh builds the OpenBSD 8.0 Drop 2.2 template.
+# Kernel 8.0.35.12, VM agent 0.1.6.22, GUI agent 0.1.0.14.
+# One MBR image boots HVM (SeaBIOS, biosboot and /boot on 0xa6) and
+# PVH (OvmfXen, BOOTX64.EFI on the existing 0xef EFI system partition).
+# The base must already have both partitions, with the ESP at disklabel i.
+# SKIP_ESP=1 leaves the ESP untouched for an HVM-only build.
+# DRYRUN=1 checks inputs without attaching or modifying an image.
+# BASE and BSUM specify the base image and its SHA-256. WORK holds the
+# image, mounts and log. XSETS contains the signed X sets and SHA256.sig.
+# REPO is the local catalogue with SHA256. KSHA pins the installed bsd.xen.
+# TAG and IMGNAME select the log tag and output filename stem.
 B=${BASE:?set BASE}; BSUM=${BSUM:?set BSUM}
 TAG=${TAG:-img-tmplx-obsd-rel1}; W=${WORK:?set WORK}; I=$W/${IMGNAME:-obsd-img-tmplx-rel1}.raw; M=$W/mnt; IN=${XSETS:?set XSETS}; V=vnd3
 REPO=${REPO:?set REPO}
-mkdir -p $W/log $W $M
-exec > $W/log/mk$TAG.log 2>&1
+ESP=$W/esp
+VND_ATTACHED=0 MNT_ATTACHED=0 ESP_MOUNTED=0
+mkdir -p "$W/log" "$M" || exit 1
+exec > "$W/log/mk$TAG.log" 2>&1
 set -x
-fail() { set +x; echo "MKIMG-TMPLX: FAIL $1"; umount $M 2>/dev/null; vnconfig -u $V 2>/dev/null; exit 1; }
+fail() {
+	set +x
+	trap '' HUP INT TERM
+	echo "MKIMG-TMPLX: FAIL $1"
+	if [ "$ESP_MOUNTED" = 1 ]; then umount "$ESP" && ESP_MOUNTED=0; fi
+	if [ "$MNT_ATTACHED" = 1 ]; then umount "$M" && MNT_ATTACHED=0; fi
+	if [ "$VND_ATTACHED" = 1 ]; then
+		if [ "$ESP_MOUNTED" = 0 ] && [ "$MNT_ATTACHED" = 0 ]; then
+			vnconfig -u "$V"
+		else
+			echo "Leaving $V attached because a filesystem is still mounted"
+		fi
+	fi
+	exit 1
+}
+trap 'fail interrupted' HUP INT TERM
 echo "start $(date)"
 vnconfig -l | grep -q "^$V: not in use" || fail "$V-busy"
 [ "$(sha256 -q $B)" = "$BSUM" ] || fail pin-base
@@ -36,9 +42,34 @@ A=$(ls $REPO/qubes-vm-agent-[0-9]*.tgz 2>/dev/null | tail -1); G=$(ls $REPO/qube
 [ -n "$A" ] && [ -n "$G" ] && [ -f $REPO/SHA256 ] || fail "no-catalogue-$REPO"
 (cd $REPO && sha256 -C SHA256 *.tgz) || fail catalogue-sums
 [ -z "${DRYRUN:-}" ] || { set +x; echo "MKIMG-TMPLX: dry run ok (agent ${A##*/}, gui ${G##*/})"; exit 0; }
-rm -f $I; cp $B $I || fail copy
-vnconfig $V $I || fail vnconfig
-mount /dev/${V}a $M || fail mount
+[ -n "${KSHA:-}" ] || fail missing-KSHA
+rm -f "$I"; cp "$B" "$I" || fail copy
+vnconfig "$V" "$I" || fail vnconfig
+VND_ATTACHED=1
+mount /dev/${V}a "$M" || fail mount
+MNT_ATTACHED=1
+
+# Only partition i is formatted. Keep the MBR and OpenBSD boot blocks intact.
+if [ "${SKIP_ESP:-0}" != 1 ]; then
+	loader=$M/usr/mdec/BOOTX64.EFI
+	[ -f "$loader" ] && [ ! -L "$loader" ] && [ -s "$loader" ] || fail missing-BOOTX64.EFI
+	label=$(disklabel "$V") || fail disklabel
+	printf '%s\n' "$label" | grep -q '^[[:space:]]*i:[[:space:]]' || fail missing-esp
+	mkdir -p "$ESP" || fail mkdir-esp
+	newfs -t msdos /dev/r${V}i || fail newfs-esp
+	mount -t msdos /dev/${V}i "$ESP" || fail mount-esp
+	ESP_MOUNTED=1
+	mkdir -p "$ESP/EFI/BOOT" || fail mkdir-boot
+	boot=$ESP/EFI/BOOT/BOOTX64.EFI
+	install -m 0644 "$loader" "$boot" || fail install-efi
+	[ -s "$boot" ] && cmp -s "$loader" "$boot" || fail verify-efi
+	sum=$(sha256 -q "$boot") || fail sha256-efi
+	size=$(wc -c < "$boot") || fail size-efi
+	echo "BOOTX64.EFI SHA-256 $sum ($size bytes)"
+	umount "$ESP" || fail umount-esp
+	ESP_MOUNTED=0
+fi
+
 # the X sets, as an installed system has them
 for s in xbase xfont xserv xshare; do tar -xzphf $IN/${s}80.tgz -C $M || fail x-$s; done
 # fontconfig's conf.d links from the base's own xetc (sysmerge's copy)
@@ -91,8 +122,13 @@ RE=${LEFTOVER_RE:-'-lab-|ai\.Exec|ai-exec|192\.168\.|(^|[^A-Za-z0-9])(sg|dv|ag|b
 for d in etc usr/local root home var/db; do [ -d $M/$d ] && find $M/$d -type f -size -4000 | while read -r f; do case "$f" in $M/etc/examples/*|$M/etc/rpki/*|$M/etc/ldap/*|$M/etc/npppd/*|$M/usr/local/lib/python*) continue;; esac; grep -qI . "$f" 2>/dev/null || continue; grep -nE "$RE" "$f" 2>/dev/null | sed "s|^|LEFTOVER ${f#$M}:|"; done; done
 dd if=/dev/zero of=$M/ZEROFILL bs=1m 2>/dev/null; rm -f $M/ZEROFILL; sync
 # a process the packages' scripts started in the chroot can hold the mount briefly
-for i in 1 2 3 4 5 6; do umount $M && break; sleep 5; done
-mount | grep -q " on $M " && fail umount
-vnconfig -u $V || fail vnconfig-u
+for i in 1 2 3 4 5 6; do
+	if umount "$M"; then MNT_ATTACHED=0; break; fi
+	sleep 5
+done
+[ "$MNT_ATTACHED" = 0 ] || fail umount
+vnconfig -u "$V" || fail vnconfig-u
+VND_ATTACHED=0
+trap - HUP INT TERM
 echo "raw sha256 $(sha256 -q $I)"
 echo "end $(date)"; echo "MKIMG-TMPLX: ok"

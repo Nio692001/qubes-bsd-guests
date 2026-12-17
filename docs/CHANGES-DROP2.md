@@ -1,4 +1,44 @@
-# Drop 2: what changed
+# Drop 2.2
+
+`qubes-template-openbsd-8` **8.0.2-3** includes Xen kernel **8.0.35.12**,
+VM agent **0.1.6.22** and GUI agent **0.1.0.14**.
+
+1. **Keyboard layout and HVM/PVH Xorg** Xorg and the layout watcher use
+   `evdev` rules and the `pc105` model, including when dom0 changes the layout
+   while the qube runs. `xorg-qubes.conf.template` declares `CorePointer` and
+   `CoreKeyboard` so Xorg does not fall back to a default `kbd` console keyboard,
+   and `qubes-run-xorg` preloads `conshim.so` unconditionally on OpenBSD so
+   both HVM and PVH guests avoid wscons raw-keyboard console failures.
+2. **Session readiness** `qubes.WaitForSession` waits for `/etc/rc.local`
+   completion (`/var/run/qubes-rc-done`), a connected GUI agent running as
+   root, the X socket and a ready user session. Startup clears stale status.
+   Qubes with the GUI disabled skip this wait.
+3. **Application menus** `qubes-desktop-run` waits for the application and
+   returns its exit status. It honors the working directory, terminal flag
+   and system search path. Both the launcher and `qubes.GetAppmenus` accept
+   links to regular desktop files and skip broken links and directories.
+4. **Command sessions and service privileges** On the path without Pluggable
+   Authentication Modules (non-PAM), the qrexec agent calls `setsid()` before
+   launching a service or shell so the new process runs in its own session.
+   `qubes-supervise` detaches into its own session with job-control process
+   groups so agent daemons do not inherit `/etc/rc`'s process group or session,
+   and `/etc/qubes/rpc-config/` enforces `force-user='root'` for
+   `qubes.PostInstall`, `qubes.SetDateTime`, `qubes.ResizeDisk`,
+   `qubes.InstallUpdatesGUI`, `qubes.USBAttach` and `qubes.USBDetach`.
+5. **Kernel** Patch 0039 reports the balloon target and actual memory after
+   changes of at least 16 MB. Patch 0040 masks event channels before removal
+   and prevents a concurrent unmask from reopening a port during teardown.
+6. **Virtual channels** The `libxenvchan` fix zero-initializes client and server
+   state and checks buffer pointers before unmapping them on early errors.
+7. **Boot modes** The same MBR image retains SeaBIOS HVM boot and adds
+   `EFI/BOOT/BOOTX64.EFI` on a type `0xef` ESP for optional PVH with OvmfXen
+   and zero stubdomains. Xen/Qubes PCI passthrough limits keep `sys-net`
+   HVM-only. See [setup and rollback](TESTER-GUIDE.md#optional-pvh-mode).
+
+On 17 December 2026, both HVM and PVH test qubes passed the post-install,
+graphical session, xterm launch and process group checks on Qubes OS 4.3.
+
+## Drop 2 changes retained in this release
 
 Thanks to the testers who reported the first four problems below in the forum thread.
 
@@ -36,5 +76,3 @@ Thanks to the testers who reported the first four problems below in the forum th
 - **Default `iwm(4)` Wi-Fi CLI helpers (`qubes-wifi-key`/`qubes-wifi-join` in agent 0.1.6.21):** includes the root-side
   command-line Wi-Fi helpers by default in `qubes-vm-agent` (`QUBES_WIFI_KEY=no` keeps the non-Wi-Fi variant) while
   enforcing the `sys-net` role check on both join and `--wipe`. (No X11 tray is included in Drop 2.1.)
-
-Versions: kernel 8.0.35.11, Qubes VM agent 0.1.6.21, Qubes GUI agent 0.1.0.13. Upgrade with `qvm-template upgrade openbsd-8`.

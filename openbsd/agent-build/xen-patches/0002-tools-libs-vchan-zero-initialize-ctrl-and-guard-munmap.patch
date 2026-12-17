@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UberFubar <Nio692001@users.noreply.github.com>
+Subject: [PATCH] tools/libs/vchan: zero-initialize ctrl and guard munmap on failure
+
+libxenvchan_server_init() and libxenvchan_client_init() allocate struct
+libxenvchan with malloc() and leave fields such as xs_path, read.buffer,
+and write.buffer uninitialized on early error paths.  When a subsequent
+grant or event-channel setup step fails and calls libxenvchan_close(),
+close_xs_srv() can dereference an uninitialized xs_path and munmap() can
+run on uninitialized buffer pointers or NULL when read.order >= PAGE_SHIFT.
+
+Use calloc(1, ...) in both init functions and guard the munmap() calls in
+libxenvchan_close() on non-NULL buffer pointers.
+
+Upstream-Status: Pending
+---
+--- a/tools/libs/vchan/init.c
++++ b/tools/libs/vchan/init.c
+@@ -335,7 +335,7 @@ struct libxenvchan *libxenvchan_server_init(struct xentoollog_logger *logger,
+ 	if (left_min > MAX_RING_SIZE || right_min > MAX_RING_SIZE)
+ 		return 0;
+ 
+-	ctrl = malloc(sizeof(*ctrl));
++	ctrl = calloc(1, sizeof(*ctrl));
+ 	if (!ctrl)
+ 		return 0;
+ 
+@@ -413,7 +413,7 @@ fail:
+ struct libxenvchan *libxenvchan_client_init(struct xentoollog_logger *logger,
+                                             int domain, const char* xs_path)
+ {
+-	struct libxenvchan *ctrl = malloc(sizeof(struct libxenvchan));
++	struct libxenvchan *ctrl = calloc(1, sizeof(struct libxenvchan));
+ 	struct xs_handle *xs = NULL;
+ 	char buf[64];
+ 	char *ref;
+--- a/tools/libs/vchan/io.c
++++ b/tools/libs/vchan/io.c
+@@ -361,9 +361,9 @@ void libxenvchan_close(struct libxenvchan *ctrl)
+ {
+ 	if (!ctrl)
+ 		return;
+-	if (ctrl->read.order >= PAGE_SHIFT)
++	if (ctrl->read.buffer && ctrl->read.order >= PAGE_SHIFT)
+ 		munmap(ctrl->read.buffer, 1 << ctrl->read.order);
+-	if (ctrl->write.order >= PAGE_SHIFT)
++	if (ctrl->write.buffer && ctrl->write.order >= PAGE_SHIFT)
+ 		munmap(ctrl->write.buffer, 1 << ctrl->write.order);
+ 	if (ctrl->ring) {
+ 		if (ctrl->is_server) {

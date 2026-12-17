@@ -1,17 +1,19 @@
-# Qubes OS guests: OpenBSD (tester drop 2.1) & OPNsense 26.7.11 (from source)
+# Qubes OS guests: OpenBSD (Drop 2.2) & OPNsense 26.7.11 (from source)
 
 Status: **early testing, Qubes OS 4.3 only.** Not for daily use or production networks yet.
 
 This repository holds the source of everything in the OpenBSD 8.0 template for Qubes OS 4.3 that is not
 stock OpenBSD: the Xen kernel patch series, the Qubes agents and their build, the GUI agent port, the audio
-agent, the user-level file copy and open tools, and the template recipe. It is a source snapshot of tester
-drop 2.1. The template package itself is published separately. Other guest systems may follow later.
+agent, the user-level file copy and open tools, and the template recipe. This is the **Drop 2.2 tester release**.
 
-What the template gives you:
+1. The default hardware virtual machine (HVM) boots with SeaBIOS on stock Qubes 4.3.
+2. Optional paravirtualized hardware (PVH) mode uses the same disk with OvmfXen firmware
+   and zero stubdomains. See [Optional PVH mode](docs/TESTER-GUIDE.md#optional-pvh-mode)
+   for firmware installation and how to switch back. A `sys-net` qube with a physical
+   network card remains HVM-only because of Xen/Qubes PCI passthrough limits.
 
-- One template package, `qubes-template-openbsd-8`, with the Qubes agents, the GUI agent and X built in.
-- The template runs in **HVM mode** on a stock Qubes 4.3 dom0. No dom0 changes are needed beyond adding the
-  template repository.
+On 17 December 2026, test application qubes booted in both HVM and PVH on Qubes OS 4.3.
+In each mode the graphical session became ready and the application service launched xterm.
 
 Start with [docs/TESTER-GUIDE.md](docs/TESTER-GUIDE.md). How the template compares with a Linux qube:
 [docs/PARITY.md](docs/PARITY.md). What changed since drop 1: [docs/CHANGES-DROP2.md](docs/CHANGES-DROP2.md).
@@ -21,11 +23,11 @@ Start with [docs/TESTER-GUIDE.md](docs/TESTER-GUIDE.md). How the template compar
 | Part | Version | Source in this tree |
 |---|---|---|
 | OpenBSD | 8.0, errata up to 035 | `openbsd/pins/`, `openbsd/kernel-patches/SERIES` |
-| Xen kernel (bsd.xen, OpenBSD 8.0 GENERIC.MP with the Xen patch series) | 8.0.35.11 | `openbsd/kernel-patches/`, `openbsd/kernel/` |
-| Qubes VM agent | 0.1.6.21 | `openbsd/agent/`, `openbsd/agent-build/`, `common/qrexec-bsd/`, `openbsd/user-qrexec/`, `common/audio-sndio/` |
-| Qubes GUI agent | 0.1.0.13 | `common/gui-agent-bsd/` |
+| Xen kernel (bsd.xen, OpenBSD 8.0 GENERIC.MP with the Xen patch series) | 8.0.35.12 | `openbsd/kernel-patches/`, `openbsd/kernel/` |
+| Qubes VM agent | 0.1.6.22 | `openbsd/agent/`, `openbsd/agent-build/`, `common/qrexec-bsd/`, `openbsd/user-qrexec/`, `common/audio-sndio/` |
+| Qubes GUI agent | 0.1.0.14 | `common/gui-agent-bsd/` |
 | X | OpenBSD 8.0 X sets (xbase, xfont, xserv, xshare) | stock |
-| Template recipe | drop 2 | `openbsd/template/` |
+| `qubes-template-openbsd-8` | 8.0.2-3 | `openbsd/template/` |
 
 
 ## Getting it
@@ -48,10 +50,10 @@ report and the patch in this repo it stands for.
 
 | Folder | What is in it |
 |---|---|
-| `openbsd/kernel-patches/` | the Xen kernel patch series (0001-0033) against OpenBSD 8.0 sys plus errata, and how to apply it |
+| `openbsd/kernel-patches/` | the Xen kernel patch series (0001-0033 and 0036-0040) against OpenBSD 8.0 sys plus errata, and how to apply it |
 | `openbsd/kernel/` | the kernel package recipe (`build-kern.sh`) and the qvhci(4) USB driver sources |
-| `openbsd/agent/` | the qubes-vm-agent package: its files, the USB bridge source, `build-pkg.sh`; the service and time-sync files it takes (`svc/`, `time-service/`); the network and firewall scripts in the base image (`base/`) |
-| `openbsd/agent-build/` | how the qrexec and qubesdb binaries are built: compat shims, Xen userland subset build, the Xen library patch |
+| `openbsd/agent/` | the qubes-vm-agent package: its files, the USB bridge source, `build-pkg.sh`; service inputs (`svc/`), network and firewall scripts |
+| `openbsd/agent-build/` | how the qrexec and qubesdb binaries are built: compat shims, Xen userland subset build, the Xen library patches |
 | `openbsd/user-qrexec/` | qvm-copy, qvm-move, qvm-open-in-vm and their root wrappers and doas rules, with the patches to the Qubes sources they build from |
 | `openbsd/template/` | the recipe that makes the tester template image |
 | `openbsd/pins/` | pinned upstream inputs (OpenBSD release, Qubes tags, Xen, packages) |
