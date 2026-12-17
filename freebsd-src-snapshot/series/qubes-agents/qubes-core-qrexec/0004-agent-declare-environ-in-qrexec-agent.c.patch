@@ -1,0 +1,13 @@
+diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
+index 94fa05c..2df8e71 100644
+--- a/agent/qrexec-agent.c
++++ b/agent/qrexec-agent.c
+@@ -47,6 +47,8 @@
+ #include "libqrexec-utils.h"
+ #include "qrexec-agent.h"
+ 
++extern char **environ;
++
+ struct connection_info {
+     int pid; /* pid of child process handling the data */
+     int fd;  /* socket to the process handling the data (wait for EOF here) */

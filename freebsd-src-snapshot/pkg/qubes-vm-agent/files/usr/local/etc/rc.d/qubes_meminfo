@@ -1,0 +1,56 @@
+#!/bin/sh
+# PROVIDE: qubes_meminfo
+# REQUIRE: qubes_agent
+# KEYWORD: shutdown
+# Qubes memory reporting (FreeBSD, 2026-12-11): runs meminfo-writer when dom0 enables the
+# meminfo-writer service (qubesd sets /qubes-service/meminfo-writer when the qube's maxmem > 0), so
+# qmemman can balance this qube; the kernel's xenballoon(4) follows memory/target. Restarted 5 s after
+# it exits (a shell loop under daemon(8)). Arguments as the Linux unit: 30000 KiB, 100 ms.
+. /etc/rc.subr
+
+name="qubes_meminfo"
+desc="Qubes memory reporting to qmemman"
+rcvar="${name}_enable"
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+status_cmd="${name}_status"
+extra_commands="status"
+
+P=/opt/qubes
+R=/var/run/qubes
+W=$P/bin/meminfo-writer
+
+qubes_meminfo_start()
+{
+	export XENSTORED_PATH=/dev/xen/xenstore
+	mkdir -p $R /var/log/qubes
+	if [ "$(timeout 5 $P/bin/qubesdb-read /qubes-service/meminfo-writer 2>/dev/null)" != 1 ]; then
+		echo "qubes_meminfo: meminfo-writer service off (maxmem 0?); not started"
+		return 0
+	fi
+	sysctl -n dev.xen.balloon.current >/dev/null 2>&1 || echo "qubes_meminfo: warning: no xenballoon(4) in this kernel"
+	/usr/sbin/daemon -f -P $R/meminfo-writer.sup.pid -o /var/log/qubes/meminfo-writer.log \
+	    /bin/sh -c 'export XENSTORED_PATH=/dev/xen/xenstore; while :; do '$W' 30000 100000; \
+	    echo "$(date): meminfo-writer exited ($?), starting it again in 5 s"; sleep 5; done'
+	echo "qubes_meminfo: started"
+}
+
+qubes_meminfo_stop()
+{
+	[ -f $R/meminfo-writer.sup.pid ] && kill $(cat $R/meminfo-writer.sup.pid) 2>/dev/null
+	pkill -U 0 -x meminfo-writer
+	rm -f $R/meminfo-writer.sup.pid
+}
+
+qubes_meminfo_status()
+{
+	if pgrep -U 0 -x meminfo-writer >/dev/null; then
+		echo "qubes_meminfo: running, meminfo=$(XENSTORED_PATH=/dev/xen/xenstore /usr/local/bin/xenstore-read memory/meminfo 2>/dev/null) target=$(XENSTORED_PATH=/dev/xen/xenstore /usr/local/bin/xenstore-read memory/target 2>/dev/null) balloon=$(sysctl -n dev.xen.balloon.current)p"
+	else
+		echo "qubes_meminfo: not running"; return 1
+	fi
+}
+
+load_rc_config $name
+: ${qubes_meminfo_enable:=YES}	# on by default (gated on qubesdb); an rc.conf NO still wins
+run_rc_command "$1"

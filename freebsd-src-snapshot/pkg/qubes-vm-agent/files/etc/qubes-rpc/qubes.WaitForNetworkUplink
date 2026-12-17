@@ -1,0 +1,24 @@
+#!/bin/sh
+# qubes.WaitForNetworkUplink for BSD qubes (2026-12). Upstream (v4.3.48): if no interface is managed by
+# Qubes, exit 0 at once; otherwise wait up to ~3.3 s (11 tries, 0.3 s apart) for the uplink to be up, else
+# exit 3. Here: the Qubes-managed interface is the one whose MAC is qubesdb /qubes-mac; it is up when it is
+# UP and carries qubesdb's /qubes-ip (qubes-setup-network sets both).
+P=/opt/qubes/bin
+q() { timeout 3 $P/qubesdb-read "$@" 2>/dev/null; }
+mac=$(q /qubes-mac) || exit 0
+ip=$(q /qubes-ip) || exit 0
+iface=
+for i in $(ifconfig -l); do
+	ifconfig "$i" ether 2>/dev/null | grep -qi "ether $mac" && { iface=$i; break; }
+done
+[ -n "$iface" ] || exit 0
+n=0
+while [ $n -le 10 ]; do
+	if ifconfig "$iface" | grep -q '<UP' && ifconfig "$iface" inet | grep -q "inet $ip "; then
+		echo "$iface: UP $ip"
+		exit 0
+	fi
+	sleep 0.3
+	n=$((n + 1))
+done
+exit 3

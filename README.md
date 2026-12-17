@@ -1,4 +1,4 @@
-# Qubes OS guests: OpenBSD (Drop 2.2) & OPNsense 26.7.11 (from source)
+# Qubes OS guests: OpenBSD 8.0, FreeBSD 15.1 and OPNsense 26.7.11
 
 Status: **early testing, Qubes OS 4.3 only.** Not for daily use or production networks yet.
 
@@ -64,6 +64,20 @@ report and the patch in this repo it stands for.
 | `docs/` | tester guide, parity table, install steps, upstream reports, keys, OPNsense from-source guide ([docs/OPNSENSE-GUIDE.md](docs/OPNSENSE-GUIDE.md)), and OPNsense scan report ([docs/SCAN-REPORT-OPNSENSE.md](docs/SCAN-REPORT-OPNSENSE.md)) |
 | `dom0/` | the repository file for dom0 |
 
+## FreeBSD 15.1
+
+The desktop template boots in HVM by default. Optional PVH uses OvmfXen
+and requires a boot configuration change in the template. Both modes passed
+application startup checks on Qubes OS 4.3.
+
+1. [Installation, PVH setup and rollback](docs/FREEBSD-GUIDE.md)
+2. [Source snapshot for the core agent and kernel](freebsd-src-snapshot/)
+3. [FreeBSD release scan report](docs/SCAN-REPORT-FREEBSD.md)
+
+The source build covers the core packages. The desktop template also includes
+prebuilt graphical and audio components. Physical network hardware still needs
+tester verification.
+
 ## OPNsense 26.7.11 (from official media and public sources)
 
 No prebuilt OPNsense images or binary packages are shipped here. Everything builds strictly from official OPNsense/FreeBSD installation media and pinned upstream sources:
@@ -85,7 +99,7 @@ findings dealt with before this drop.
 ## Thanks
 
 Thank you to Arkenoi for technical help, to Unman for his OpenBSD 8.0 template and excellent information in
-general, and to Roger Pau Monné for writing and landing the Xen fixes the FreeBSD guests (a later drop) rely on.
+general, and to Roger Pau Monné for writing and landing the Xen fixes the FreeBSD guests rely on.
 
 ## Licences
 

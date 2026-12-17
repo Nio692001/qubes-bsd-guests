@@ -1,0 +1,275 @@
+#!/usr/local/bin/python3
+"""qubes-firewall for a FreeBSD netvm.
+
+Runs upstream's qubesagent/firewall.py (qubes-core-agent-linux release4.3, e1cf5585, unmodified): its
+FirewallWorker reads each client's rules from qubesdb, parses them, resolves host names, writes the
+results back to qubesdb and watches for changes. This file adds the pf backend in place of upstream's
+NftablesWorker. Each client gets the anchor qubes-firewall/<address> inside the ruleset that
+qubes-netvm-setup loads; its rules are quick, first match wins, as in upstream's chain.
+
+Started by qubes-netvm-setup when the Qubes service qubes-firewall is on, as upstream's
+qubes-firewall.service is (ConditionPathExists=/var/run/qubes-service/qubes-firewall).
+
+Version 2 (v2, 2026-12-06; keep the last applied rules while
+qubesdb and this worker restart):
+- a start no longer flushes every client's rules: only anchors of clients qubesdb no longer lists are
+  emptied, the others are replaced one by one (pfctl replaces an anchor's rules atomically). If qubesdb does
+  not answer at start, the worker exits before touching pf and its supervisor starts it again;
+- when the qubesdb watch ends (qubesdb-daemon died), the rules stay and the worker exits 1 for its
+  supervisor; only a requested stop (SIGTERM) removes the rules, as upstream's cleanup does;
+- a client's states are dropped only when its rules changed (v1 dropped them on every apply, so a worker
+  restart would have cut every client's connections).
+A client that connects while the worker is down has no anchor and falls to the netvm's block rule.
+
+Version 3: apply each client's ordered DNS policy before blocking traffic to self. On OPNsense
+only the virtual DNS redirect carries QUBES_DNS. Never let untagged clients use a loopback
+resolver or extend a loopback exception to other addresses on the firewall.
+"""
+import hashlib
+import ipaddress
+import os
+import signal
+import subprocess
+import sys
+
+sys.path.insert(0, '/opt/qubes/lib/python')
+from qubesagent.firewall import FirewallWorker, RuleParseError, RuleApplyError  # noqa: E402
+
+VIF = 'qubes_vif'
+STATE = '/var/run/qubes/fw-rules'
+OPNSENSE = os.path.exists('/usr/local/sbin/opnsense-version')
+
+
+class PfWorker(FirewallWorker):
+    supported_rule_opts = ['action', 'proto', 'dst4', 'dst6', 'dsthost',
+                           'dstports', 'specialtarget', 'icmptype']
+
+    @staticmethod
+    def anchor_for_addr(addr):
+        return 'qubes-firewall/' + addr.replace('.', '_').replace(':', '_')
+
+    @staticmethod
+    def pfctl(*args, rules=None):
+        p = subprocess.run(['pfctl', '-q'] + list(args),
+                           input=None if rules is None else rules.encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err = '\n'.join(l for l in p.stderr.decode(errors='replace').splitlines() if 'ALTQ' not in l)
+        if p.returncode != 0:
+            raise RuleApplyError('pfctl {} failed: {}'.format(' '.join(args), err))
+        return p.stdout.decode()
+
+    def anchors(self):
+        out = subprocess.run(['pfctl', '-a', 'qubes-firewall', '-s', 'Anchors'],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
+        return [l.strip() for l in out.splitlines() if l.strip()]
+
+    def state_file(self, anchor):
+        return os.path.join(STATE, anchor.replace('/', '_'))
+
+    def init(self):
+        # v2: keep what an earlier run applied. qubesdb is asked first: if it does not answer, this raises
+        # and pf is left as it is.
+        wanted = set(self.anchor_for_addr(a) for a in self.list_targets())
+        os.makedirs(STATE, exist_ok=True)
+        for a in self.anchors():
+            if a not in wanted:
+                self.pfctl('-a', a, '-F', 'rules')
+                try:
+                    os.unlink(self.state_file(a))
+                except OSError:
+                    pass
+
+    def cleanup(self):
+        if not self.terminate_requested:
+            self.log.warning('qubesdb watch ended: keeping the last applied rules, exiting for a restart')
+            sys.exit(1)
+        for a in self.anchors():
+            self.pfctl('-a', a, '-F', 'rules')
+            try:
+                os.unlink(self.state_file(a))
+            except OSError:
+                pass
+
+    def update_connected_ips(self, family):
+        # Upstream drops packets with a connected client's address on non-vif interfaces. In the FreeBSD
+        # netvm that is a fixed pf rule on the table qubes_downstream (qubes-netvm-setup), which
+        # vif-route-qubes keeps up to date. Nothing to do here.
+        pass
+
+    def dns_addresses(self, family=None):
+        # Mirror the OPNsense redirect's source precedence and ::1 fallback.
+        # Its IPv4 redirect chooses external servers over local ones per source.
+        def choose(values):
+            servers = []
+            local = False
+            for value in values:
+                if OPNSENSE and family == 4 and value in ('::1', '127.0.0.1'):
+                    local = True
+                    continue
+                try:
+                    addr = ipaddress.ip_address(value)
+                except ValueError:
+                    continue
+                if addr.version != family or '%' in value:
+                    continue
+                if OPNSENSE and (addr.is_loopback or
+                                 (family == 4 and not 0 < addr.packed[0] < 224)):
+                    continue
+                servers.append(str(addr))
+            return servers or (['127.0.0.1'] if local else [])
+
+        if OPNSENSE and family == 4:
+            servers = choose((self.qdb.read(key) or b'').decode('ascii', 'replace').strip()
+                             for key in ('/qubes-primary-dns', '/qubes-secondary-dns'))
+            if servers:
+                return servers
+        try:
+            with open('/etc/resolv.conf') as resolv:
+                entries = (line.split() for line in resolv)
+                return choose(fields[1] for fields in entries
+                              if len(fields) >= 2 and fields[0] == 'nameserver'
+                              and (len(fields) == 2 or fields[2].startswith(('#', ';'))))
+        except OSError:
+            return []
+
+    def prepare_rules(self, source, rules):
+        """Translate upstream's rule list (as read_rules returns it, policy last) into pf rules."""
+        # Traffic to the netvm itself is not subject to qubes-firewall (upstream filters only forwarded
+        # traffic): ICMP to the netvm passes, DNS to a resolver of this qube as the client's rules say (v3, below),
+        # anything else to it is refused, as without a firewall.
+        # IPv6 support: a client's IPv6 address gets its own anchor with inet6 rules, as upstream
+        # writes one chain per address family: icmp -> ipv6-icmp, dst6 instead of dst4, names resolved for IPv6,
+        # drop = reject with admin-prohibited (pf: return-icmp6 (admin-unr)).
+        v6 = self.is_ip6(source)
+        fam, icmp, net, plen = ('inet6', 'icmp6', ipaddress.IPv6Network, 128) if v6 else ('inet', 'icmp', ipaddress.IPv4Network, 32)
+        ret_dns = {}
+        dns = list(self.dns_addresses(6 if v6 else 4))
+        dnsnets_all = set(d + '/{}'.format(plen) for d in dns)
+        body = []
+        selfdns = []
+        for rule in rules:
+            unsupported = set(rule.keys()).difference(set(self.supported_rule_opts))
+            if unsupported:
+                raise RuleParseError('Unsupported rule option(s): {!s}'.format(unsupported))
+            if 'dst6' in rule and not v6:
+                raise RuleParseError('dst6 rule found for IPv4 address')
+            if 'dst4' in rule and v6:
+                raise RuleParseError('dst4 rule found for IPv6 address')
+            if rule['action'] == 'accept':
+                head = 'pass in quick on {} {}'.format(VIF, fam)
+            elif rule['action'] == 'drop':
+                # upstream: reject with icmp(v6) type admin-prohibited
+                head = ('block return-icmp6 (admin-unr) in quick on {} inet6' if v6 else
+                        'block return-icmp (filter-prohib) in quick on {} inet').format(VIF)
+            else:
+                raise RuleParseError('Invalid rule action {}'.format(rule['action']))
+            proto = rule.get('proto')
+            if proto is not None and proto not in ('tcp', 'udp', 'icmp'):
+                raise RuleParseError('Invalid proto {}'.format(proto))
+            dst = None
+            key = 'dst6' if v6 else 'dst4'
+            if key in rule:
+                try:
+                    dst = {str(net(rule[key], strict=False))}
+                except ValueError as e:
+                    raise RuleParseError('Invalid {} {}: {}'.format(key, rule[key], e))
+            elif 'dsthost' in rule:
+                addrinfo = self.resolve_dns(rule['dsthost'], 6 if v6 else 4)
+                dst = set(item[4][0] + '/{}'.format(plen) for item in addrinfo)
+                ret_dns[rule['dsthost']] = dst
+            dstports = rule.get('dstports')
+            if dstports is not None:
+                lo, _, hi = dstports.partition('-')
+                hi = hi or lo
+                if not (lo.isdigit() and hi.isdigit()):
+                    raise RuleParseError('Invalid dstports {}'.format(dstports))
+                dstports = lo if lo == hi else '{}:{}'.format(lo, hi)
+            if rule.get('specialtarget', None) == 'dns':
+                if dstports is not None and not int(lo) <= 53 <= int(hi):
+                    continue
+                dstports = '53'
+                # upstream: daddr in the set of this netvm's resolvers (and in dst, if one is given)
+                dnsnets = dnsnets_all
+                if dst is not None:
+                    dnsnets = set(d for d in dnsnets
+                                  if any(net(d).subnet_of(net(n)) for n in dst))
+                dst = dnsnets
+                if not dst:
+                    continue  # upstream: an empty set matches nothing
+            icmptype = rule.get('icmptype')
+            if icmptype is not None:
+                if not icmptype.isdigit():
+                    raise RuleParseError('Invalid icmptype {}'.format(icmptype))
+                if proto not in (None, 'icmp'):
+                    continue  # upstream: "ip protocol tcp icmp type N" never matches
+                proto = 'icmp'
+            if dstports is not None and proto == 'icmp':
+                raise RuleParseError('dstports given for icmp')
+            if proto == 'icmp':
+                proto = icmp
+            line = head
+            if dstports is not None:
+                line += ' proto ' + (proto or '{ tcp udp }')
+            elif proto is not None:
+                line += ' proto ' + proto
+            line += ' from {} to {}'.format(source, 'any' if dst is None else '{ ' + ', '.join(sorted(dst)) + ' }')
+            if dstports is not None:
+                line += ' port ' + dstports
+            if icmptype is not None:
+                line += (' icmp6-type ' if v6 else ' icmp-type ') + icmptype
+            body.append(line)
+            # Intersect this rule with resolver traffic before the self block.
+            # Keep the original order, including drops and the default policy.
+            if icmptype is not None or proto == icmp:
+                continue
+            if dstports is not None:
+                lo, _, hi = dstports.partition(':')
+                if not int(lo) <= 53 <= int(hi or lo):
+                    continue
+            p = proto if proto in ('tcp', 'udp') else '{ tcp udp }'
+            if dst is None:
+                to = set(dnsnets_all)
+            else:
+                to = set(d for d in dnsnets_all if any(net(d).subnet_of(net(n)) for n in dst))
+            for resolver in sorted(to):
+                tag = ''
+                if OPNSENSE and net(resolver).network_address.is_loopback:
+                    if resolver != '127.0.0.1/32':
+                        continue
+                    tag = ' tagged QUBES_DNS'
+                selfdns.append('{} proto {} from {} to {{ {} }} port 53{}'.format(
+                    head, p, source, resolver, tag))
+        lines = ['pass in quick on {} {} proto {} from {} to (self)'.format(VIF, fam, icmp, source)] + selfdns + \
+                ['block return in quick on {} from {} to (self)'.format(VIF, source)] + body
+        return '\n'.join(lines) + '\n', ret_dns
+
+    def apply_rules(self, source, rules):
+        text, dns = self.prepare_rules(source, rules)
+        anchor = self.anchor_for_addr(source)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        try:
+            with open(self.state_file(anchor)) as f:
+                same = f.read().strip() == digest
+        except OSError:
+            same = False
+        self.pfctl('-a', anchor, '-f', '-', rules=text)
+        if not same:
+            # Upstream drops the client's existing connections that the new rules block (conntrack).
+            # pf: drop all of the client's states, so each connection is checked again against the new
+            # rules. Not when the rules are the ones already applied (a worker restart).
+            subprocess.run(['pfctl', '-q', '-k', source], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(self.state_file(anchor), 'w') as f:
+                f.write(digest + '\n')
+        self.update_dns_info(source, dns)
+        self.log.warning('rules applied for %s: %d pf rules%s', source, text.count('\n'), ' (unchanged)' if same else '')
+
+
+def main():
+    worker = PfWorker()
+    signal.signal(signal.SIGTERM, lambda _signal, _stack: worker.terminate())
+    signal.signal(signal.SIGHUP, lambda _signal, _stack: worker.reload())
+    worker.main()
+
+
+if __name__ == '__main__':
+    main()

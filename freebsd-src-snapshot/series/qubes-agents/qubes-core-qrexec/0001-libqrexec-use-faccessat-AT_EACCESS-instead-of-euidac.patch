@@ -1,0 +1,13 @@
+diff --git a/libqrexec/exec.c b/libqrexec/exec.c
+index 01ebe17..68e6d15 100644
+--- a/libqrexec/exec.c
++++ b/libqrexec/exec.c
+@@ -896,7 +896,7 @@ int find_qrexec_service(
+         return 0;
+     }
+ 
+-    if (euidaccess(path_buffer->data, X_OK) == 0) {
++    if (faccessat(AT_FDCWD, path_buffer->data, X_OK, AT_EACCESS) == 0) {
+         /* Executable-based service. */
+         if (!cmd->send_service_descriptor) {
+             LOG(WARNING, "Warning: ignoring skip-service-descriptor=true "

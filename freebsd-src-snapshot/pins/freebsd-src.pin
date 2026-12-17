@@ -1,0 +1,5 @@
+kind: release
+release: FreeBSD 15.1-RELEASE amd64
+  src.txz sha256 cf5762da53fd52e1eaf0f9ceee9bf58cbe314c821031d0d9ffa76823185a89e1 (matches files/FreeBSD-15.1-MANIFEST)
+  FreeBSD-15.1-RELEASE-amd64-ufs.raw.xz sha256 a8e2c0f8331be615ef008c167069076833a417e968ff6b7d8e83b4ac762e9409 (matches files/FreeBSD-15.1-CHECKSUM.SHA256)
+verified: recorded SHA-256 values matching CHECKSUM.SHA256-FreeBSD-15.1-RELEASE-amd64-vm.asc (VM images) and disc1 /usr/freebsd-dist/MANIFEST copies in pins/files/; verify the official FreeBSD Security Officer OpenPGP signature on https://www.freebsd.org/releases/15.1R/announce.asc and the matching signed checksum file (https://www.freebsd.org/releases/15.1R/signatures/ — CHECKSUM.SHA256-FreeBSD-15.1-RELEASE-amd64-vm.asc for VM raw images or CHECKSUM.SHA256-FreeBSD-15.1-RELEASE-amd64.asc for installer ISOs) before trusting or distributing builds.

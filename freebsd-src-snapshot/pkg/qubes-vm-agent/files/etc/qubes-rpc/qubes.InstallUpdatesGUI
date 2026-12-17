@@ -1,0 +1,11 @@
+#!/bin/sh
+# qubes.InstallUpdatesGUI for BSD templates (2026-12-11). Upstream (v4.3.48) opens an xterm with the
+# distribution's update command, then starts qubes-update-check. The BSD templates have no GUI agent, so the
+# update runs here without a window: its output goes back to the caller, the log stays in
+# /var/log/qubes/qubes-update/update-agent.log, and dom0 is told the new state (qubes.NotifyUpdates) by
+# qubes-update-run itself. Exit 0 when updated or nothing to update; the run's error code otherwise.
+/opt/qubes/libexec/qubes-update-run --show-output
+rc=$?
+[ $rc = 100 ] && { echo "Nothing to update."; rc=0; }
+[ $rc = 0 ] && echo Done.
+exit $rc

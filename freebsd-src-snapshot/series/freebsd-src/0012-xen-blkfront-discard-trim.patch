@@ -1,0 +1,148 @@
+--- a/sys/dev/xen/blkfront/block.h
++++ b/sys/dev/xen/blkfront/block.h
+@@ -121,6 +121,7 @@
+ 	u_int			 cm_nseg;
+ 	int			 cm_operation;
+ 	blkif_sector_t		 cm_sector_number;
++	uint64_t		 cm_nr_sectors;	/* BLKIF_OP_DISCARD only */
+ 	int			 cm_status;
+ 	xbd_cbcf_t		*cm_complete;
+ 	void			*cm_indirectionpages;
+--- a/sys/dev/xen/blkfront/blkfront.c
++++ b/sys/dev/xen/blkfront/blkfront.c
+@@ -83,6 +83,11 @@
+     "xbd driver parameters");
+ SYSCTL_INT(_hw_xbd, OID_AUTO, xbd_enable_indirect, CTLFLAG_RDTUN,
+     &xbd_enable_indirect, 0, "Enable xbd indirect segments");
++static int xbd_enable_discard = 1;
++SYSCTL_INT(_hw_xbd, OID_AUTO, xbd_enable_discard, CTLFLAG_RDTUN,
++    &xbd_enable_discard, 0, "Use the backend's discard (TRIM) support");
++/* Largest single BIO_DELETE; the backend splits it as it needs. */
++#define XBD_MAX_DISCARD_SIZE	(1024 * 1024 * 1024)
+ 
+ /*---------------------------- Command Processing ----------------------------*/
+ static void
+@@ -290,6 +295,25 @@
+ 		xbd_flush_requests(sc);
+ 
+ 	return;
++}
++
++static void
++xbd_queue_discard(struct xbd_softc *sc, struct xbd_command *cm)
++{
++	blkif_request_discard_t *ring_req;
++
++	ring_req = (blkif_request_discard_t *)
++	    RING_GET_REQUEST(&sc->xbd_ring, sc->xbd_ring.req_prod_pvt);
++	sc->xbd_ring.req_prod_pvt++;
++	ring_req->operation = BLKIF_OP_DISCARD;
++	ring_req->flag = 0;
++	ring_req->handle = (blkif_vdev_t)(uintptr_t)sc->xbd_disk;
++	ring_req->id = cm->cm_id;
++	ring_req->sector_number = cm->cm_sector_number;
++	ring_req->nr_sectors = cm->cm_nr_sectors;
++	cm->cm_nseg = 0;
++	gnttab_free_grant_references(cm->cm_gref_head);
++	xbd_enqueue_cm(cm, XBD_Q_BUSY);
+ }
+ 
+ static int
+@@ -297,6 +321,11 @@
+ {
+ 	int error;
+ 
++	if (cm->cm_operation == BLKIF_OP_DISCARD) {
++		xbd_queue_discard(sc, cm);
++		return (0);
++	}
++
+ 	if (cm->cm_bp != NULL)
+ 		error = bus_dmamap_load_bio(sc->xbd_io_dmat, cm->cm_map,
+ 		    cm->cm_bp, xbd_queue_cb, cm, 0);
+@@ -400,6 +429,16 @@
+ 		else
+ 			panic("flush request, but no flush support available");
+ 		break;
++	case BIO_DELETE:
++		if ((sc->xbd_flags & XBDF_DISCARD) == 0) {
++			biofinish(bp, NULL, EOPNOTSUPP);
++			gnttab_free_grant_references(cm->cm_gref_head);
++			xbd_enqueue_cm(cm, XBD_Q_FREE);
++			return (NULL);
++		}
++		cm->cm_operation = BLKIF_OP_DISCARD;
++		cm->cm_nr_sectors = (uint64_t)bp->bio_bcount >> XBD_SECTOR_SHFT;
++		break;
+ 	default:
+ 		biofinish(bp, NULL, EOPNOTSUPP);
+ 		xbd_enqueue_cm(cm, XBD_Q_FREE);
+@@ -465,6 +504,15 @@
+ 
+ 	bp = cm->cm_bp;
+ 
++	if (cm->cm_operation == BLKIF_OP_DISCARD &&
++	    cm->cm_status == BLKIF_RSP_EOPNOTSUPP) {
++		bp->bio_error = EOPNOTSUPP;
++		bp->bio_flags |= BIO_ERROR;
++		xbd_free_command(cm);
++		biodone(bp);
++		return;
++	}
++
+ 	if (__predict_false(cm->cm_status != BLKIF_RSP_OKAY)) {
+ 		disk_err(bp, "disk error" , -1, 0);
+ 		printf(" status: %x\n", cm->cm_status);
+@@ -516,8 +564,14 @@
+ 			op = BUS_DMASYNC_POSTWRITE;
+ 		else
+ 			op = 0;
+-		bus_dmamap_sync(sc->xbd_io_dmat, cm->cm_map, op);
+-		bus_dmamap_unload(sc->xbd_io_dmat, cm->cm_map);
++		if (cm->cm_operation != BLKIF_OP_DISCARD) {
++			bus_dmamap_sync(sc->xbd_io_dmat, cm->cm_map, op);
++			bus_dmamap_unload(sc->xbd_io_dmat, cm->cm_map);
++		} else if (bret->status == BLKIF_RSP_EOPNOTSUPP) {
++			sc->xbd_flags &= ~XBDF_DISCARD;
++			device_printf(sc->xbd_dev,
++			    "backend refused discard, disabling it.\n");
++		}
+ 
+ 		/*
+ 		 * Release any hold this command has on future command
+@@ -1050,6 +1104,11 @@
+ 		device_printf(sc->xbd_dev,
+ 		    "synchronize cache commands enabled.\n");
+ 	}
++	if ((sc->xbd_flags & XBDF_DISCARD) != 0) {
++		sc->xbd_disk->d_flags |= DISKFLAG_CANDELETE;
++		sc->xbd_disk->d_delmaxsize = XBD_MAX_DISCARD_SIZE;
++		device_printf(sc->xbd_dev, "discard (TRIM) enabled.\n");
++	}
+ 	disk_create(sc->xbd_disk, DISK_VERSION);
+ 
+ 	return error;
+@@ -1234,7 +1293,7 @@
+ 	blkif_sector_t sectors;
+ 	unsigned long sector_size, phys_sector_size;
+ 	unsigned int binfo;
+-	int err, feature_barrier, feature_flush;
++	int err, feature_barrier, feature_flush, feature_discard;
+ 	int i, j;
+ 
+ 	DPRINTK("blkfront.c:connect:%s.\n", xenbus_get_otherend_path(dev));
+@@ -1309,6 +1368,14 @@
+ 		sc->xbd_flags |= XBDF_FLUSH;
+ 
+ 	err = xs_gather(XST_NIL, xenbus_get_otherend_path(dev),
++	     "feature-discard", "%d", &feature_discard,
++	     NULL);
++	if (err == 0 && feature_discard != 0 && xbd_enable_discard != 0)
++		sc->xbd_flags |= XBDF_DISCARD;
++	else
++		sc->xbd_flags &= ~XBDF_DISCARD;
++
++	err = xs_gather(XST_NIL, xenbus_get_otherend_path(dev),
+ 	    "feature-max-indirect-segments", "%" PRIu32,
+ 	    &sc->xbd_max_request_segments, NULL);
+ 	if ((err != 0) || (xbd_enable_indirect == 0))

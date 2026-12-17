@@ -1,0 +1,41 @@
+From 0a8ea2283999e96694dde938849d36c24ba740fc Mon Sep 17 00:00:00 2001
+From: Roger Pau Monné <royger@FreeBSD.org>
+Date: Tue, 15 Dec 2026 12:48:40 +0100
+Subject: [PATCH] xen/evtchn: release bind mutex on ioctl error paths
+
+The IOCTL_EVTCHN_UNBIND and IOCTL_EVTCHN_NOTIFY handlers return with
+the per-file bind mutex held if the port passed by the caller is not
+bound to the file descriptor.  This leads to a panic on return to
+user-space on kernels with INVARIANTS, or to a panic or a deadlock on
+the next operation against the same file descriptor that takes the
+mutex otherwise.
+
+Release the mutex on those error paths.
+
+Fixes: 5779d8ad5779 ("xen: import a proper event channel user-space device")
+PR: 301831
+MFC after: 1 week
+---
+ sys/dev/xen/evtchn/evtchn_dev.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/sys/dev/xen/evtchn/evtchn_dev.c b/sys/dev/xen/evtchn/evtchn_dev.c
+index 3796c8c9c611b..d9d8e035b8ec4 100644
+--- a/sys/dev/xen/evtchn/evtchn_dev.c
++++ b/sys/dev/xen/evtchn/evtchn_dev.c
+@@ -474,6 +474,7 @@ evtchn_ioctl(struct cdev *dev, unsigned long cmd, caddr_t arg,
+ 		mtx_lock(&u->bind_mutex);
+ 		evtchn = find_evtchn(u, unbind->port);
+ 		if (evtchn == NULL) {
++			mtx_unlock(&u->bind_mutex);
+ 			error = ENOTCONN;
+ 			break;
+ 		}
+@@ -495,6 +496,7 @@ evtchn_ioctl(struct cdev *dev, unsigned long cmd, caddr_t arg,
+ 		mtx_lock(&u->bind_mutex);
+ 		evtchn = find_evtchn(u, notify->port);
+ 		if (evtchn == NULL) {
++			mtx_unlock(&u->bind_mutex);
+ 			error = ENOTCONN;
+ 			break;
+ 		}

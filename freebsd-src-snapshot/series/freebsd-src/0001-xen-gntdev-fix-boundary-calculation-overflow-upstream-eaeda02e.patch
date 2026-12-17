@@ -1,0 +1,51 @@
+From eaeda02eea2f6917126ec574f7a54d007701ee92 Mon Sep 17 00:00:00 2001
+From: Roger Pau Monné <royger@FreeBSD.org>
+Date: Thu, 19 Nov 2026 09:26:26 +0100
+Subject: xen/gntdev: fix boundary calculation overflow in
+ gntdev_set_unmap_notify()
+
+The first mapping created on a gntdev file descriptor is placed at the top
+of the offset space, so file_index + count * PAGE_SIZE wraps to 0 and
+setting an unmap notification on it always fails with EINVAL.
+
+gmap->file_index + gmap->count * PAGE_SIZE = 0xfffffffffffff000 + 1 * 0x1000 = 0
+
+Avoid the wrap by subtracting the file index from the input index on the
+other side of the comparison, and using OFF_TO_IDX() so there's no need to
+convert the count into bytes.
+
+Fixes: 78eb32933bb3 ("xen: add a grant-table user-space device")
+PR: 300888
+Reported by: Scott Blomenkamp
+Sponsored by: Advanced Micro Devices, Inc.
+MFC after: 1 week
+Differential revision: https://reviews.freebsd.org/D61755
+---
+ sys/dev/xen/gntdev/gntdev.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sys/dev/xen/gntdev/gntdev.c b/sys/dev/xen/gntdev/gntdev.c
+index 7824c283d6ba..08d78805eeda 100644
+--- a/sys/dev/xen/gntdev/gntdev.c
++++ b/sys/dev/xen/gntdev/gntdev.c
+@@ -750,7 +750,7 @@ gntdev_get_offset_for_vaddr(struct ioctl_gntdev_get_offset_for_vaddr *arg,
+ 
+ 	gmap = mem->handle;
+ 	if (gmap == NULL ||
+-	    (entry->end - entry->start) != (gmap->count * PAGE_SIZE)) {
++	    OFF_TO_IDX(entry->end - entry->start) != gmap->count) {
+ 		rc = EINVAL;
+ 		goto out;
+ 	}
+@@ -906,7 +906,7 @@ gntdev_set_unmap_notify(struct ioctl_gntdev_unmap_notify *arg)
+ 	mtx_lock(&priv_user->user_data_lock);
+ 	RB_FOREACH(gmap, gmap_tree_head, &priv_user->gmap_tree) {
+ 		if (arg->index >= gmap->file_index &&
+-		    arg->index < gmap->file_index + gmap->count * PAGE_SIZE) {
++		    OFF_TO_IDX(arg->index - gmap->file_index) < gmap->count) {
+ 			if (gmap->notify == NULL)
+ 				gmap->notify = malloc(sizeof(*arg), M_GNTDEV,
+ 				    M_WAITOK | M_ZERO);
+-- 
+cgit v1.3
+

@@ -1,0 +1,49 @@
+From e4cc9381ede86a81a7463b927938e19fba484442 Mon Sep 17 00:00:00 2001
+From: Roger Pau Monné <royger@FreeBSD.org>
+Date: Tue, 24 Nov 2026 18:16:34 +0100
+Subject: [PATCH] x86/xen: use PV time info for early DELAY() when available
+
+As long as the shared info page is mapped, the DELAY() boot time
+implementation can use the Xen specific variant.  On HVM guests using the
+PV time info avoids having to read registers from the emulated PIT, in turn
+avoiding exits into the hypervisor.  PVH guests have no emulated PIT, so
+this change also allows them to boot from the native entry point.
+
+PR: 300921
+Sponsored by: Advanced Micro Devices, Inc.
+MFC after: 1 week
+---
+ sys/x86/xen/hvm.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/sys/x86/xen/hvm.c b/sys/x86/xen/hvm.c
+index 8ef1f013963151..588783b1a3f843 100644
+--- a/sys/x86/xen/hvm.c
++++ b/sys/x86/xen/hvm.c
+@@ -51,6 +51,7 @@
+ #include <machine/smp.h>
+ 
+ #include <x86/apicreg.h>
++#include <x86/init.h>
+ 
+ #include <xen/xen-os.h>
+ #include <xen/error.h>
+@@ -64,6 +65,8 @@
+ #include <contrib/xen/hvm/params.h>
+ #include <contrib/xen/vcpu.h>
+ 
++#include <dev/xen/timer/timer.h>
++
+ /*--------------------------- Forward Declarations ---------------------------*/
+ static void xen_hvm_cpu_init(void);
+ 
+@@ -302,6 +305,9 @@ xen_early_init(void)
+ 	if (xen_initial_domain())
+ 	    /* Fixup video console information in case Xen changed the mode. */
+ 	    fixup_console();
++
++	/* If the shared info page is mapped xen_delay() is usable. */
++	init_ops.early_delay = xen_delay;
+ }
+ 
+ static int

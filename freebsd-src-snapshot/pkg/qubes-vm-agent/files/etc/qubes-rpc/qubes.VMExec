@@ -1,0 +1,8 @@
+#!/bin/sh
+# qubes.VMExec (2026-12): as upstream qubes-core-agent-linux v4.3.48; the decoder is a C port of vmexec.py.
+# 0.1.4.5: the drop-ins of /etc/qubes/vmshell.d first (qvm-run --no-shell gets the VMShell environment), and the
+# argument also from QREXEC_SERVICE_ARGUMENT when an agent does not pass it directly.
+if [ $# -eq 0 ] && [ -n "${QREXEC_SERVICE_ARGUMENT:-}" ]; then set -- "$QREXEC_SERVICE_ARGUMENT"; fi
+QUBES_VMSHELL_USER=$(id -un); export QUBES_VMSHELL_USER
+. /opt/qubes/libexec/qubes-vmshell-hook
+exec /opt/qubes/bin/qubes-vmexec "$@"

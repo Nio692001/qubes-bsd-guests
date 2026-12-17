@@ -1,0 +1,96 @@
+#!/bin/sh
+# FreeBSD port of upstream qubes-core-agent-linux network/vif-route-qubes (netvm per-client hook).
+# Run by xl devd in a FreeBSD netvm for each client vif. Called as FreeBSD's Xen hotplug scripts are:
+#   $1 xenstore backend path, $2 add|remove, $iface_dev the backend interface (xnb<domid>.<handle>).
+# Lives in /etc/xen/scripts because dom0's toolstack stores the script with dom0's path.
+# Per client, as upstream: host route to the client's address, permanent ARP entry for its MAC, the address
+# in the downstream set, anti-spoofing (this vif accepts only its client's address), the vif in the
+# downstream group, and the netvm MAC fe:ff:ff:ff:ff:ff that clients pin for their gateway.
+# Not ported yet: IPv6, disposable "mapped" addresses (vif-qubes-nat.sh), network hooks, and the gateway
+# address on each vif (so the netvm's own new connections to a client need -S <gateway>; initial pass).
+# v2 (2026-11-21): reports the result in hotplug-status, as upstream's success()/fatal() do, so a netback
+# that waits for the script (hw.xnb.hotplug_wait=1) connects only after this has run, and not on a failure.
+# v3 (2026-12-11):
+# - refuses (logs, hotplug-status error, exit 1) unless the kernel waits for this script (hw.xnb.hotplug_wait=1):
+#   without the wait, xnb connects the vif before this script has run or even when it fails (fails open), and
+#   xl devd can miss the vif altogether (a client with no network). Loud and closed instead of silent;
+# - drops the client's IPv6 on its vif (the IPv4 anti-spoofing rule doesn't match inet6).
+# v4 (2026-12-11): IPv6 as upstream's vif-route-qubes when this network qube has IPv6
+# (qubesdb /qubes-netvm-gateway6) and the client has an IPv6 address (the second word of the backend's ip key):
+# a /128 host route on the vif, a permanent neighbour entry for the client's MAC, the address in the table
+# qubes_downstream6, and the anchor accepts only that source. Without either, the client's IPv6 is dropped (v3).
+# Upstream also puts the gateway6 address on every vif with proxy_ndp, for clients that do neighbour discovery;
+# Qubes clients pin gateway6 to fe:ff:ff:ff:ff:ff, so this port doesn't (noted).
+# v5 (2026-12-14): the gateway address on every vif, as upstream's vif-route-qubes does (ip addr add
+# <gateway>/32 dev <vif>): FreeBSD answers ARP only for addresses on the receiving interface, and the gateway (this
+# qube's own address) is on its uplink, so a client that does not pin the gateway (an OpenBSD qubes-setup-network
+# v7, or anything that does ARP) never reached it; net.link.ether.inet.proxyall does not answer for a local address
+# and "arp -s <gw> auto pub" finds no interface. FreeBSD takes the same /32 on several interfaces and answers ARP on
+# each (verified with epair + vnet jails). It also lets this qube
+# reach a client from the gateway address (ping -S <gw>). A failed alias is logged; pinning clients still work.
+export XENSTORED_PATH=/dev/xen/xenstore
+PATH=/usr/local/bin:/usr/local/sbin:/bin:/usr/bin:/sbin:/usr/sbin:/opt/qubes/bin
+path=$1; action=$2; ifc=${iface_dev:?iface_dev not set}
+ip=$(xenstore-read "$path/ip" 2>/dev/null | tr ' ' '\n' | grep '\.' | head -1)
+ip6=$(xenstore-read "$path/ip" 2>/dev/null | tr ' ' '\n' | grep ':' | head -1)
+gw6=$(timeout 3 qubesdb-read /qubes-netvm-gateway6 2>/dev/null) || gw6=
+gw=$(timeout 3 qubesdb-read /qubes-netvm-gateway 2>/dev/null) || gw=
+echo "$gw" | grep -Eqx '([0-9]{1,3}[.]){3}[0-9]{1,3}' || gw=
+[ -n "$gw6" ] || ip6=
+a=qubes-vif/$(echo "$ifc" | tr . _)
+fail() {
+    logger -t vif-route-qubes "FAILED $ifc: $1"
+    xenstore-write "$path/hotplug-error" "vif-route-qubes: $1" "$path/hotplug-status" error
+    exit 1
+}
+case $action in
+add|online)
+    [ "$(sysctl -n hw.xnb.hotplug_wait 2>/dev/null)" = 1 ] || \
+        fail "hw.xnb.hotplug_wait is not 1 (set it in /boot/loader.conf): refusing, the vif would connect unchecked"
+    mac=$(xenstore-read "$path/mac") || fail "no mac"
+    ifconfig "$ifc" ether fe:ff:ff:ff:ff:ff || fail "ifconfig ether"
+    ifconfig "$ifc" group qubes_vif up || fail "ifconfig up"
+    # v5: the gateway on the vif, so the vif answers ARP for it
+    if [ -n "$gw" ]; then
+        ifconfig "$ifc" inet "$gw" netmask 255.255.255.255 alias ||
+            logger -t vif-route-qubes "$ifc: gateway $gw not put on the vif: clients that do not pin it get no ARP answer"
+    fi
+    if [ -n "$ip" ]; then
+        route -q delete -host "$ip" >/dev/null 2>&1
+        route -q add -host "$ip" -iface "$ifc" || fail "route add $ip"
+        arp -S "$ip" "$mac" >/dev/null || fail "arp $ip"
+        pfctl -q -t qubes_downstream -T add "$ip" || fail "pf table add $ip"
+        if [ -n "$ip6" ]; then
+            ifconfig "$ifc" inet6 -ifdisabled -accept_rtadv || fail "ifconfig inet6"
+            route -q delete -inet6 -host "$ip6" >/dev/null 2>&1
+            route -q add -inet6 -host "$ip6" -iface "$ifc" || fail "route add $ip6"
+            ndp -s "$ip6" "$mac" >/dev/null || fail "ndp $ip6"
+            pfctl -q -t qubes_downstream6 -T add "$ip6" || fail "pf table add $ip6"
+            printf 'block drop in quick on %s inet from ! %s\nblock drop in quick on %s inet6 from ! %s\n' \
+                "$ifc" "$ip" "$ifc" "$ip6" | pfctl -q -a "$a" -f - || fail "pf anchor $a"
+        else
+            printf 'block drop in quick on %s inet6\nblock drop in quick on %s from ! %s\n' "$ifc" "$ifc" "$ip" | \
+                pfctl -q -a "$a" -f - || fail "pf anchor $a"
+        fi
+    else
+        echo "block drop in quick on $ifc" | pfctl -q -a "$a" -f - || fail "pf anchor $a"
+    fi
+    xenstore-write "$path/hotplug-status" connected || fail "hotplug-status"
+    logger -t vif-route-qubes "online $ifc ip ${ip:-none} ip6 ${ip6:-none} mac $mac gateway-on-vif ${gw:-none}"
+    ;;
+remove|offline)
+    if [ -n "$ip" ]; then
+        route -q delete -host "$ip" >/dev/null 2>&1
+        arp -d "$ip" >/dev/null 2>&1
+        pfctl -q -t qubes_downstream -T delete "$ip" 2>/dev/null
+    fi
+    if [ -n "$ip6" ]; then
+        route -q delete -inet6 -host "$ip6" >/dev/null 2>&1
+        ndp -d "$ip6" >/dev/null 2>&1
+        pfctl -q -t qubes_downstream6 -T delete "$ip6" 2>/dev/null
+    fi
+    pfctl -q -a "$a" -F all 2>/dev/null
+    logger -t vif-route-qubes "offline $ifc ip ${ip:-none}"
+    ;;
+esac
+exit 0

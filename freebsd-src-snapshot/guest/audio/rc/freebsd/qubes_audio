@@ -1,0 +1,70 @@
+#!/bin/sh
+#
+# PROVIDE: qubes_audio
+# REQUIRE: qubes_agent
+# KEYWORD: shutdown
+#
+# The Qubes audio agent (sndiod built with the qubes/ device), plus
+# virtual_oss so OSS programs (/dev/dsp) reach it too.
+#
+# qubes_audio_enable="YES"
+# qubes_audio_mic="YES"       # NO: playback only.  YES: the microphone is
+#                             # asked from the audio VM only while an sndio
+#                             # program records (dom0 decides if attached)
+# qubes_audio_oss="YES"       # NO: sndio programs only, no /dev/dsp
+# qubes_audio_oss_mic="NO"    # YES: /dev/dsp records too; virtual_oss then
+#                             # keeps the microphone asked for all the time
+
+. /etc/rc.subr
+
+name=qubes_audio
+rcvar=qubes_audio_enable
+load_rc_config $name
+
+: ${qubes_audio_enable:="NO"}
+: ${qubes_audio_mic:="YES"}
+: ${qubes_audio_oss:="YES"}
+: ${qubes_audio_oss_mic:="NO"}
+
+command="/usr/local/libexec/qubes/qubes-audio-agent"
+voss="/usr/local/libexec/qubes/virtual_oss"
+pidfile_voss="/var/run/qubes-audio-voss.pid"
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+status_cmd="${name}_status"
+
+qubes_audio_start()
+{
+	local dev rec
+	if checkyesno qubes_audio_mic; then dev=qubes/mic; else dev=qubes/0; fi
+	$command -f $dev || return 1
+	if checkyesno qubes_audio_oss; then
+		kldstat -q -m cuse || kldload cuse || return 1
+		if checkyesno qubes_audio_mic && checkyesno qubes_audio_oss_mic; then
+			rec=/dev/sndio/default
+		else
+			rec=/dev/null
+		fi
+		/usr/sbin/daemon -p $pidfile_voss $voss -C 2 -c 2 -r 44100 \
+		    -b 16 -s 20ms -P /dev/sndio/default -R $rec -d dsp \
+		    -t vdsp.ctl
+	fi
+}
+
+qubes_audio_stop()
+{
+	[ -f $pidfile_voss ] && kill $(cat $pidfile_voss) 2>/dev/null
+	pkill -xf "$command -f qubes/.*" 2>/dev/null
+	return 0
+}
+
+qubes_audio_status()
+{
+	if pgrep -f "^$command" >/dev/null; then
+		echo "$name is running."
+	else
+		echo "$name is not running."; return 1
+	fi
+}
+
+run_rc_command "$1"

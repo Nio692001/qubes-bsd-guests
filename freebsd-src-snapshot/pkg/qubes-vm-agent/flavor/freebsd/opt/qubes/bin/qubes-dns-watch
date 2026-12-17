@@ -1,0 +1,22 @@
+#!/bin/sh
+# qubes-dns-watch REASON IF (2026-12-11): run by dhclient's exit hook
+# (/etc/dhclient-exit-hooks, detached with daemon -f). A FreeBSD network qube's pf rules NAT out of the uplink and
+# redirect the clients' DNS (10.139.1.1/2) to the resolvers this qube had when qubes-netvm-setup last ran
+# (/var/run/qubes/dns-real: "uplink|resolvers"). When a lease brings other resolvers or another uplink (a late lease,
+# a cable plugged in, a Wi-Fi join after boot, a renew from another network), qubes-netvm-setup runs again, one at a
+# time, after any run already going (the boot one). Not a network qube, or nothing changed: nothing happens.
+P=${QUBES_BIN:-/opt/qubes/bin}; R=${QUBES_RUN:-/var/run/qubes}; RESOLV=${QUBES_RESOLV:-/etc/resolv.conf}
+L() { logger -t qubes-dns-watch "$*"; }
+case $1 in BOUND|RENEW|REBIND|REBOOT) ;; *) exit 0;; esac
+timeout 3 $P/qubesdb-read /qubes-netvm-gateway >/dev/null 2>&1 || exit 0
+# v2 (2026-12-13): avoid a fixed sleep; dhclient-script has written resolv.conf and the routes before its exit hook runs; wait only while there
+# is no default route yet, up to 2 s in 0.1 s steps.
+i=0; while ! route -n get default >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while pgrep -U 0 -qf '/qubes-netvm-setup' && [ $i -lt 450 ]; do sleep 0.2; i=$((i + 1)); done
+now="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')|$(echo $(awk '$1 == "nameserver" {print $2}' $RESOLV 2>/dev/null))"
+have=$(cat $R/dns-real 2>/dev/null)
+[ "$now" = "$have" ] && exit 0
+L "$1 on $2: uplink|resolvers '${have:-none}' -> '$now': qubes-netvm-setup again"
+t0=$(date +%s)
+lockf -k -t 0 $R/dns-watch.lock $P/qubes-netvm-setup > /dev/null 2>&1 || L "qubes-netvm-setup again: exit $?"
+L "qubes-netvm-setup again took $(( $(date +%s) - t0 )) s"

@@ -1,0 +1,50 @@
+#!/bin/sh
+# PROVIDE: qubes_updates_proxy
+# REQUIRE: qubes_agent LOGIN
+# KEYWORD: nojail shutdown
+# Updates proxy forwarder (2026-12-11), as upstream's qubes-updates-proxy-forwarder.socket: when the
+# Qubes service updates-proxy-setup is on and this qube is not itself the updates proxy (qubes-updates-proxy off),
+# inetd on 127.0.0.1:8082 hands each connection to qrexec-client-vm @default qubes.UpdatesProxy. Does nothing if
+# root already listens there; refuses a listener of another user.
+# 0.1.4.10: "on" follows Linux's rule. dom0 does NOT set updates-proxy-setup on templates: qubesd writes
+# /qubes-service/<name> only for a service.<name> feature (qubes-core-admin qubes/ext/services.py); Linux turns the
+# service on inside the guest by default in a TemplateVM (qubes-core-agent-linux vm-systemd/qubes-sysinit.sh,
+# DEFAULT_ENABLED_TEMPLATEVM="... updates-proxy-setup ..."). So: TemplateVM on unless qubesdb says 0; any other
+# qube on only when qubesdb says 1. (Until 0.1.4.9 the template model's rc.d qubes_rw_late started a second
+# forwarder in every TemplateVM; 0.1.4.10 removed it, this is the only one.)
+# FreeBSD inetd takes service names only: 'qubes-updates-proxy 8082/tcp' in /etc/services (package install).
+. /etc/rc.subr
+name=qubes_updates_proxy
+rcvar=qubes_updates_proxy_enable
+pidfile=/var/run/qubes/qubes-updates-proxy-inetd.pid
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+q() { timeout 3 /opt/qubes/bin/qubesdb-read "$@" 2>/dev/null; }
+qubes_updates_proxy_start()
+{
+	local s t
+	s=$(q /qubes-service/updates-proxy-setup); t=$(q /qubes-vm-type)
+	case "$s" in
+	1) ;;
+	0) echo "$name: Qubes service updates-proxy-setup is off (qubesdb 0)"; return 0;;
+	*) [ "$t" = TemplateVM ] || { echo "$name: Qubes service updates-proxy-setup is off (not set, ${t:-unknown} qube)"; return 0; };;
+	esac
+	[ "$(q /qubes-service/qubes-updates-proxy)" = 1 ] && { echo "$name: this qube is the updates proxy; no forwarder"; return 0; }
+	o=$(sockstat -4 -l -P tcp -p 8082 2>/dev/null | awk 'NR > 1 && $6 == "127.0.0.1:8082" {print $1}' | sort -u)
+	case "$o" in
+	root) echo "$name: 127.0.0.1:8082 already served"; return 0;;
+	'') ;;
+	*) echo "$name: 127.0.0.1:8082 is held by user(s) $o, not root: refusing"; logger -t qubes_updates_proxy "8082 held by $o, not started"; return 1;;
+	esac
+	mkdir -p /var/run/qubes
+	/usr/sbin/inetd -a 127.0.0.1 -p $pidfile /opt/qubes/etc/inetd.conf.qubes-updates && echo "$name: forwarder on 127.0.0.1:8082"
+}
+qubes_updates_proxy_stop()
+{
+	[ -f $pidfile ] && pkill -F $pidfile
+	rm -f $pidfile
+	return 0
+}
+load_rc_config $name
+: ${qubes_updates_proxy_enable:=YES}	# 0.1.4.9: on by default (gated on qubesdb or needed in every qube); an rc.conf NO still wins
+run_rc_command "$1"

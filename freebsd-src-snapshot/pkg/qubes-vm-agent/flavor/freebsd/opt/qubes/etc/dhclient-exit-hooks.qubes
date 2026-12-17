@@ -1,0 +1,2 @@
+# Qubes: a network qube follows a lease's resolvers and uplink (qubes-dns-watch); sourced by dhclient-script
+[ -x /opt/qubes/bin/qubes-dns-watch ] && /usr/sbin/daemon -f /opt/qubes/bin/qubes-dns-watch "$reason" "$interface"

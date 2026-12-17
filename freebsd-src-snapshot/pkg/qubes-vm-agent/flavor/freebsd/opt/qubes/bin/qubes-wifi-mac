@@ -1,0 +1,47 @@
+#!/bin/sh
+# qubes-wifi-mac (2026-12-13): MAC address privacy on a FreeBSD network qube's Wi-Fi uplink, as
+# Linux sys-net's NetworkManager does (nm-31-randomize-mac.conf):
+#   wifi.scan-rand-mac-address=yes   -> scan IF: a new random locally administered MAC before each scan while not joined
+#   wifi.cloned-mac-address=stable, connection.stable-id=${CONNECTION}/${BOOT}
+#                                    -> join IF (network name on stdin): a MAC derived from this qube's secret, the network name and this
+#                                       boot, so it is the same for every join to that network in one boot, different
+#                                       for another network or after a restart, and never the card's own.
+#   scan-keep IF                     -> a scan with the MAC it has (a baseline)
+#   show IF                          -> "QUBES-WIFI-MAC <if> lladdr=<mac> hw=<mac>"
+# The secret (/rw/config/qubes-uplink/mac-secret, 32 random bytes, 0600) is made on first use and stays with the qube.
+# The interface must be down while the MAC changes (FreeBSD wlan(4)); it is brought up again.
+set -u
+C=/rw/config/qubes-uplink; S=$C/mac-secret
+hw() { h=$(ifconfig "$1" | awk '$1 == "hwaddr" {print $2; exit}'); echo "${h:-$(cur "$1")}"; }
+cur() { ifconfig "$1" | awk '$1 == "ether" {print $2; exit}'; }
+la() { # hex on stdin -> locally administered unicast MAC from its first 6 bytes
+    read -r h; b=$(( (0x$(echo "$h" | cut -c1-2) & 0xfc) | 0x02 )); printf '%02x:%s:%s:%s:%s:%s\n' $b $(echo "$h" | cut -c3-12 | sed 's/../& /g'); }
+# v2 (MAC address change must recreate wlan(4) vap): a wlan(4) vap gets its address the supported way,
+# by creating it again with wlanaddr (an "ether" change on a vap leaves the driver's own MAC context behind); any
+# other interface with ether. Then the card gets a moment before the scan.
+setmac() {
+    case $1 in
+    wlan[0-9]*) p=$(sysctl -n net.wlan.$(echo "$1" | tr -dc 0-9).%parent 2>/dev/null) || { echo "QUBES-WIFI-MAC $1 no parent"; return 1; }
+        ifconfig "$1" destroy && ifconfig "$1" create wlandev "$p" wlanaddr "$2" >/dev/null || { echo "QUBES-WIFI-MAC $1 recreate with $2 failed"; ifconfig "$1" >/dev/null 2>&1 || ifconfig "$1" create wlandev "$p" >/dev/null; return 1; } ;;
+    *) ifconfig "$1" down; ifconfig "$1" ether "$2" || { echo "QUBES-WIFI-MAC $1 set $2 failed"; ifconfig "$1" up; return 1; } ;;
+    esac
+    ifconfig "$1" up; sleep 2; }
+# scan IF with retries (a scan right after the card came up can come back empty): up to 3 rounds, 4 s each
+scanc() { n=0; for i in 1 2 3; do ifconfig "$1" scan >/dev/null 2>&1; sleep 4; n=$(ifconfig "$1" list scan 2>/dev/null | tail -n +2 | grep -c .); [ "$n" -gt 0 ] && break; done; echo "$n"; }
+case ${1:-} in
+scan)
+    IF=${2:?scan IF}; m=$(od -An -N6 -tx1 /dev/random | tr -d ' \n' | la); setmac "$IF" "$m" || exit 1
+    n=$(scanc "$IF"); echo "QUBES-WIFI-MAC $IF scan lladdr=$(cur "$IF") networks=$n" ;;
+scan-keep)
+    IF=${2:?scan-keep IF}; ifconfig "$IF" up; n=$(scanc "$IF"); echo "QUBES-WIFI-MAC $IF scan-keep lladdr=$(cur "$IF") networks=$n" ;;
+join)
+    # v3: the network name comes on stdin, never as an argument (ps shows arguments); hashed with sh's printf builtin
+    IF=${2:?join IF, the network name on stdin}; IFS= read -r SSID || SSID=""; [ -n "$SSID" ] || { echo "QUBES-WIFI-MAC $IF join: no network name on stdin"; exit 2; }
+    mkdir -p $C; [ -s $S ] || { (umask 077; od -An -N32 -tx1 /dev/random | tr -d ' \n' > $S); }
+    boot=$(sysctl -n kern.boottime | sed 's/.*sec = \([0-9]*\).*/\1/')
+    m=$(printf '%s|%s|%s' "$(cat $S)" "$SSID" "$boot" | sha256 -q | la); setmac "$IF" "$m" || exit 1
+    echo "QUBES-WIFI-MAC $IF join lladdr=$(cur "$IF")" ;;
+show)
+    IF=${2:?show IF}; echo "QUBES-WIFI-MAC $IF lladdr=$(cur "$IF") hw=$(hw "$IF")" ;;
+*) echo "usage: qubes-wifi-mac scan IF | scan-keep IF | join IF (name on stdin) | show IF"; exit 2 ;;
+esac

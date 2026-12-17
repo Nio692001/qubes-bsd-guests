@@ -1,0 +1,17 @@
+#!/bin/sh
+# PROVIDE: qubes_sync_time
+# REQUIRE: qubes_agent
+# KEYWORD: nojail
+# Clock sync: set the clock from dom0 once the qrexec agent is up; retries in the background for up to 60 s.
+. /etc/rc.subr
+name=qubes_sync_time
+rcvar=qubes_sync_time_enable
+start_cmd="${name}_start"
+stop_cmd=":"
+qubes_sync_time_start()
+{
+	( i=0; while [ $i -lt 12 ]; do /opt/qubes/bin/qubes-sync-time && { logger -t qubes-sync-time "boot sync ok after $((i*5)) s"; exit 0; }; i=$((i+1)); sleep 5; done; logger -t qubes-sync-time "boot sync failed" ) > /dev/null 2>&1 &
+}
+load_rc_config $name
+: ${qubes_sync_time_enable:=NO}
+run_rc_command "$1"

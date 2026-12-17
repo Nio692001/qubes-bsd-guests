@@ -1,0 +1,18 @@
+#!/bin/sh
+# vmupdate-python3 (2026-12, 2026-12-11; OWNER'S DECISION PENDING): what dom0's qubes-vm-update (Qubes 4.3,
+# qubes-core-admin-linux v4.3.26 vmupdate/qube_connection.py) runs in the template is
+#   /usr/bin/python3 /run/qubes-update/agent/entrypoint.py <options>
+# after copying its Python agent there; that agent supports only Debian, RedHat and ArchLinux and stops with
+# NotImplementedError on FreeBSD (exit 26). FreeBSD has no /usr/bin/python3, so the package links it here:
+# a call for that entrypoint runs the native qubes-update-run with the same options (same exit codes);
+# anything else goes to the real Python (/usr/local/bin/python3) if there is one.
+case "${1:-}" in
+/run/qubes-update/*/entrypoint.py)
+	shift
+	exec /opt/qubes/libexec/qubes-update-run "$@" ;;
+esac
+for py in /usr/local/bin/python3 /usr/local/bin/python3.12 /usr/local/bin/python3.11; do
+	[ -x $py ] && exec $py "$@"
+done
+echo "python3: not installed (this /usr/bin/python3 only answers dom0's qubes-vm-update)" >&2
+exit 127

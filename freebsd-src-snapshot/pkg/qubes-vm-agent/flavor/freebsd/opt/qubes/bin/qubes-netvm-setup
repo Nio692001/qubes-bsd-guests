@@ -1,0 +1,233 @@
+#!/bin/sh
+# Qubes netvm setup for FreeBSD, run once at boot by rc.d qubes_agent when qubesdb
+# says this qube provides network (/qubes-netvm-gateway). pf port of the netvm-wide parts of upstream
+# qubes-core-agent-linux: network/qubes-ipv4.nft (NAT out of the uplink, nothing new from the uplink or the
+# clients to the netvm itself except ICMP, no new connections into clients) and network/qubes-setup-dnat-to-ns
+# (the clients' virtual DNS addresses go to this netvm's own resolvers). Per-client parts:
+# /etc/xen/scripts/vif-route-qubes. Then starts xl devd (official xen-tools package), which runs that script
+# for each client vif, and, with the Qubes service qubes-firewall on, qubes-firewall-pf (the clients' rules).
+# Version 4 (code review 2026-11-20, findings 3, 4, 7, 14; replaces version 3, withdrawn):
+# - a qubesdb that doesn't answer is not taken as "not a netvm": only qubesdb-read's exit code 2 (the key is
+#   absent) is; otherwise it retries for 10 s and then changes nothing (2026-11-20);
+# - fails closed: forwarding goes on only after pf has loaded the ruleset and is enabled; if loading fails,
+#   pf blocks everything and forwarding stays off;
+# - traffic from the uplink to this qube is dropped unless it belongs to a connection it started (or is ICMP);
+# - xl devd and qubes-firewall-pf run under daemon(8) with a pidfile and are restarted if they exit.
+# Version 5 (2026-12-05):
+# - an EMPTY /etc/rc.conf.d/routing is taken as not the user's: it is rewritten with gateway_enable="YES"
+#   (a 0-byte file left by an earlier install kept IP forwarding off: clients reached the netvm, nothing beyond);
+# - checksum offload is turned off on the uplink too (-rxcsum -txcsum and the IPv6 pair): with it on, forwarded
+#   TCP and UDP left xn0 with bad checksums (DNS and HTTP failed, ICMP worked) until it was turned off by hand.
+# Version 6 (2026-12-11): IPv6 for clients, as upstream's qubes-ipv6.nft and vif-route-qubes,
+# only when this qube has the Qubes feature ipv6 (qubesdb /qubes-netvm-gateway6); without it clients' IPv6 is dropped
+# as before. NAT66 out of the uplink (upstream masquerades IPv6 too), ip6 forwarding on only after pf loaded; from the
+# uplink only replies, ICMPv6 and the DHCPv6 client port; from clients only ICMPv6 to this qube, their router
+# advertisements and redirects dropped; new connections into clients dropped; with qubes-firewall on, a client
+# without rules gets nothing forwarded (return-icmp6 admin-unr). gateway6 goes on lo1 when the uplink lacks it.
+# net.inet6.ip6.rfc6204w3=1 keeps router advertisements accepted on an uplink that autoconfigures (sys-net).
+# Version 7 (2026-12-11): the sys-net position, a passed-through physical card as the uplink
+# (qubes-uplink), as Linux sys-net: NAT out of it, clients behind it; see the block before the uplink is picked.
+P=/opt/qubes/bin
+R=/var/run/qubes
+export XENSTORED_PATH=/dev/xen/xenstore
+q() { timeout 3 $P/qubesdb-read "$@" 2>/dev/null; }
+RC=/etc/rc.conf.d/routing
+TAG="# written by qubes-netvm-setup"
+ours() { [ -f $RC ] && head -1 $RC | grep -qx "$TAG"; }
+# start NAME PROGRAM [ARGS]: run under daemon(8), restarted after 5 s if it exits (stop the old copy first)
+start() {
+    n=$1; shift
+    /usr/sbin/daemon -f -r -R 5 -P $R/$n.pid -o /var/log/qubes/$n.log "$@"
+}
+# stop NAME PATTERN: stop the supervisor and the program, and WAIT until the program is gone. Without the wait,
+# a stopping qubes-firewall-pf removed its rules after the new one had loaded them.
+stop() {
+    [ -f $R/$1.pid ] && pkill -F $R/$1.pid
+    rm -f $R/$1.pid
+    pkill -U 0 -f "$2"   # only root's copy (a user process with the same name must not hold this up or be counted)
+    i=0
+    while pgrep -U 0 -f "$2" >/dev/null && [ $i -lt 15 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+}
+
+# /qubes-netvm-gateway: exit code 0 = a netvm, 2 = the key is absent (not a netvm), anything else = qubesdb
+# didn't answer (try again, for up to 10 s)
+i=0
+while :; do
+    gw=$(timeout 3 $P/qubesdb-read /qubes-netvm-gateway 2>/dev/null)
+    rc=$?
+    [ $rc = 0 ] || [ $rc = 2 ] || [ $i -ge 10 ] && break
+    i=$((i + 1))
+    sleep 1
+done
+if [ $rc = 2 ]; then
+    # not a netvm (any more): take back the forwarding setting this script may have left
+    ours && rm -f $RC
+    echo "qubes-netvm-setup: not a netvm"
+    exit 0
+elif [ $rc != 0 ]; then
+    echo "qubes-netvm-setup: qubesdb did not answer (exit code $rc): nothing changed"
+    exit 1
+fi
+mkdir -p $R /var/log/qubes
+sysctl net.inet.ip.forwarding=0 >/dev/null
+sysctl net.inet6.ip6.forwarding=0 >/dev/null
+gw6=$(q /qubes-netvm-gateway6) || gw6=
+vdns="$(q /qubes-netvm-primary-dns) $(q /qubes-netvm-secondary-dns)"
+# sys-net position (Version 7): a physical card passed through and no Qubes netvm above. qubes-uplink brings
+# it up (wired DHCP from rc.conf, Wi-Fi with the qube's own wpa_supplicant.conf) and names it; then wait up to 30 s
+# for DHCP (default route and a resolver), since this runs early in the boot and the resolvers go into the rules.
+# Known gap: a resolver change after this (DHCP renew elsewhere, a cable plugged in later) needs this script again.
+phys=
+[ -x $P/qubes-uplink ] && phys=$($P/qubes-uplink 2>/dev/null | tail -1 | sed -n 's/^qubes-uplink: \([a-z][a-z0-9]*\)$/\1/p')
+if [ -n "$phys" ]; then
+    i=0
+    while [ $i -lt 30 ] && { ! route -n get default >/dev/null 2>&1 || ! grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; }; do
+        sleep 1
+        i=$((i + 1))
+    done
+fi
+up=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')
+[ -n "$up" ] || up=$phys   # no default route yet: the rules use ($up), so they follow a later DHCP address
+real=$(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf 2>/dev/null)
+# a forwarding host must not aggregate (LRO) or segment (TSO) on its interfaces (FreeBSD router guidance), and
+# xn0's checksum offload must be off too: forwarded TCP/UDP otherwise leaves with bad checksums
+[ -n "$up" ] && ifconfig "$up" -lro -tso 2>/dev/null
+[ -n "$up" ] && ifconfig "$up" -rxcsum -txcsum 2>/dev/null
+[ -n "$up" ] && ifconfig "$up" -rxcsum6 -txcsum6 2>/dev/null   # the IPv6 pair, where the driver has it
+# On Qubes the clients' gateway is this qube's own address (qubesd: gateway = visible_ip), already on the uplink.
+# Only a netvm with no uplink address of its own needs it on a loopback (upstream puts it on every vif instead).
+ifconfig | grep -q "inet $gw " || { ifconfig lo1 create 2>/dev/null; ifconfig lo1 inet "$gw" netmask 255.255.255.255 up; }
+[ -n "$gw6" ] && { ifconfig | grep -q "inet6 $gw6 " || { ifconfig lo1 create 2>/dev/null; ifconfig lo1 inet6 "$gw6" prefixlen 128 alias up; }; }
+kldload -n pf
+# qubes-firewall as Linux: qubes-sysinit enables it by default on every NetVM/ProxyVM (DEFAULT_ENABLED_NETVM and
+# _PROXYVM) unless qubesdb has /qubes-service/qubes-firewall = 0. Version 8 (2026-12-11): absent means
+# on; otherwise a network qube with no service entry would forward client traffic without qvm-firewall rules.
+fwsvc=$(q /qubes-service/qubes-firewall) || fwsvc=
+[ "$fwsvc" = 0 ] || fwsvc=1
+# the interpreter: FreeBSD's python312 package installs python3.12; python3 only comes with the python3 meta package
+PY=
+for p in /usr/local/bin/python3 /usr/local/bin/python3.12 /usr/local/bin/python3.11 /usr/local/bin/python3.13; do
+    [ -x "$p" ] && { PY=$p; break; }
+done
+F=$R/pf.conf
+{
+    echo "# generated by qubes-netvm-setup"
+    echo "set skip on lo0"
+    echo "table <qubes_downstream> persist"
+    # this qube's own addresses as one table: "to ! self" would expand into one rule per address
+    echo "table <qubes_self> const { $(ifconfig | awk '$1 == "inet" || ($1 == "inet6" && $2 !~ /^fe80:/) {sub(/%.*/, "", $2); print $2}' | tr '\n' ' ')}"
+    [ -n "$up" ] && echo "nat on $up from <qubes_downstream> to any -> ($up)"
+    if [ -n "$gw6" ]; then
+        echo "table <qubes_downstream6> persist"
+        # IPv6 NAT66 (2026-12-12): NAT66 to the uplink's own global address, not "($up)": with a
+        # link-local and a global address on the uplink pf took both, round-robin, and a client's connection that left
+        # with the link-local source was dropped upstream (Linux netvm antispoof): link-local source triggers upstream antispoof
+        up6=$(ifconfig "$up" 2>/dev/null | awk '$1 == "inet6" && $2 !~ /^fe80/ && !/tentative|deprecated|detached|temporary/ {sub(/%.*/, "", $2); print $2; exit}')
+        if [ -n "$up6" ]; then echo "nat on $up inet6 from <qubes_downstream6> to any -> $up6"
+        elif [ -n "$up" ]; then echo "nat on $up inet6 from <qubes_downstream6> to any -> ($up:0)"; fi
+    fi
+    set -- $real
+    for d in $vdns; do
+        if [ -n "$1" ]; then
+            echo "rdr on qubes_vif proto { udp tcp } from any to $d port 53 -> $1"
+            shift   # cycle through the real resolvers, as upstream does
+            [ -n "$1" ] || set -- $real
+        fi
+    done
+    echo "pass all"
+    # upstream's input chain has policy drop: from the uplink only replies (pf state) and ICMP reach this qube
+    if [ -n "$up" ]; then
+        echo "block drop in on $up"
+        echo "pass in on $up inet proto icmp"
+        echo "pass in on $up inet6 proto icmp6"
+        echo "pass in on $up inet6 proto udp from fe80::/10 port 547 to fe80::/10 port 546"
+    fi
+    if [ -n "$gw6" ]; then
+        echo "block drop in quick on qubes_vif inet6 proto icmp6 icmp6-type { routeradv, redir }"
+        echo "block drop in quick on ! qubes_vif inet6 from <qubes_downstream6>"
+        echo "block drop out quick on ! qubes_vif inet6 to <qubes_downstream6>"
+    else
+        echo "block drop quick on qubes_vif inet6   # this qube has no IPv6 (Qubes feature ipv6 off)"
+    fi
+    # upstream qubes-firewall update_connected_ips: a client's address only on its own vif
+    echo "block drop in quick on ! qubes_vif from <qubes_downstream>"
+    echo "block drop out quick on ! qubes_vif to <qubes_downstream>"
+    if [ -z "$real" ]; then
+        for d in $vdns; do echo "block drop in quick on qubes_vif proto { udp tcp } to $d port 53"; done
+    fi
+    echo 'anchor "qubes-vif/*"'
+    echo 'anchor "qubes-firewall/*"'
+    # with qubes-firewall on, a client without rules (yet) gets nothing forwarded: upstream's forward chain
+    # has policy drop and only jumps to the chains of clients whose rules are loaded (fail closed)
+    [ "$fwsvc" = 1 ] && echo "block return-icmp (filter-prohib) in quick on qubes_vif inet from any to ! <qubes_self>"
+    [ "$fwsvc" = 1 ] && [ -n "$gw6" ] && echo "block return-icmp6 (admin-unr) in quick on qubes_vif inet6 from any to ! <qubes_self>"
+    echo "block drop in on qubes_vif proto udp to port 68"
+    echo "block return in on qubes_vif to self"
+    echo "pass in on qubes_vif inet proto icmp to self"
+    [ -n "$gw6" ] && echo "pass in on qubes_vif inet6 proto icmp6 to self"
+    echo "block drop out on qubes_vif"
+    echo "pass out on qubes_vif from self"
+} > $F
+enable_pf() { pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || pfctl -q -e; }
+if ! { pfctl -q -f $F && enable_pf; }; then
+    # fail closed: nothing in or out but loopback, and no forwarding (also not later from rc.d/routing)
+    printf 'set skip on lo0\nblock drop all\n' | pfctl -q -f - && enable_pf
+    ours && rm -f $RC
+    echo "qubes-netvm-setup: FAILED to load $F (pfctl -nf $F shows why): pf blocks everything, forwarding off"
+    exit 1
+fi
+# FreeBSD's rc.d/routing (later in the boot) sets forwarding from gateway_enable; keep it on in netvm mode.
+# A routing file of your own is left alone (then set gateway_enable="YES" in it yourself); an empty one is not
+# treated as user-configured.
+if [ ! -s $RC ] || ours; then
+    { printf '%s\ngateway_enable="YES"\n' "$TAG"; [ -n "$gw6" ] && echo 'ipv6_gateway_enable="YES"'; } > $RC
+fi
+sysctl net.inet.ip.forwarding=1 >/dev/null
+# record rules uplink/resolvers: qubes-dns-watch compares a new lease with it
+echo "$up|$(echo $real)" > $R/dns-real
+fw6=off
+if [ -n "$gw6" ]; then
+    sysctl net.inet6.ip6.rfc6204w3=1 >/dev/null
+    sysctl net.inet6.ip6.forwarding=1 >/dev/null && fw6=on
+fi
+mkdir -p /var/run/xen /var/lib/xen /var/log/xen
+stop xl-devd "^/usr/local/sbin/xl devd"
+start xl-devd /usr/local/sbin/xl devd -F
+# qubes-firewall (the clients' firewall rules from qubesdb), only with the Qubes service on, as upstream
+fw=off
+stop qubes-firewall "[q]ubes-firewall-pf"
+if [ "$fwsvc" = 1 ]; then
+    if [ -n "$PY" ]; then
+        start qubes-firewall $PY $P/qubes-firewall-pf && fw=on
+    else
+        fw="wanted, but no python3 found: clients get nothing forwarded"
+    fi
+fi
+# /qubes-netvm-external-ip (2026-12-13): upstream's NetworkManager dispatcher 30-qubes-external-ip writes
+# the uplink's "ip addr show dev X | grep inet" lines there when it comes up and "" when it goes down; the BSD net
+# qubes never wrote it. Same here, from the uplink as this run sees it (a lease change runs this again: dns-watch).
+# Lines: "inet A/PLEN" (and "inet6 A/PLEN" for the stable global IPv6 address), as Linux shows them first.
+ext=""
+if [ -n "$up" ]; then
+    ext=$(ifconfig "$up" 2>/dev/null | awk '
+        $1 == "inet" { m = $4; sub(/^0x/, "", m); n = 0
+            for (i = 1; i <= length(m); i++) { d = index("0123456789abcdef", substr(tolower(m), i, 1)) - 1
+                while (d > 0) { n += d % 2; d = int(d / 2) } }
+            printf "inet %s/%d\n", $2, n }
+        $1 == "inet6" && $2 !~ /^fe80/ && !/temporary|deprecated|tentative|detached/ { a = $2; sub(/%.*/, "", a)
+            printf "inet6 %s/%s\n", a, $4 }')
+fi
+if [ -x $P/qubesdb-write ]; then $P/qubesdb-write /qubes-netvm-external-ip "$ext" 2>/dev/null || echo "qubes-netvm-setup: qubesdb-write external-ip failed"
+else echo "qubes-netvm-setup: no $P/qubesdb-write, /qubes-netvm-external-ip not written"; fi
+# updates proxy (2026-12-13): templates' qubes.UpdatesProxy lands on 127.0.0.1:8082 here, with the
+# Qubes service qubes-updates-proxy on, as upstream runs tinyproxy in sys-net (default policy: template updates go to
+# sys-net). Started once and kept by daemon(8); a rerun from qubes-dns-watch leaves a running one alone.
+upx=off
+if [ "$(q /qubes-service/qubes-updates-proxy)" = 1 ]; then
+    if [ -z "$PY" ] || [ ! -x $P/qubes-updates-proxy ]; then upx="wanted, but no python3 or no $P/qubes-updates-proxy"
+    elif pgrep -U 0 -f "[q]ubes-updates-proxy" >/dev/null || start qubes-updates-proxy $PY $P/qubes-updates-proxy; then upx=on; fi
+fi
+echo "qubes-netvm-setup: gateway $gw, uplink ${up:-none}${phys:+ (physical)}, dns ${vdns} -> ${real:-none}, pf on, forwarding on, ipv6 ${gw6:-off} (forwarding $fw6), xl devd started, qubes-firewall $fw, updates proxy $upx, external-ip [$(echo $ext)]"

@@ -1,0 +1,22 @@
+#!/bin/sh
+# PROVIDE: qubes_ready
+# REQUIRE: LOGIN qubes_agent
+# KEYWORD: nojail shutdown
+# Marks the end of the boot for qubes.WaitForRunningSystem: /var/run/qubes/system-running,
+# written once /etc/rc has run past LOGIN; removed at shutdown.
+. /etc/rc.subr
+name=qubes_ready
+rcvar=qubes_ready_enable
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+qubes_ready_start()
+{
+	mkdir -p /var/run/qubes && date -u +%Y-%m-%dT%H:%M:%SZ > /var/run/qubes/system-running
+}
+qubes_ready_stop()
+{
+	rm -f /var/run/qubes/system-running
+}
+load_rc_config $name
+: ${qubes_ready_enable:=YES}	# on by default; an rc.conf NO still wins
+run_rc_command "$1"

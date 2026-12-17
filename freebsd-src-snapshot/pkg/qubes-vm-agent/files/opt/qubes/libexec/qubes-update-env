@@ -1,0 +1,88 @@
+# qubes-update-env: sourced by the BSD update scripts (2026-12-11). When an updates forwarder listens on
+# 127.0.0.1:8082 (ours, rc.d qubes_updates_proxy, or the template model's inetd from rc.d qubes_rw_late), the
+# package tools go through it, as upstream's apt/dnf proxy configs do in a template with updates-proxy-setup.
+# All four of HTTP_PROXY/HTTPS_PROXY/http_proxy/https_proxy are set. FreeBSD 15.1's
+# pkg 2.9.2 fetches with its own libfetch: HTTP_PROXY or http_proxy, also for https (CONNECT); HTTPS_PROXY/https_proxy alone
+# are ignored. OPNsense 26.7's pkg 2.3.1 fetches with libcurl: HTTP_PROXY/http_proxy for http and https, HTTPS_PROXY/
+# https_proxy for https only. fetch(3)/freebsd-update read HTTP_PROXY/HTTPS_PROXY.
+QUBES_UPDATES_PROXY=
+# M1: only when 127.0.0.1:8082 is held by root and no non-root process holds loopback :8082 (IPv4 or IPv6)
+_qubes_proxy_root_only() {
+	local _qpo
+	_qpo=$(sockstat -46 -l -P tcp -p 8082 2>/dev/null) || return 1
+	printf '%s\n' "$_qpo" | awk 'NR > 1 {
+		if ($6 == "127.0.0.1:8082") { if ($1 == "root") v4++; else bad++ }
+		else if ($6 == "::1:8082" || $6 == "[::1]:8082") { if ($1 != "root") bad++ }
+	} END { exit !(v4 > 0 && bad == 0) }'
+}
+_qpw=${QUBES_UPDATES_PROXY_WAIT:-10}
+case "$_qpw" in ''|*[!0-9]*|????*) _qpw=10 ;; esac
+if [ "$_qpw" -gt 300 ]; then _qpw=300; fi
+_qpi=0
+while :; do
+	if _qubes_proxy_root_only; then
+		QUBES_UPDATES_PROXY=http://127.0.0.1:8082
+		break
+	fi
+	[ "$_qpi" -ge "$_qpw" ] && break
+	sleep 1
+	_qpi=$((_qpi + 1))
+done
+unset _qpw _qpi
+unset -f _qubes_proxy_root_only
+if [ -n "$QUBES_UPDATES_PROXY" ]; then
+	export HTTP_PROXY=$QUBES_UPDATES_PROXY HTTPS_PROXY=$QUBES_UPDATES_PROXY
+	export http_proxy=$QUBES_UPDATES_PROXY https_proxy=$QUBES_UPDATES_PROXY
+else
+	for _qpvar in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+		eval "_qpval=\${$_qpvar:-}"
+		[ "$_qpval" = "http://127.0.0.1:8082" ] && unset "$_qpvar"
+	done
+	unset _qpvar _qpval
+fi
+# Repositories that ask for DNS SRV mirrors (mirror_type srv or a pkg+ URL: FreeBSD's /etc/pkg/FreeBSD.conf; OPNsense 26.7's
+# own OPNsense.conf is plain https without SRV, and keeps FreeBSD's off) get a run-time override while a forwarder is used: the same URL without 'pkg+', mirror_type none,
+# so pkg makes no SRV lookup in the qube (a template has no DNS; the updates proxy resolves names on its side) and every
+# request is a plain proxied one. Written to /var/run/qubes/pkg-repos-proxy (gone at reboot) from 'pkg -vv' (the
+# repositories as pkg merged them, ABI expanded) and added to pkg's REPOS_DIR through the environment, so opnsense-update's
+# own pkg calls get it too; pkg merges same-named repositories (later files win). Nothing on disk is changed; OPNsense's mirror setting (url) is kept.
+# Only enabled repositories are overridden (OPNsense keeps FreeBSD's SRV repositories off), and the override carries
+# enabled, priority, signature_type, fingerprints and pubkey as pkg -vv shows them: measured (test-nosrv), pkg 2.9.2
+# resets a key the later definition leaves out to its default (priority 11 -> 0).
+qubes_repo_nosrv() {
+	local qd=/var/run/qubes/pkg-repos-proxy
+	[ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && qd=$QUBES_TEST_ROOT/pkg-repos-proxy
+	case ",${REPOS_DIR:-}," in *",$qd/,"*) return 0 ;; esac
+	rm -rf "$qd"; mkdir -p "$qd" || return 1
+	pkg -vv 2>/dev/null | awk '
+		/^Repositories:/ { r = 1; next }
+		r && /^[^ \t]/ { exit }
+		function v(l) { sub(/^[^:]*:[ \t]*/, "", l); gsub(/[",]/, "", l); return l }
+		r && /^[ \t]+[^ \t]+:[ \t]*\{/ { n = $1; sub(/:.*/, "", n); gsub(/"/, "", n); u = m = e = pr = st = fp = pk = ""; next }
+		r && n != "" && /^[ \t]+url[ \t]*:/ { u = v($0) }
+		r && n != "" && /^[ \t]+mirror_type[ \t]*:/ { m = tolower(v($0)) }
+		r && n != "" && /^[ \t]+enabled[ \t]*:/ { e = tolower(v($0)) }
+		r && n != "" && /^[ \t]+priority[ \t]*:/ { pr = v($0) }
+		r && n != "" && /^[ \t]+signature_type[ \t]*:/ { st = tolower(v($0)) }
+		r && n != "" && /^[ \t]+fingerprints[ \t]*:/ { fp = v($0) }
+		r && n != "" && /^[ \t]+pubkey[ \t]*:/ { pk = v($0) }
+		r && n != "" && /^[ \t]+\}/ { if ((u ~ /^pkg\+/ || m == "srv") && (e == "yes" || e == "true")) { sub(/^pkg\+/, "", u)
+			printf "%s: {\n  url: \"%s\",\n  mirror_type: \"none\",\n  enabled: yes", n, u
+			if (pr != "") printf ",\n  priority: %s", pr
+			if (st != "") printf ",\n  signature_type: \"%s\"", st
+			if (fp != "") printf ",\n  fingerprints: \"%s\"", fp
+			if (pk != "") printf ",\n  pubkey: \"%s\"", pk
+			printf "\n}\n" }; n = "" }' > "$qd/zz-qubes-nosrv.conf"
+	[ -s "$qd/zz-qubes-nosrv.conf" ] || { rm -rf "$qd"; return 0; }
+	export REPOS_DIR="${REPOS_DIR:-/etc/pkg/,/usr/local/etc/pkg/repos/},$qd/"
+}
+[ -n "$QUBES_UPDATES_PROXY" ] && { qubes_repo_nosrv || true; }
+qubes_flavor=freebsd
+[ -x /usr/local/sbin/opnsense-version ] && qubes_flavor=opnsense
+# pkgbase: FreeBSD's base system is itself in pkg (FreeBSD-runtime registered); otherwise freebsd-update
+qubes_pkgbase=0
+pkg info -e FreeBSD-runtime 2>/dev/null && qubes_pkgbase=1
+# 0.1.4.5: our packages are every installed qubes-vm-* (the agent, and optional extensions).
+# They are updated ONLY from the 'qubes' repository (if configured): the general pass runs
+# with them locked (pkg lock), so no other repository can replace them; then a pass of their own, pkg upgrade -r qubes.
+qubes_ours() { pkg query '%n' 2>/dev/null | grep -E '^qubes-vm-' ; }

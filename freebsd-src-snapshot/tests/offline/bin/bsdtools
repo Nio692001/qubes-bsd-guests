@@ -1,0 +1,75 @@
+#!/bin/sh
+# Offline stand-ins for the FreeBSD base tools the package scripts and suites call (2026-12-16). Linked by name
+# from tests/offline/bin (see env.sh): sha256, stat -f, sed -i '', file (fake FreeBSD ELF marker), sysctl, kenv.
+# The builder runs the suites as root; here the invoking user stands for root in stat -f %Su (and only there).
+n=${0##*/}
+case $n in
+sha256)
+	q=0; r=0
+	while [ $# -gt 0 ]; do case $1 in -q) q=1; shift ;; -r) r=1; shift ;; -*) shift ;; *) break ;; esac; done
+	[ $# -gt 0 ] || { sha256sum | cut -d' ' -f1; exit; }
+	rc=0
+	for f in "$@"; do
+		h=$(sha256sum -- "$f" 2>/dev/null | cut -d' ' -f1) || { echo "sha256: $f: No such file or directory" >&2; rc=1; continue; }
+		[ -n "$h" ] || { echo "sha256: $f: No such file or directory" >&2; rc=1; continue; }
+		if [ $q = 1 ]; then echo "$h"; elif [ $r = 1 ]; then echo "$h $f"; else echo "SHA256 ($f) = $h"; fi
+	done
+	exit $rc ;;
+stat)
+	if [ "${1:-}" = -f ]; then
+		fmt=$2; shift 2
+		me=$(id -u); group=$(id -g)
+		for f in "$@"; do
+			out=$(/usr/bin/stat -c "$(printf '%s' "$fmt" | sed -e 's/%Lp/%a/g' -e 's/%Su/%u/g' -e 's/%Sg/%g/g' -e 's/%z/%s/g' -e 's/%c/%Z/g')" -- "$f") || exit 1
+			case "$fmt" in
+			*%Su*) out=$(printf '%s\n' "$out" | sed "s/\\b$me\\b/root/") ;;
+			esac
+			case "$fmt" in
+			*%Sg*) out=$(printf '%s\n' "$out" | sed "s/:$group\$/:wheel/") ;;
+			esac
+			printf '%s\n' "$out"
+		done
+		exit 0
+	fi
+	exec /usr/bin/stat "$@" ;;
+sed)
+	# BSD sed -i '' (empty suffix as its own argument) -> GNU sed -i
+	first=1; prev=
+	for x do
+		[ $first = 1 ] && { set --; first=0; }
+		if [ "$prev" = -i ] && [ -z "$x" ]; then prev=; continue; fi
+		set -- "$@" "$x"; prev=$x
+	done
+	exec /usr/bin/sed "$@" ;;
+file)
+	b=0; [ "${1:-}" = -b ] && { b=1; shift; }
+	for f in "$@"; do
+		if head -c 64 -- "$f" 2>/dev/null | grep -q 'OFFLINE-FAKE-FREEBSD-ELF'; then
+			d='ELF 64-bit LSB executable, x86-64, version 1 (FreeBSD), dynamically linked, for FreeBSD 15.1, FreeBSD-style, stripped'
+		else
+			d=$(/usr/bin/file -b -- "$f" 2>/dev/null || echo data)
+		fi
+		if [ $b = 1 ]; then echo "$d"; else echo "$f: $d"; fi
+	done ;;
+sysctl)
+	# dev.xenpci: present only when OFFLINE_XENPCI=1 (an HVM qube); hw.xnb.hotplug_wait from OFFLINE_HOTPLUG_WAIT
+	nflag=0; Nflag=0
+	while [ $# -gt 0 ]; do case $1 in -n) nflag=1; shift ;; -N) Nflag=1; shift ;; -*) shift ;; *) break ;; esac; done
+	case ${1:-} in
+	dev.xenpci*) [ "${OFFLINE_XENPCI:-0}" = 1 ] || exit 1; [ $Nflag = 1 ] && echo dev.xenpci; exit 0 ;;
+	hw.xnb.hotplug_wait) [ -n "${OFFLINE_HOTPLUG_WAIT:-}" ] || exit 1; [ $Nflag = 1 ] && { echo "$1"; exit 0; }; echo "$OFFLINE_HOTPLUG_WAIT" ;;
+	kern.boottime) echo '{ sec = 1700000000, usec = 123456 }' ;;
+	kern.bootfile) echo /boot/kernel/kernel ;;
+	*) exit 1 ;;
+	esac ;;
+strings)
+	# binutils absent on the workstation: the files' bytes stand in (grep finds the same marker strings)
+	exec cat "$@" ;;
+kenv)
+	[ "${1:-}" = -q ] && shift
+	case ${1:-} in
+	hw.xnb.hotplug_wait) [ -n "${OFFLINE_HOTPLUG_WAIT:-}" ] || exit 1; echo "$OFFLINE_HOTPLUG_WAIT" ;;
+	*) exit 1 ;;
+	esac ;;
+*) echo "offline shim: unknown name $n" >&2; exit 127 ;;
+esac

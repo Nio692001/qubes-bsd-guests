@@ -1,0 +1,5 @@
+# Apply in order on the pinned commit (pins/qubes-core-agents.pin) with git apply or patch -p1.
+# Unchanged diffs from openbsd-drop2 common/qrexec-bsd/series/qubes-core-qubesdb 0001-0002 (aa2eb62).
+# Upstream-Status per patch: Pending (not yet submitted upstream).
+0001-client-include-string.h.patch
+0002-client-compute-the-sockaddr_un-length-portably.patch

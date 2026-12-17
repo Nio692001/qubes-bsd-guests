@@ -1,0 +1,22 @@
+# qubes-vmshell-hook (2026-12, 2026-12-11; qubes-vm-agent 0.1.4.5): sourced by qubes.VMShell, VMRootShell, VMExec and
+# VMRootExec right before they exec the shell or the command, so another package (the GUI agent's
+# /etc/qubes/vmshell.d/20-qubes-gui.sh: PATH, DISPLAY, the D-Bus session) can set the environment without
+# replacing our services. QUBES_VMSHELL_USER (the user the call runs as; root for the Root services) is exported
+# before. Each /etc/qubes/vmshell.d/*.sh is sourced with 'set -a' (its assignments are exported), in name order,
+# only if it is a regular file owned by root and not group- or world-writable; nothing is sourced if the directory
+# itself fails that check. Not a shell of its own: plain sh, no output.
+_qvs_ok() {
+	_qvs_m=$(stat -L -f '%u %Lp' "$1" 2>/dev/null) || return 1
+	[ "${_qvs_m%% *}" = 0 ] || return 1
+	_qvs_p=${_qvs_m#* }; _qvs_o=${_qvs_p#"${_qvs_p%?}"}; _qvs_g=${_qvs_p%?}; _qvs_g=${_qvs_g#"${_qvs_g%?}"}
+	case "$_qvs_g$_qvs_o" in *[2367]*) return 1 ;; esac
+	return 0
+}
+if [ -d /etc/qubes/vmshell.d ] && _qvs_ok /etc/qubes/vmshell.d; then
+	for _qvs_f in /etc/qubes/vmshell.d/*.sh; do
+		[ -f "$_qvs_f" ] && [ -r "$_qvs_f" ] && _qvs_ok "$_qvs_f" || continue
+		set -a; . "$_qvs_f"; set +a
+	done
+fi
+unset _qvs_f _qvs_m _qvs_p _qvs_o _qvs_g
+unset -f _qvs_ok 2>/dev/null || true

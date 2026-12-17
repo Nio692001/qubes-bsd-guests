@@ -1,0 +1,12 @@
+diff --git a/libqrexec/exec.c b/libqrexec/exec.c
+index 68e6d15..c06ee47 100644
+--- a/libqrexec/exec.c
++++ b/libqrexec/exec.c
+@@ -33,6 +33,7 @@
+ #include <sys/syscall.h>
+ #include <sys/un.h>
+ #include <sys/wait.h>
++#include <netinet/in.h>
+ #include <netdb.h>
+ #include <unistd.h>
+ #include <fcntl.h>

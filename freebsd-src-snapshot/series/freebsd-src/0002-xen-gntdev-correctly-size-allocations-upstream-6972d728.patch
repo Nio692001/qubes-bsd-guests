@@ -1,0 +1,45 @@
+From 6972d728353cad94f41c92b4fda5d71f0a5e62a5 Mon Sep 17 00:00:00 2001
+From: Roger Pau Monné <royger@FreeBSD.org>
+Date: Thu, 19 Nov 2026 10:27:50 +0100
+Subject: xen/gntdev: correctly size allocations in gntdev_set_unmap_notify()
+
+The allocations of both {gref,gmap}->notify are using incorrect sizes.
+Adjust to use the correct object in the sizeof().
+
+Fixes: 78eb32933bb3 ("xen: add a grant-table user-space device")
+PR: 300889
+Reported by: Scott Blomenkamp
+Sponsored by: Advanced Micro Devices, Inc.
+MFC after: 1 week
+Differential revision: https://reviews.freebsd.org/D61757
+---
+ sys/dev/xen/gntdev/gntdev.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/sys/dev/xen/gntdev/gntdev.c b/sys/dev/xen/gntdev/gntdev.c
+index cc5a9cfd1d4d..d3e00efcb4ad 100644
+--- a/sys/dev/xen/gntdev/gntdev.c
++++ b/sys/dev/xen/gntdev/gntdev.c
+@@ -900,7 +900,7 @@ gntdev_set_unmap_notify(struct ioctl_gntdev_unmap_notify *arg)
+ 	gref = gntdev_find_grefs(priv_user, index, 1);
+ 	if (gref) {
+ 		if (gref->notify == NULL)
+-			gref->notify = malloc(sizeof(*arg), M_GNTDEV,
++			gref->notify = malloc(sizeof(*gref->notify), M_GNTDEV,
+ 			    M_WAITOK | M_ZERO);
+ 		return (copy_notify_helper(gref->notify, arg));
+ 	}
+@@ -911,8 +911,8 @@ gntdev_set_unmap_notify(struct ioctl_gntdev_unmap_notify *arg)
+ 		if (arg->index >= gmap->file_index &&
+ 		    OFF_TO_IDX(arg->index - gmap->file_index) < gmap->count) {
+ 			if (gmap->notify == NULL)
+-				gmap->notify = malloc(sizeof(*arg), M_GNTDEV,
+-				    M_WAITOK | M_ZERO);
++				gmap->notify = malloc(sizeof(*gmap->notify),
++				    M_GNTDEV, M_WAITOK | M_ZERO);
+ 			error = copy_notify_helper(gmap->notify, arg);
+ 			break;
+ 		}
+-- 
+cgit v1.3
+

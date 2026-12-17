@@ -1,0 +1,41 @@
+#!/bin/sh
+# qubes-keymap -- BSD GUI agent: keyboard layout from dom0, a port of upstream
+# appvm-scripts/usr/lib/qubes/qubes-keymap.sh. dom0 writes the qube's keyboard_layout property
+# to qubesdb /keyboard-layout as "layout+variant+options" (e.g. "de+nodeadkeys+", default "us++");
+# this applies it with setxkbmap on every X display at session start and again on each change
+# (qubesdb-watch), adding "us" as a second layout as upstream does (except for us and si).
+# Started by the GUI session script as the session user; ends when the X server is gone.
+PATH=/opt/qubes/bin:/usr/local/bin:/usr/X11R6/bin:/bin:/usr/bin
+export PATH
+log() { logger -t qubes-keymap "$*" 2>/dev/null; }
+command -v setxkbmap >/dev/null 2>&1 || { log "no setxkbmap: keyboard layout not applied"; exit 0; }
+
+set_keyboard_layout() {
+	KEYMAP=${1:-us}
+	KEYMAP_LAYOUT=$(echo "$KEYMAP"+ | cut -f 1 -d +)
+	KEYMAP_VARIANT=$(echo "$KEYMAP"+ | cut -f 2 -d +)
+	KEYMAP_OPTIONS=$(echo "$KEYMAP"+ | cut -f 3 -d +)
+	[ -n "$KEYMAP_LAYOUT" ] || KEYMAP_LAYOUT=us
+	if [ "$KEYMAP_LAYOUT" != us ] && [ "$KEYMAP_LAYOUT" != si ]; then
+		KEYMAP_LAYOUT="$KEYMAP_LAYOUT,us"
+		KEYMAP_VARIANT="$KEYMAP_VARIANT,"
+	fi
+	set -- -rules evdev -model pc105 -layout "$KEYMAP_LAYOUT"
+	[ -n "$KEYMAP_VARIANT" ] && set -- "$@" -variant "$KEYMAP_VARIANT"
+	# a bare -option clears earlier options; upstream only clears when new ones are given, so going
+	# back from "us++ctrl:nocaps" to "us++" kept ctrl:nocaps there
+	set -- "$@" -option
+	[ -n "$KEYMAP_OPTIONS" ] && set -- "$@" -option "$KEYMAP_OPTIONS"
+	for x in /tmp/.X11-unix/X*; do
+		[ -S "$x" ] || continue
+		d=${x##*/X}
+		if setxkbmap -display ":$d" "$@" 2>/dev/null; then log "display :$d: $KEYMAP"; else log "display :$d: setxkbmap $* failed"; fi
+	done
+}
+
+k=$(qubesdb-read /keyboard-layout 2>/dev/null)
+set_keyboard_layout "${k:-us}"
+while [ -S /tmp/.X11-unix/X0 ] && qubesdb-watch /keyboard-layout >/dev/null 2>&1; do
+	k=$(qubesdb-read /keyboard-layout 2>/dev/null)
+	set_keyboard_layout "${k:-us}"
+done

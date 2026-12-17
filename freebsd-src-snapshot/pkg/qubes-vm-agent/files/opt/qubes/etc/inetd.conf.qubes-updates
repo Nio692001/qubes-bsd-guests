@@ -1,0 +1,3 @@
+# Updates proxy forwarder (2026-12): started by rc.d qubes_updates_proxy as
+#   inetd -a 127.0.0.1 -p /var/run/qubes/qubes-updates-proxy-inetd.pid <this file>
+qubes-updates-proxy	stream	tcp	nowait	root	/opt/qubes/bin/qrexec-client-vm	qrexec-client-vm @default qubes.UpdatesProxy

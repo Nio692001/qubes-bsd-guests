@@ -1,0 +1,28 @@
+#!/bin/sh
+# PROVIDE: qubes_rw_late
+# REQUIRE: qubes_agent DAEMON
+# BEFORE: LOGIN
+# KEYWORD: nojail
+# FreeBSD template model (2026-12-10), once qubesdb is up: dom0's time zone; then the qube's own /rw/config/rc.local.
+# (qubes-vm-agent 0.1.4.10: the updates forwarder this script started in a TemplateVM is gone; rc.d qubes_updates_proxy
+# is the one forwarder. stop still ends one a qube started before the upgrade.)
+. /etc/rc.subr
+name=qubes_rw_late
+rcvar=qubes_rw_late_enable
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+pidfile=/var/run/qubes-updates-inetd.pid
+qubes_rw_late_start()
+{
+	/opt/qubes/sbin/qubes-set-timezone
+	[ -x /rw/config/rc.local ] && /rw/config/rc.local
+	return 0
+}
+qubes_rw_late_stop()
+{
+	[ -f $pidfile ] && kill "$(cat $pidfile)" 2>/dev/null
+	return 0
+}
+load_rc_config $name
+: ${qubes_rw_late_enable:=NO}
+run_rc_command "$1"

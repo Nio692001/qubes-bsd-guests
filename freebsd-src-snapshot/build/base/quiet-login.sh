@@ -1,0 +1,832 @@
+#!/bin/sh
+# Login banners corrupt the stdout of qrexec services. Keep the package-owned
+# skeleton intact and direct both account creation tools to a quiet copy.
+# Exit 0 on success, 20 on unsupported fortune constructs (destination unchanged),
+# and 1 on all other failures.
+set -eu
+fail_code() { rc=$1; shift; echo "QUIET-LOGIN FAIL $*" >&2; exit "$rc"; }
+fail() { fail_code 1 "$@"; }
+[ "$#" -eq 1 ] || fail "usage: quiet-login.sh ROOT"
+R=$1
+[ -n "$R" ] || fail "unsafe root $R"
+while :; do
+	case "$R" in
+	/|.|*[!/])
+		case "$R" in
+		*/.) R=${R%/.}; [ -n "$R" ] || R=/ ;;
+		*) break ;;
+		esac
+		;;
+	*/) R=${R%/} ;;
+	*) break ;;
+	esac
+done
+[ -n "$R" ] && [ ! -L "$R" ] && [ -d "$R" ] || fail "unsafe root $R"
+base=${R%/}
+stock=$base/usr/share/skel
+skel=/usr/local/share/qubes/skel
+local_skel=$base$skel
+n=0
+tmp=
+trap '[ -z "$tmp" ] || rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# Check existing paths, including dangling links, before restoring any backups.
+check_file() {
+	[ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; } || fail "unsafe file $1"
+}
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+nlink() { stat -c %h "$1" 2>/dev/null || stat -f %l "$1"; }
+for dir in usr usr/share usr/share/skel usr/local usr/local/share usr/local/share/qubes \
+    usr/local/share/qubes/skel etc rw rw/home usr/home root; do
+	[ ! -L "$base/$dir" ] && { [ ! -e "$base/$dir" ] || [ -d "$base/$dir" ]; } || fail "unsafe directory $dir"
+done
+[ -d "$stock" ] || fail "missing $stock"
+check_file "$base/etc/pw.conf"
+check_file "$base/etc/adduser.conf"
+for name in dot.profile dot.login; do
+	check_file "$stock/$name.pre-gui10b"
+	check_file "$local_skel/$name"
+done
+for src in "$stock"/dot.*; do
+	case "$src" in *.pre-*) continue ;; esac
+	check_file "$src"
+	check_file "$local_skel/${src##*/}"
+done
+
+# Some images link /home to /usr/home. Visit the latter directly so an
+# absolute link can never take us outside the mounted image.
+set -- "$base/root"
+if [ -L "$base/home" ]; then
+	case $(readlink "$base/home") in usr/home|/usr/home) ;; *) fail "unsafe home link" ;; esac
+else
+	set -- "$@" "$base"/home/*
+fi
+set -- "$@" "$base"/rw/home/* "$base"/usr/home/*
+for home do
+	[ ! -L "$home" ] || fail "linked home $home"
+	check_file "$home/.profile"
+	check_file "$home/.login"
+done
+
+# Pre-validate all backups before touching either stock skeleton file.
+for name in dot.profile dot.login; do
+	if [ -e "$stock/$name" ]; then
+		[ "$(nlink "$stock/$name")" = 1 ] || fail "hardlinked stock $stock/$name"
+	fi
+	backup=$stock/$name.pre-gui10b
+	[ -e "$backup" ] || continue
+	[ -s "$backup" ] || fail "empty backup $backup"
+	[ "$(nlink "$backup")" = 1 ] || fail "hardlinked backup $backup"
+	[ -r "$backup" ] || fail "unreadable backup $backup"
+	case "$name" in
+	dot.profile) sh -n "$backup" >/dev/null 2>&1 || fail "syntax $backup" ;;
+	esac
+done
+
+mkdir -p "$local_skel" "$base/etc" || fail "create directories"
+for name in dot.profile dot.login; do
+	backup=$stock/$name.pre-gui10b
+	[ -f "$backup" ] || continue
+	tmp=$(mktemp "$stock/$name.XXXXXX") || fail "temporary file for $stock/$name"
+	cp -p "$backup" "$tmp" || fail "copy backup $backup"
+	[ -s "$tmp" ] && [ -r "$tmp" ] && cmp -s "$backup" "$tmp" || fail "verify backup $backup"
+	mv -f "$tmp" "$stock/$name" || fail "restore $name"
+	tmp=
+	rm -f "$backup" || fail "remove backup $backup"
+	n=$((n+1))
+done
+
+# Rewrite only unambiguous single-statement fortune login-banner constructs,
+# preserve provably harmless non-invocations, and fail closed (exit 20) on any
+# unsupported or ambiguously quoted construct without modifying the destination file.
+# Return 0 when rewritten, 10 when unchanged, and 20 when unsupported.
+quiet_login() {
+	awk -v shell="${1##*.}" '
+	    function has_fortune(s) {
+	        return (s ~ /(^|[^A-Za-z0-9_])fortune([^A-Za-z0-9_]|$)/)
+	    }
+	    function strip_quotes_all(s,   t) {
+	        t = s
+	        gsub(sq, "", t)
+	        gsub(dq, "", t)
+	        gsub(/\\/, "", t)
+	        return t
+	    }
+	    function has_fortune_any(s) {
+	        return (has_fortune(s) || has_fortune(strip_quotes_all(s)))
+	    }
+	    function push_mode(m, is_cmd) {
+	        mode[++sp] = m
+	        ap[sp] = 0
+	        sub_is_cmd[sp] = (is_cmd ? 1 : 0)
+	    }
+	    function brace_in_dq(   k) {
+	        for (k = sp; k >= 1 && mode[k] == "brace"; k--)
+	            ;
+	        return (k >= 1 && mode[k] == "dq")
+	    }
+	    function opaque_suffix_has_fortune(arr, cnt, strip_last,   start, k, seg, s) {
+	        for (start = 1; start <= cnt; start++) {
+	            s = ""
+	            for (k = start; k <= cnt; k++) {
+	                seg = arr[k]
+	                if (k < cnt || strip_last)
+	                    seg = substr(seg, 1, length(seg) - 1)
+	                s = s seg
+	            }
+	            if (has_fortune_any(s))
+	                return 1
+	        }
+	        return 0
+	    }
+	    function scan_state(s, is_login,   len, i, c, aws, top, sub_cmd_pos, j, w, ac, was_cmdsub) {
+	        len = length(s)
+	        code = s
+	        comment = ""
+	        ended_cont = 0
+	        last_op = 0
+	        aws = 1
+	        sub_cmd_pos = 1
+	        i = 1
+	        while (i <= len) {
+	            c = substr(s, i, 1)
+	            top = (sp > 0 ? mode[sp] : "")
+	            if (top == "arith") {
+	                if (c == bs) {
+	                    if (i == len) {
+	                        ended_cont = 1
+	                        i++
+	                        continue
+	                    }
+	                    i += 2
+	                } else if (substr(s, i, 3) == "$((") {
+	                    push_mode("arith", 0)
+	                    i += 3
+	                } else if (!is_login && substr(s, i, 2) == "${") {
+	                    push_mode("brace", 0)
+	                    i += 2
+	                } else if (substr(s, i, 2) == "))") {
+	                    if (ap[sp] > 0) {
+	                        ap[sp]--
+	                        i++
+	                    } else {
+	                        sp--
+	                        i += 2
+	                    }
+	                } else if (c == "(") {
+	                    ap[sp]++
+	                    i++
+	                } else if (c == ")") {
+	                    if (ap[sp] > 0)
+	                        ap[sp]--
+	                    i++
+	                } else if (c == sq) {
+	                    push_mode("sq", 0)
+	                    i++
+	                } else if (c == dq) {
+	                    push_mode("dq", 0)
+	                    i++
+	                } else if (substr(s, i, 2) == "$(") {
+	                    push_mode("sub", 1)
+	                    sub_cmd_pos = 1
+	                    i += 2
+	                } else if (c == "`") {
+	                    push_mode("bt", 0)
+	                    i++
+	                } else {
+	                    i++
+	                }
+	                aws = 0
+	                last_op = 0
+	                continue
+	            }
+	            if (top == "sq") {
+	                if (c == sq)
+	                    sp--
+	                i++
+	                aws = 0
+	                last_op = 0
+	                continue
+	            }
+	            if (top == "dq") {
+	                if (c == bs && i == len) {
+	                    ended_cont = 1
+	                    i++
+	                    continue
+	                } else if (!is_login && substr(s, i, 3) == "$((") {
+	                    push_mode("arith", 0)
+	                    i += 3
+	                } else if (!is_login && substr(s, i, 2) == "$(") {
+	                    push_mode("sub", 1)
+	                    sub_cmd_pos = 1
+	                    i += 2
+	                    aws = 1
+	                    last_op = 0
+	                    continue
+	                } else if (!is_login && substr(s, i, 2) == "${") {
+	                    push_mode("brace", 0)
+	                    i += 2
+	                } else if (c == "`") {
+	                    push_mode("bt", 0)
+	                    i++
+	                } else if (!is_login && c == bs) {
+	                    i += 2
+	                } else if (c == dq) {
+	                    sp--
+	                    i++
+	                } else {
+	                    i++
+	                }
+	                aws = 0
+	                last_op = 0
+	                continue
+	            }
+	            if (top == "bt") {
+	                if (c == bs) {
+	                    if (i == len) {
+	                        ended_cont = 1
+	                        i++
+	                        continue
+	                    }
+	                    i += 2
+	                } else if (c == "`") {
+	                    sp--
+	                    i++
+	                } else if (substr(s, i, 2) == "<<") {
+	                    sticky_opaque = 1
+	                    i += 2
+	                } else {
+	                    i++
+	                }
+	                aws = 0
+	                last_op = 0
+	                continue
+	            }
+	            if (top == "brace") {
+	                if (c == bs) {
+	                    if (i == len) {
+	                        ended_cont = 1
+	                        i++
+	                        continue
+	                    }
+	                    i += 2
+	                } else if (c == "}") {
+	                    sp--
+	                    i++
+	                } else if (substr(s, i, 3) == "$((") {
+	                    push_mode("arith", 0)
+	                    i += 3
+	                } else if (substr(s, i, 2) == "$(") {
+	                    push_mode("sub", 1)
+	                    sub_cmd_pos = 1
+	                    i += 2
+	                    aws = 1
+	                    last_op = 0
+	                    continue
+	                } else if (substr(s, i, 2) == "${") {
+	                    push_mode("brace", 0)
+	                    i += 2
+	                } else if (c == "`") {
+	                    push_mode("bt", 0)
+	                    i++
+	                } else if (c == dq) {
+	                    push_mode("dq", 0)
+	                    i++
+	                } else if (c == sq && !brace_in_dq()) {
+	                    push_mode("sq", 0)
+	                    i++
+	                } else {
+	                    i++
+	                }
+	                aws = 0
+	                last_op = 0
+	                continue
+	            }
+	            if (c == "#" && aws) {
+	                code = substr(s, 1, i - 1)
+	                comment = substr(s, i)
+	                break
+	            }
+	            if (c ~ /[[:space:]]/) {
+	                aws = 1
+	                i++
+	                continue
+	            }
+	            if (!is_login && substr(s, i, 3) == "$((") {
+	                push_mode("arith", 0)
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i += 3
+	            } else if (!is_login && substr(s, i, 2) == "$(") {
+	                push_mode("sub", 1)
+	                aws = 1
+	                last_op = 0
+	                sub_cmd_pos = 1
+	                i += 2
+	            } else if (!is_login && substr(s, i, 2) == "${") {
+	                push_mode("brace", 0)
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i += 2
+	            } else if (substr(s, i, 2) == "<<") {
+	                sticky_opaque = 1
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i += 2
+	            } else if (substr(s, i, 2) == "&&" || substr(s, i, 2) == "||") {
+	                aws = 1
+	                last_op = 1
+	                sub_cmd_pos = 1
+	                i += 2
+	            } else if (c == "|") {
+	                aws = 1
+	                last_op = 1
+	                sub_cmd_pos = 1
+	                i++
+	            } else if (c == ";" || c == "&") {
+	                aws = 1
+	                last_op = 0
+	                sub_cmd_pos = 1
+	                i++
+	            } else if (c == "(") {
+	                push_mode("sub", 0)
+	                aws = 1
+	                last_op = 0
+	                sub_cmd_pos = 1
+	                i++
+	            } else if (c == ")") {
+	                was_cmdsub = (top == "sub" && sub_is_cmd[sp])
+	                if (top == "sub")
+	                    sp--
+	                aws = (was_cmdsub ? 0 : 1)
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i++
+	            } else if (c == "`") {
+	                push_mode("bt", 0)
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i++
+	            } else if (c == sq) {
+	                push_mode("sq", 0)
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i++
+	            } else if (c == dq) {
+	                push_mode("dq", 0)
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i++
+	            } else if (c == bs) {
+	                if (i == len) {
+	                    ended_cont = 1
+	                    i++
+	                    continue
+	                }
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i += 2
+	            } else if (!is_login && top == "sub" && aws && sub_cmd_pos && (c == "{" || c == "!") && (i == len || substr(s, i + 1, 1) ~ /[[:space:];&|()]/)) {
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 1
+	                i++
+	            } else if (!is_login && top == "sub" && aws && sub_cmd_pos && c ~ /[A-Za-z_]/) {
+	                j = i
+	                while (j <= len && substr(s, j, 1) ~ /[A-Za-z0-9_]/)
+	                    j++
+	                w = substr(s, i, j - i)
+	                ac = (j <= len ? substr(s, j, 1) : "")
+	                if (ac == "" || ac ~ /[[:space:];&|()]/) {
+	                    if (w == "case") {
+	                        sticky_opaque = 1
+	                        sub_cmd_pos = 0
+	                    } else if (w == "if" || w == "then" || w == "elif" || w == "else" || w == "do" || w == "while" || w == "until") {
+	                        sub_cmd_pos = 1
+	                    } else {
+	                        sub_cmd_pos = 0
+	                    }
+	                } else {
+	                    sub_cmd_pos = 0
+	                }
+	                aws = 0
+	                last_op = 0
+	                i = j
+	            } else {
+	                aws = 0
+	                last_op = 0
+	                sub_cmd_pos = 0
+	                i++
+	            }
+	        }
+	    }
+	    function is_safe_echo(c, is_login,   len, idx, ch, sqq, dqq, res) {
+	        len = length(c)
+	        sqq = 0
+	        dqq = 0
+	        res = ""
+	        idx = 1
+	        while (idx <= len) {
+	            ch = substr(c, idx, 1)
+	            if (sqq) {
+	                if (is_login && ch == "!")
+	                    return 0
+	                if (ch == sq)
+	                    sqq = 0
+	                res = res "X"
+	                idx++
+	            } else if (dqq) {
+	                if (ch == bs) {
+	                    if (is_login || idx == len)
+	                        return 0
+	                    res = res "XX"
+	                    idx += 2
+	                    continue
+	                }
+	                if (ch == "$" || ch == "`" || (is_login && ch == "!"))
+	                    return 0
+	                if (ch == dq)
+	                    dqq = 0
+	                res = res "X"
+	                idx++
+	            } else {
+	                if (ch == bs || ch == "$" || ch == "`" || ch == "<" || ch == ">" || ch == "(" || ch == ")" || ch == "{" || ch == "}" || (is_login && ch == "!"))
+	                    return 0
+	                if (ch == sq) {
+	                    sqq = 1
+	                    res = res "X"
+	                } else if (ch == dq) {
+	                    dqq = 1
+	                    res = res "X"
+	                } else {
+	                    res = res ch
+	                }
+	                idx++
+	            }
+	        }
+	        if (sqq || dqq)
+	            return 0
+	        if (is_login)
+	            return (res ~ /^[[:space:]]*(echo|printf)([[:space:]]+[^;&|]+)?[[:space:]]*$/)
+	        return (res ~ /^[[:space:]]*(echo|printf)([[:space:]]+[^;&|]+)?[[:space:]]*$/ ||
+	                res ~ /^[[:space:]]*true[[:space:]]*&&[[:space:]]*(echo|printf)([[:space:]]+[^;&|]+)?[[:space:]]*$/ ||
+	                res ~ /^[[:space:]]*if[[:space:]]+true[[:space:]]*;[[:space:]]*then[[:space:]]+(echo|printf)([[:space:]]+[^;&|]+)?[[:space:]]*;[[:space:]]*fi([[:space:]]*;)?[[:space:]]*$/)
+	    }
+	    function is_safe_test_nonfortune(c,   rest) {
+	        if (c !~ re_psafe_test)
+	            return 0
+	        rest = c
+	        sub(/^[[:space:]]*if[[:space:]]+[^;]+;[[:space:]]*then[[:space:]]+/, "", rest)
+	        sub(/[[:space:]]*;[[:space:]]*fi([[:space:]]*;)?[[:space:]]*$/, "", rest)
+	        return !has_fortune_any(rest)
+	    }
+	    BEGIN {
+	        sq = "\047"
+	        dq = "\042"
+	        bs = "\\"
+	        sp = 0
+	        sticky_opaque = 0
+	        after_op = 0
+	        last_op = 0
+	        case_depth = 0
+	        expect_pat = 0
+	        cont_n = 0
+	        cont_buf = ""
+	        changed = 0
+	        failed = 0
+
+	        FP = "((/[A-Za-z0-9._+-]+)*/)?fortune"
+	        FCMD = "(command[[:space:]]+)?" FP "([[:space:]]+[A-Za-z0-9._/%:+-]+)*"
+	        FCOND = "(\\[[[:space:]]+-x[[:space:]]+" FP "[[:space:]]+]|test[[:space:]]+-x[[:space:]]+" FP "|command[[:space:]]+-v[[:space:]]+" FP "([[:space:]]*2>[[:space:]]*/dev/null)*[[:space:]]*1?>[[:space:]]*/dev/null([[:space:]]*(2>&1|2>[[:space:]]*/dev/null))*)"
+	        LFCMD = FP "([[:space:]]+[A-Za-z0-9._/%:+-]+)*"
+	        CASE_WORD = "([A-Za-z0-9._/%:+-]+|\\$[A-Za-z_][A-Za-z0-9_]*|\\$[{][A-Za-z_][A-Za-z0-9_]*[}]|\"\\$[A-Za-z_][A-Za-z0-9_]*\"|\"\\$[{][A-Za-z_][A-Za-z0-9_]*[}]\"|\"[A-Za-z0-9._/%:+-]+\")"
+
+	        re_p1 = "^[[:space:]]*if[[:space:]]+" FCOND "[[:space:]]*;[[:space:]]*then[[:space:]]+" FCMD "[[:space:]]*;[[:space:]]*fi([[:space:]]*;)?[[:space:]]*$"
+	        re_p2a = "^[[:space:]]*" FCMD "[[:space:]]*$"
+	        re_p2b = "^[[:space:]]*" FCMD "[[:space:]]*;[[:space:]]*(fi([[:space:]]*;)?|else)[[:space:]]*$"
+	        re_p3 = "^[[:space:]]*" FCOND "[[:space:]]*&&[[:space:]]*" FCMD "[[:space:]]*$"
+	        re_p4 = "^[[:space:]]*if[[:space:]]+" FCOND "[[:space:]]*;[[:space:]]*then[[:space:]]+" FCMD "[[:space:]]*$"
+
+	        re_psafe_guard = "^[[:space:]]*(if|elif)[[:space:]]+" FCOND "([[:space:]]*;[[:space:]]*then([[:space:]]+:)?)?[[:space:]]*$"
+	        re_psafe_and = "^[[:space:]]*" FCOND "[[:space:]]*&&[[:space:]]*:[[:space:]]*$"
+	        re_psafe_test = "^[[:space:]]*if[[:space:]]+(test[[:space:]]+-[nz][[:space:]]+[A-Za-z0-9._/%:+-]+|\\[[[:space:]]+-[nz][[:space:]]+[A-Za-z0-9._/%:+-]+[[:space:]]+])[[:space:]]*;[[:space:]]*then[[:space:]]+[A-Za-z_][A-Za-z0-9_]*([[:space:]]+[A-Za-z0-9._/%:+-]+)*[[:space:]]*;[[:space:]]*fi([[:space:]]*;)?[[:space:]]*$"
+	        re_case_hdr = "^[[:space:]]*case[[:space:]]+" CASE_WORD "[[:space:]]+in[[:space:]]*$"
+	        re_case_pat = "^[[:space:]]*[A-Za-z0-9_.*?-]+([[:space:]]*[|][[:space:]]*[A-Za-z0-9_.*?-]+)*[[:space:]]*\\)[[:space:]]*$"
+
+	        re_l1 = "^[[:space:]]*if[[:space:]]*\\([[:space:]]*-x[[:space:]]+" FP "[[:space:]]*\\)[[:space:]]+" LFCMD "[[:space:]]*$"
+	        re_l2 = "^[[:space:]]*" LFCMD "[[:space:]]*$"
+	        re_lsafe_if = "^[[:space:]]*if[[:space:]]*\\([[:space:]]*-x[[:space:]]+" FP "[[:space:]]*\\)[[:space:]]*then[[:space:]]*$"
+	    }
+	    {
+	        line = $0
+	        is_login = (shell == "login")
+
+	        if (sticky_opaque) {
+	            if (has_fortune_any(line)) {
+	                failed = 20
+	                exit 20
+	            }
+	            bs_n = 0
+	            for (k = length(line); k >= 1 && substr(line, k, 1) == bs; k--)
+	                bs_n++
+	            cont_lines[++cont_n] = line
+	            if (bs_n % 2 == 1)
+	                next
+	            if (opaque_suffix_has_fortune(cont_lines, cont_n, 0)) {
+	                failed = 20
+	                exit 20
+	            }
+	            for (k = 1; k <= cont_n; k++)
+	                print cont_lines[k]
+	            cont_n = 0
+	            cont_buf = ""
+	            next
+	        }
+
+	        saved_sp = sp
+	        saved_sticky = sticky_opaque
+	        for (k = 1; k <= saved_sp; k++) {
+	            saved_mode[k] = mode[k]
+	            saved_ap[k] = ap[k]
+	            saved_cmd[k] = sub_is_cmd[k]
+	        }
+	        cand = cont_buf line
+	        scan_state(cand, is_login)
+
+	        if (ended_cont) {
+	            sp = saved_sp
+	            sticky_opaque = saved_sticky
+	            for (k = 1; k <= saved_sp; k++) {
+	                mode[k] = saved_mode[k]
+	                ap[k] = saved_ap[k]
+	                sub_is_cmd[k] = saved_cmd[k]
+	            }
+	            cont_lines[++cont_n] = line
+	            cont_buf = cont_buf substr(line, 1, length(line) - 1)
+	            next
+	        }
+
+	        if (cont_n > 0) {
+	            cont_lines[++cont_n] = line
+	            if (has_fortune_any(code) || ((sticky_opaque || saved_sp > 0 || sp > 0) && has_fortune_any(cand))) {
+	                failed = 20
+	                exit 20
+	            }
+	            for (k = 1; k <= cont_n; k++)
+	                print cont_lines[k]
+	            if (sp == 0 && !sticky_opaque && code !~ /^[[:space:]]*$/) {
+	                after_op = last_op
+	                if (saved_sp == 0)
+	                    expect_pat = 0
+	            }
+	            cont_n = 0
+	            cont_buf = ""
+	            next
+	        }
+
+	        if (sticky_opaque) {
+	            if (has_fortune_any(line)) {
+	                failed = 20
+	                exit 20
+	            }
+	            print line
+	            next
+	        }
+
+	        if (saved_sp > 0 || sp > 0) {
+	            if (has_fortune_any(code)) {
+	                failed = 20
+	                exit 20
+	            }
+	            if (sp == 0 && code !~ /^[[:space:]]*$/)
+	                after_op = last_op
+	            print line
+	            next
+	        }
+
+	        if (code !~ /^[[:space:]]*$/) {
+	            if (after_op && has_fortune_any(code)) {
+	                failed = 20
+	                exit 20
+	            }
+	            after_op = last_op
+	        }
+
+	        if (is_login) {
+	            if (code ~ re_l1 || code ~ re_l2) {
+	                print "# " line
+	                changed = 1
+	                next
+	            }
+	            if (has_fortune_any(code) && !(code ~ re_lsafe_if || is_safe_echo(code, 1))) {
+	                failed = 20
+	                exit 20
+	            }
+	            print line
+	            next
+	        }
+
+	        if (case_depth > 0 && expect_pat) {
+	            if (code ~ re_case_pat) {
+	                expect_pat = 0
+	                print line
+	                next
+	            }
+	            if (code ~ /^[[:space:]]*esac([[:space:]]*;)?[[:space:]]*$/) {
+	                case_depth--
+	                expect_pat = 0
+	                print line
+	                next
+	            }
+	            if (code ~ /^[[:space:]]*$/) {
+	                print line
+	                next
+	            }
+	            if (has_fortune_any(code)) {
+	                failed = 20
+	                exit 20
+	            }
+	            expect_pat = 0
+	            print line
+	            next
+	        }
+
+	        if (code ~ re_case_hdr) {
+	            case_depth++
+	            expect_pat = 1
+	            print line
+	            next
+	        }
+	        if (code ~ /^[[:space:]]*;;[[:space:]]*$/) {
+	            if (case_depth > 0)
+	                expect_pat = 1
+	            print line
+	            next
+	        }
+	        if (code ~ /^[[:space:]]*esac([[:space:]]*;)?[[:space:]]*$/) {
+	            if (case_depth > 0)
+	                case_depth--
+	            expect_pat = 0
+	            print line
+	            next
+	        }
+
+	        if (code ~ re_p1 || code ~ re_p2a) {
+	            print ": # " line
+	            changed = 1
+	            next
+	        }
+	        if (code ~ re_p2b) {
+	            match(code, /^[[:space:]]*/)
+	            ind = substr(code, 1, RLENGTH)
+	            semi = index(code, ";")
+	            print ind ":" substr(code, semi) comment
+	            changed = 1
+	            next
+	        }
+	        if (code ~ re_p3) {
+	            amp = index(code, "&&")
+	            print substr(code, 1, amp + 1) " :" (comment != "" ? " " comment : "")
+	            changed = 1
+	            next
+	        }
+	        if (code ~ re_p4) {
+	            match(code, /;[[:space:]]*then[[:space:]]+/)
+	            print substr(code, 1, RSTART + RLENGTH - 1) ":" (comment != "" ? " " comment : "")
+	            changed = 1
+	            next
+	        }
+
+	        if (has_fortune_any(code) && !(code ~ re_psafe_guard || code ~ re_psafe_and || is_safe_test_nonfortune(code) || is_safe_echo(code, 0))) {
+	            failed = 20
+	            exit 20
+	        }
+	        print line
+	    }
+	    END {
+	        if (failed)
+	            exit failed
+	        if (cont_n > 0) {
+	            if (sticky_opaque) {
+	                if (opaque_suffix_has_fortune(cont_lines, cont_n, 1))
+	                    exit 20
+	            } else {
+	                scan_state(cont_buf, shell == "login")
+	                if (has_fortune_any(code) || ((sticky_opaque || sp > 0) && has_fortune_any(cont_buf)))
+	                    exit 20
+	            }
+	            for (k = 1; k <= cont_n; k++)
+	                print cont_lines[k]
+	        }
+	        exit (changed ? 0 : 10)
+	    }
+	' "$1"
+}
+
+# Build the final version beside its destination. Preserve owner and mode
+# (including read-only skeleton files), validate shell profiles, and replace only when needed.
+write_file() {
+	src=$1 dst=$2 action=$3
+	tmp=$(mktemp "$dst.XXXXXX") || fail "temporary file for $dst"
+	if [ "$action" = quiet ]; then
+		perm=$(mode "$src") || fail "mode $src"
+		cp -p "$src" "$tmp" || fail "copy $src"
+		chmod u+w "$tmp" || fail "prepare $dst"
+		rc=0
+		quiet_login "$src" > "$tmp" || rc=$?
+		case $rc in
+		0)
+			chmod "$perm" "$tmp" || fail "mode $dst"
+			;;
+		10)
+			cp -p "$src" "$tmp" || fail "copy $src"
+			chmod "$perm" "$tmp" || fail "mode $dst"
+			;;
+		20)
+			fail_code 20 "unsupported fortune construct $src"
+			;;
+		*)
+			fail "quiet $src"
+			;;
+		esac
+		case ${dst##*.} in
+		profile) sh -n "$tmp" >/dev/null 2>&1 || fail "syntax $dst" ;;
+		esac
+		if [ "$rc" = 10 ] && [ "$src" = "$dst" ]; then
+			rm -f "$tmp"
+			tmp=
+			return 0
+		fi
+	else
+		if [ -f "$src" ]; then
+			perm=$(mode "$src") || fail "mode $src"
+			cp -p "$src" "$tmp" || fail "copy $src"
+		else
+			perm=644
+			src=/dev/null
+		fi
+		if [ "$action" != copy ]; then
+			chmod u+w "$tmp" || fail "prepare $dst"
+			case $action in
+			skeleton|udotdir)
+				awk -v key="$action" -v line="$4" '
+				    $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
+				        if (!seen++) print line
+				        next
+				    }
+				    {print}
+				    END {if (!seen) print line}
+				' "$src" > "$tmp" || fail "configure $dst"
+				;;
+			esac
+			chmod "$perm" "$tmp" || fail "mode $dst"
+		fi
+		case ${dst##*.} in
+		profile) sh -n "$tmp" >/dev/null 2>&1 || fail "syntax $dst" ;;
+		esac
+	fi
+	same_owner=1
+	if [ "$(id -u)" = 0 ] && [ -f "$dst" ]; then
+		og_dst=$(stat -c %u:%g "$dst" 2>/dev/null || stat -f %u:%g "$dst") || fail "owner $dst"
+		og_tmp=$(stat -c %u:%g "$tmp" 2>/dev/null || stat -f %u:%g "$tmp") || fail "owner $tmp"
+		[ "$og_dst" = "$og_tmp" ] || same_owner=0
+	fi
+	dst_mode=
+	if [ -f "$dst" ]; then
+		dst_mode=$(mode "$dst") || fail "mode $dst"
+	fi
+	if [ -f "$dst" ] && [ "$same_owner" = 1 ] && cmp -s "$tmp" "$dst" && [ "$dst_mode" = "$perm" ]; then
+		rm -f "$tmp"
+	else
+		mv -f "$tmp" "$dst" || fail "install $dst"
+		n=$((n+1))
+	fi
+	tmp=
+}
+
+for src in "$stock"/dot.*; do
+	[ -f "$src" ] || continue
+	case "$src" in
+	*.pre-*) continue ;;
+	*/dot.profile|*/dot.login) action=quiet ;;
+	*) action=copy ;;
+	esac
+	write_file "$src" "$local_skel/${src##*/}" "$action"
+done
+for home do
+	for file in "$home/.profile" "$home/.login"; do
+		[ -f "$file" ] || continue
+		write_file "$file" "$file" quiet
+	done
+done
+write_file "$base/etc/pw.conf" "$base/etc/pw.conf" skeleton "skeleton = \"$skel\""
+write_file "$base/etc/adduser.conf" "$base/etc/adduser.conf" udotdir "udotdir=$skel"
+echo "QUIET-LOGIN OK $n"

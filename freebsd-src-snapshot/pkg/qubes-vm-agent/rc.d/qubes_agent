@@ -1,0 +1,194 @@
+#!/bin/sh
+# PROVIDE: qubes_agent
+# REQUIRE: netif
+# BEFORE: NETWORKING routing
+# KEYWORD: shutdown
+# Qubes VM side: qubesdb-daemon, hostname and network from qubesdb, the netvm side when this
+# qube provides network, then qrexec-agent. Never blocks the boot: every qubesdb read has a time limit.
+# Version 6 (code review 2026-11-20, findings 7 and 8; replaces version 5, withdrawn):
+# - qubesdb-daemon is started as upstream starts it without systemd: it forks itself once it is ready, so it
+#   is not put under daemon(8) (a restarting supervisor started a second copy, 2026-11-20).
+# - qrexec-agent is not restarted when it exits: dom0's side of qrexec does not reconnect, only a restart of
+#   the qube brings it back. It runs under daemon(8) only to log its output and write a pidfile.
+# Version 7 (2026-11-22): both daemons are supervised.
+# - qrexec-agent runs under daemon(8) -r: restarted 2 s after it exits. dom0's qrexec-daemon waits for the
+#   agent and takes it back (verified for FreeBSD and Linux), so version 6's reason no longer holds.
+# - qubesdb-daemon: a check every 5 s (a shell loop under daemon(8)) starts it again when no copy
+#   runs; it is not put under daemon -r itself, because it forks once it is ready (version 6's finding).
+# - xl devd and qubes-firewall-pf (netvm only, started by qubes-netvm-setup) stay in the foreground and are
+#   restarted 5 s after they exit; their pidfiles are in /var/run/qubes.
+# Version 7.1 (2026-11-23):
+# - qubesdb-daemon is found by name and uid 0 only (pgrep -U 0), so a user's process with that name can't
+#   stop the restart;
+# - back-off: after 3 quick restarts a daemon is tried every 10-15 s, after 6 every 60 s (no log flood);
+# - qrexec-agent's supervisor is a shell loop under daemon(8) (daemon -r restarts at a fixed delay).
+# Version 8 (strict non-root model, 2026-11-25):
+# - /var/run/qubes is root:wheel 0755 and /dev/xen/* root:wheel 0600, set at every start, so no user can bind
+#   a qrexec or qubesdb socket and no user opens a Xen device (incoming user calls need neither: the agent keeps
+#   the vchan in a root child and only switches user for the service; qubes-core-qrexec 662cbf0);
+# - no fork server: any qrexec-fork-server is stopped and its sockets removed (incoming calls as a user then go
+#   through the agent's own user switch, patch 0008's path on the BSDs);
+# - outgoing calls as a user only through doas(1) lines with fixed arguments (doas.conf.qubes,
+#   qubes-user-call); on a netvm (qubesdb /qubes-netvm-gateway present) such lines are a fault: status says so
+#   and returns 1.
+# Version 8.1 (2026-11-27):
+# - the netvm check fails closed: if qubesdb doesn't answer (/name unreadable), status says the role can't be
+#   told and returns 1, instead of taking a timeout for "not a netvm";
+# - the device check looks at character devices only (a subdirectory under /dev/xen is not a fault).
+# Version 8.2 (2026-11-27):
+# - /dev/xen is kept root-only by a devfs ruleset (qubes_xen, number 47, in /etc/devfs.rules, set as
+#   devfs_system_ruleset), so a node created after boot is root-only too; the chmod at start stays as a second line;
+# - root's password is locked (pw usermod root -w no: Qubes reaches root from dom0, no password needed);
+#   status reports a missing ruleset or an unlocked root password and returns 1.
+# Version 8.3 (2026-12-11; hardens user-call isolation):
+# Ensures user calls never reach a fork server.
+# - qrexec-agent is started with --no-fork-server: it never connects to /var/run/qubes/qrexec-server.<user>.sock,
+#   so even a fork server started as root by anything else can't serve a user's call; the agent's own user switch
+#   (PAM session, initgroups, setuid) is the only path;
+# - model A now also removes the fork server's real sockets, qrexec-server.*.sock (8.0-8.2 removed
+#   qrexec-fork-server*.sock, a name the fork server never uses);
+# - start refuses (exit 1, nothing started) and logs at daemon.crit if a qrexec-fork-server still runs or a
+#   qrexec-server.*.sock is still there 5 s after model A's cleanup; status reports both.
+. /etc/rc.subr
+
+name="qubes_agent"
+desc="Qubes OS agent: qubesdb, network from qubesdb, qrexec"
+rcvar="${name}_enable"
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+status_cmd="${name}_status"
+extra_commands="status"
+
+P=/opt/qubes
+R=/var/run/qubes
+
+qubes_agent_start()
+{
+	local i n
+	export XENSTORED_PATH=/dev/xen/xenstore
+	mkdir -p $R /var/log/qubes
+	qubes_agent_modelA
+	qubes_agent_no_fork_server || return 1
+	pkill -U 0 -x qubesdb-daemon
+	# returns once the database is ready; logs to /var/log/qubes/qubesdb.dom0.log
+	$P/bin/qubesdb-daemon 0
+	i=0
+	while [ $i -lt 10 ] && ! timeout 2 $P/bin/qubesdb-read /name >/dev/null 2>&1; do
+		sleep 1
+		i=$((i + 1))
+	done
+	n=$(timeout 2 $P/bin/qubesdb-read /name 2>/dev/null) && hostname "$n"
+	$P/bin/qubes-setup-network
+	$P/bin/qubes-netvm-setup
+	# qrexec-agent: started again 2 s after it exits; 10 s after 3 quick exits (under 60 s each), 60 s after 6
+	/usr/sbin/daemon -f -P $R/qrexec-agent.sup.pid -o /var/log/qubes/qrexec-agent.log \
+	    /bin/sh -c 'n=0; while :; do t=$(date +%s); '$P'/bin/qrexec-agent --no-fork-server & a=$!; echo $a > '$R'/qrexec-agent.pid; \
+	    wait $a; e=$?; if [ $(($(date +%s) - t)) -lt 60 ]; then n=$((n + 1)); else n=0; fi; \
+	    if [ $n -ge 6 ]; then d=60; elif [ $n -ge 3 ]; then d=10; else d=2; fi; \
+	    echo "$(date): qrexec-agent exited ($e), starting it again in $d s"; sleep $d; done'
+	# qubesdb-daemon forks once it is ready, so a check loop: every 5 s; 15 s after 3 restarts in a row, 60 s after 6
+	/usr/sbin/daemon -f -P $R/qubesdb-sup.pid -o /var/log/qubes/qubesdb-sup.log \
+	    /bin/sh -c 'n=0; d=5; while sleep $d; do if pgrep -U 0 -x qubesdb-daemon >/dev/null; then n=0; d=5; continue; fi; \
+	    n=$((n + 1)); if [ $n -ge 6 ]; then d=60; elif [ $n -ge 3 ]; then d=15; else d=5; fi; \
+	    echo "$(date): qubesdb-daemon gone, starting it (restart $n in a row, next check in $d s)"; '$P'/bin/qubesdb-daemon 0; done'
+	echo "${name}: name ${n:-unknown}; qrexec-agent started"
+}
+
+# Strict non-root model: root-only runtime dir and devices, no fork server (called at start and by status)
+qubes_agent_modelA()
+{
+	chown root:wheel $R && chmod 0755 $R
+	for d in /dev/xen/*; do
+		[ -c "$d" ] && chown root:wheel "$d" && chmod 0600 "$d"
+	done
+	pkill -U 0 -x qrexec-fork-server
+	pkill -x qrexec-fork-server
+	rm -f $R/qrexec-fork-server*.sock $R/qrexec-server.*.sock
+	return 0
+}
+
+# Version 8.3: refuse to start while a fork server runs or its socket exists (checked for 5 s after the cleanup)
+qubes_agent_no_fork_server()
+{
+	local i f
+	i=0
+	while [ $i -lt 5 ]; do
+		f=$(pgrep -U 0 -x qrexec-fork-server | tr '\n' ' '; ls $R/qrexec-server.*.sock 2>/dev/null | tr '\n' ' ')
+		[ -z "$f" ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	logger -s -p daemon.crit -t ${name} "REFUSED to start: a qrexec fork server or its socket is still there ($f); model A runs user calls only through qrexec-agent's own user switch"
+	return 1
+}
+
+qubes_agent_stop()
+{
+	local d
+	for d in qubesdb-sup qrexec-agent.sup; do
+		[ -f $R/$d.pid ] && pkill -F $R/$d.pid
+		rm -f $R/$d.pid
+	done
+	for d in qubes-firewall xl-devd qrexec-agent; do
+		[ -f $R/$d.pid ] && pkill -F $R/$d.pid
+		rm -f $R/$d.pid
+	done
+	pkill -U 0 -x qubesdb-daemon
+	return 0
+}
+
+qubes_agent_status()
+{
+	local d n rc
+	rc=0
+	n=$(pgrep -U 0 -x qubesdb-daemon | wc -l | tr -d ' ')
+	case $n in
+	1)	echo "qubesdb-daemon is running" ;;
+	0)	echo "qubesdb-daemon is not running"; rc=1 ;;
+	*)	echo "qubesdb-daemon is running $n times (should be once)"; rc=1 ;;
+	esac
+	if [ "$(stat -f '%Su:%Sg %Lp' $R)" = "root:wheel 755" ]; then
+		echo "$R is root:wheel 0755"
+	else
+		echo "$R is $(stat -f '%Su:%Sg %Lp' $R) (model A wants root:wheel 0755)"; rc=1
+	fi
+	for d in /dev/xen/*; do
+		[ -c "$d" ] || continue
+		[ "$(stat -f '%Su %Lp' "$d")" = "root 600" ] || { echo "$d is $(stat -f '%Su:%Sg %Lp' "$d") (model A wants root 0600)"; rc=1; }
+	done
+	pgrep -U 0 -x qrexec-fork-server >/dev/null && { echo "a qrexec-fork-server runs (model A: none)"; rc=1; }
+	ls $R/qrexec-server.*.sock >/dev/null 2>&1 && { echo "a fork server socket exists: $(ls $R/qrexec-server.*.sock | tr '\n' ' ')(model A: none)"; rc=1; }
+	if [ -f $R/qrexec-agent.pid ] && ! ps -o command= -p $(cat $R/qrexec-agent.pid) 2>/dev/null | grep -q -- '--no-fork-server'; then
+		echo "qrexec-agent runs without --no-fork-server (model A wants it)"; rc=1
+	fi
+	if [ "$(sysrc -n devfs_system_ruleset 2>/dev/null)" = qubes_xen ] && devfs rule -s 47 show 2>/dev/null | grep -q 'xen/'; then
+		echo "devfs ruleset qubes_xen (47) is in force for /dev"
+	else
+		echo "devfs ruleset qubes_xen is not in force (model A wants it)"; rc=1
+	fi
+	case "$(pw usershow root | cut -d: -f2)" in
+	'*'|'*LOCKED*'*) echo "root password is locked" ;;
+	*) echo "root password is not locked (model A wants it locked)"; rc=1 ;;
+	esac
+	if ! timeout 3 $P/bin/qubesdb-read /name >/dev/null 2>&1; then
+		echo "qubesdb is not answering: can't tell whether this qube provides network"; rc=1
+	elif timeout 3 $P/bin/qubesdb-read /qubes-netvm-gateway >/dev/null 2>&1 && \
+	    grep -q qrexec-client-vm /usr/local/etc/doas.conf 2>/dev/null; then
+		echo "this qube provides network and doas.conf names qrexec-client-vm (model A: never on a netvm)"; rc=1
+	fi
+	for d in qrexec-agent xl-devd qubes-firewall; do
+		if [ -f $R/$d.pid ] && pgrep -F $R/$d.pid >/dev/null 2>&1; then
+			echo "$d is running"
+		elif [ $d = qrexec-agent ]; then
+			echo "$d is not running"
+			rc=1
+		else
+			echo "$d is not running (netvm only)"
+		fi
+	done
+	return $rc
+}
+
+load_rc_config $name
+: ${qubes_agent_enable:="NO"}
+run_rc_command "$1"

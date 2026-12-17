@@ -1,0 +1,183 @@
+diff --git a/sys/dev/xen/netback/netback.c b/sys/dev/xen/netback/netback.c
+index 1d07959..773dd4f 100644
+--- a/sys/dev/xen/netback/netback.c
++++ b/sys/dev/xen/netback/netback.c
+@@ -91,6 +91,20 @@
+  */
+ static MALLOC_DEFINE(M_XENNETBACK, "xnb", "Xen Net Back Driver Data");
+ 
++static SYSCTL_NODE(_hw, OID_AUTO, xnb, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
++    "Xen Net Back driver parameters");
++
++/*
++ * Wait for the toolstack's hotplug script to report "connected" in
++ * hotplug-status before connecting to the front end, as Linux's netback
++ * does.  Off by default: FreeBSD's vif-bridge script does not yet write
++ * hotplug-status, so with it enabled the backend would never connect.
++ */
++static bool xnb_hotplug_wait = false;
++SYSCTL_BOOL(_hw_xnb, OID_AUTO, hotplug_wait, CTLFLAG_RDTUN,
++    &xnb_hotplug_wait, 0,
++    "Wait for the hotplug script before connecting to the front end");
++
+ #define	XNB_SG	1	/* netback driver supports feature-sg */
+ #define	XNB_GSO_TCPV4 0	/* netback driver supports feature-gso-tcpv4 */
+ #define	XNB_RX_COPY 1	/* netback driver supports feature-rx-copy */
+@@ -503,6 +517,12 @@ struct xnb_softc {
+ 
+ 	/** Name of the interface */
+ 	char			 if_name[IFNAMSIZ];
++
++	/** Watch on hotplug-status, set while waiting for the script. */
++	struct xs_watch		hotplug_watch;
++
++	/** The hotplug script has run, or we are not waiting for it. */
++	bool			hotplug_done;
+ };
+ 
+ /*---------------------------- Debugging functions ---------------------------*/
+@@ -994,7 +1014,8 @@ xnb_connect(struct xnb_softc *xnb)
+ {
+ 	int	error;
+ 
+-	if (xenbus_get_state(xnb->dev) == XenbusStateConnected)
++	if (!xnb->hotplug_done ||
++	    xenbus_get_state(xnb->dev) == XenbusStateConnected)
+ 		return;
+ 
+ 	if (xnb_collect_xenstore_info(xnb) != 0)
+@@ -1054,6 +1075,13 @@ xnb_shutdown(struct xnb_softc *xnb)
+ 	xnb->flags |= XNBF_IN_SHUTDOWN;
+ 
+ 	mtx_unlock(&xnb->sc_lock);
++
++	if (xnb->hotplug_watch.node != NULL) {
++		xs_unregister_watch(&xnb->hotplug_watch);
++		free(xnb->hotplug_watch.node, M_XENNETBACK);
++		xnb->hotplug_watch.node = NULL;
++	}
++
+ 	/* Free the network interface */
+ 	xnb->carrier = 0;
+ 	if (xnb->xnb_ifp != NULL) {
+@@ -1242,6 +1270,53 @@ create_netdev(device_t dev)
+ 	return err;
+ }
+ 
++/**
++ * XenStore watch callback for our hotplug-status node.
++ *
++ * The toolstack's hotplug script writes "connected" there once it has set
++ * up the backend interface.  Connect to the front end only after that.
++ *
++ * The watch stays registered until xnb_shutdown(), which alone unregisters
++ * it and frees its node: xs_unregister_watch() then waits for a callback
++ * still running, so neither the softc nor the node can go away under us.
++ * This callback runs in the xenwatch thread, but device removal can run
++ * xnb_shutdown() from another thread, hence the checks under sc_lock.
++ */
++static void
++xnb_hotplug_cb(struct xs_watch *watch, const char **vec __unused,
++    unsigned int len __unused)
++{
++	device_t dev;
++	struct xnb_softc *xnb;
++	char *status;
++	bool connected;
++
++	dev = (device_t)watch->callback_data;
++	xnb = device_get_softc(dev);
++
++	if (xs_read(XST_NIL, xenbus_get_node(dev), "hotplug-status", NULL,
++	    (void **)&status) != 0)
++		return;
++	connected = strcmp(status, "connected") == 0;
++	free(status, M_XENSTORE);
++	if (!connected)
++		return;
++
++	mtx_lock(&xnb->sc_lock);
++	if (xnb->hotplug_done ||
++	    (xnb->flags & (XNBF_SHUTDOWN | XNBF_IN_SHUTDOWN)) != 0) {
++		mtx_unlock(&xnb->sc_lock);
++		return;
++	}
++	xnb->hotplug_done = true;
++	connected = xenbus_get_otherend_state(dev) == XenbusStateConnected;
++	mtx_unlock(&xnb->sc_lock);
++
++	/* The front end might be waiting for the backend, connect if so. */
++	if (connected)
++		xnb_connect(xnb);
++}
++
+ /**
+  * Attach to a XenBus device that has been claimed by our probe routine.
+  *
+@@ -1253,6 +1328,7 @@ static int
+ xnb_attach(device_t dev)
+ {
+ 	struct xnb_softc *xnb;
++	struct sbuf *watch_path;
+ 	int	error;
+ 	xnb_ring_type_t	i;
+ 
+@@ -1280,13 +1356,17 @@ xnb_attach(device_t dev)
+ 	 */
+ 	xnb_setup_sysctl(xnb);
+ 
+-	/* Update hot-plug status to satisfy xend. */
+-	error = xs_printf(XST_NIL, xenbus_get_node(xnb->dev),
+-			  "hotplug-status", "connected");
+-	if (error != 0) {
+-		xnb_attach_failed(xnb, error, "writing %s/hotplug-status",
+-				  xenbus_get_node(xnb->dev));
+-		return (error);
++	if (!xnb_hotplug_wait) {
++		/* Update hot-plug status to satisfy xend. */
++		error = xs_printf(XST_NIL, xenbus_get_node(xnb->dev),
++				  "hotplug-status", "connected");
++		if (error != 0) {
++			xnb_attach_failed(xnb, error,
++			    "writing %s/hotplug-status",
++			    xenbus_get_node(xnb->dev));
++			return (error);
++		}
++		xnb->hotplug_done = true;
+ 	}
+ 
+ 	if ((error = xnb_publish_backend_info(xnb)) != 0) {
+@@ -1304,6 +1384,33 @@ xnb_attach(device_t dev)
+ 	/* Tell the front end that we are ready to connect. */
+ 	xenbus_set_state(dev, XenbusStateInitWait);
+ 
++	if (xnb->hotplug_done)
++		return (0);
++
++	/*
++	 * The toolstack runs the hotplug script once it sees InitWait, and
++	 * the script writes "connected" to hotplug-status when done.  Wait
++	 * for that before connecting, so that the interface is not live
++	 * before the script has configured it.
++	 */
++	watch_path = xs_join(xenbus_get_node(dev), "hotplug-status");
++	xnb->hotplug_watch.callback_data = (uintptr_t)dev;
++	xnb->hotplug_watch.callback = xnb_hotplug_cb;
++	KASSERT(xnb->hotplug_watch.node == NULL, ("watch node already setup"));
++	xnb->hotplug_watch.node = strdup(sbuf_data(watch_path), M_XENNETBACK);
++	/* Only the value of this single node matters. */
++	xnb->hotplug_watch.max_pending = 1;
++	sbuf_delete(watch_path);
++	error = xs_register_watch(&xnb->hotplug_watch);
++	if (error != 0) {
++		free(xnb->hotplug_watch.node, M_XENNETBACK);
++		xnb->hotplug_watch.node = NULL;
++		xnb_attach_failed(xnb, error,
++		    "creating watch on %s/hotplug-status",
++		    xenbus_get_node(dev));
++		return (error);
++	}
++
+ 	return (0);
+ }
+ 

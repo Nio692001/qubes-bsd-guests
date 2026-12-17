@@ -1,0 +1,76 @@
+#!/bin/sh
+# Preserve caller precedence, omitting empty entries (the current directory).
+_dirs=${PATH:-}:/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/sbin:/usr/sbin:/bin:/usr/bin:
+PATH=
+while [ -n "$_dirs" ]; do
+	_d=${_dirs%%:*}
+	_dirs=${_dirs#*:}
+	[ -n "$_d" ] || continue
+	case ":$PATH:" in *:"$_d":*) ;; *) PATH=${PATH:+$PATH:}$_d ;; esac
+done
+unset _dirs
+unset _d
+export PATH
+
+arg=${1:-}
+case "$arg" in ''|.*|*[!A-Za-z0-9_.+-]*) exit 1 ;; esac
+pwhome=$(getent passwd "$(/usr/bin/id -un)" | awk -F: 'NR==1 {print $6}')
+if [ -n "$pwhome" ] && { [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; }; then
+	HOME=$pwhome
+fi
+[ -n "${HOME:-}" ] || exit 1
+DISPLAY=${DISPLAY:-:0}
+XAUTHORITY=${XAUTHORITY:-$HOME/.Xauthority}
+export HOME DISPLAY XAUTHORITY
+
+id=${arg%.desktop}
+dirs=${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:
+file=
+while [ -n "$dirs" ]; do
+	dir=${dirs%%:*}; dirs=${dirs#*:}
+	case "$dir" in /*) ;; *) continue ;; esac
+	apps=${dir%/}/applications
+	[ -d "$apps" ] || continue
+	if [ -f "$apps/$id.desktop" ] && [ -r "$apps/$id.desktop" ]; then
+		file=$apps/$id.desktop
+		break
+	fi
+	f=$( (cd "$apps" && find . -name '*.desktop' \( -type f -o -type l \)) | while IFS= read -r rel; do
+		r=${rel#./}
+		c=$(printf '%s' "${r%.desktop}" | tr / -)
+		[ "$c" = "$id" ] && [ -r "$apps/$r" ] && { echo "$apps/$r"; break; }
+	done)
+	if [ -n "$f" ]; then
+		file=$f
+		break
+	fi
+done
+[ -n "$file" ] || exit 1
+
+# Ignore desktop actions. No documents are passed to StartApp. Protect
+# literal %% while removing the field codes for optional arguments.
+out=$(awk '
+	{ sub(/\r$/, "") }
+	/^\[/ { main=($0=="[Desktop Entry]"); next }
+	main && /^Terminal *= *true$/ { terminal=1 }
+	main && /^Exec *=/ && !cmd { sub(/^Exec *= */, ""); cmd=$0 }
+	main && /^Path *=/ && !wd { sub(/^Path *= */, ""); wd=$0 }
+	END {
+		gsub(/%%/, "\034", cmd)
+		gsub(/%[fFuUdDnNickvm]/, "", cmd)
+		gsub(/\034/, "%", cmd)
+		sub(/^[ \t]+/, "", cmd)
+		if (cmd=="") exit 1
+		if (wd ~ /[\n\r]/) exit 1
+		printf "%d\t%s\n%s\n", terminal+0, wd, cmd
+	}' "$file") || exit 1
+meta=${out%%
+*}
+EXEC=${out#*
+}
+TERM_=${meta%%	*}
+WD=${meta#*	}
+[ -n "$EXEC" ] || exit 1
+[ -z "$WD" ] || cd "$WD" 2>/dev/null || exit 1
+if [ "$TERM_" = 1 ]; then EXEC="xterm -e $EXEC"; fi
+nohup /bin/sh -c "exec $EXEC" </dev/null >/dev/null 2>&1 &

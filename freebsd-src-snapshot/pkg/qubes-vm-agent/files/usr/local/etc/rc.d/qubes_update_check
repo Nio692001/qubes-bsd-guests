@@ -1,0 +1,33 @@
+#!/bin/sh
+# PROVIDE: qubes_update_check
+# REQUIRE: qubes_agent LOGIN
+# KEYWORD: nojail shutdown
+# Periodic update check (2026-12-11), as upstream's qubes-update-check.timer (OnBootSec=5min,
+# OnUnitActiveSec=2d): when the Qubes service qubes-update-check is on for this qube (qubesdb
+# /qubes-service/qubes-update-check = 1; dom0 turns it on by default), 5 min after boot and then every 2 days
+# upgrades-status-notify tells dom0 whether updates are pending (qubes.NotifyUpdates).
+. /etc/rc.subr
+name=qubes_update_check
+rcvar=qubes_update_check_enable
+pidfile=/var/run/qubes/qubes-update-check.pid
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+qubes_update_check_start()
+{
+	[ "$(timeout 3 /opt/qubes/bin/qubesdb-read /qubes-service/qubes-update-check 2>/dev/null)" = 1 ] || {
+		echo "qubes_update_check: Qubes service qubes-update-check is off"; return 0; }
+	mkdir -p /var/run/qubes
+	/usr/sbin/daemon -f -P $pidfile -o /var/log/qubes/qubes-update-check.log /bin/sh -c \
+	    'sleep ${qubes_update_check_delay:-300}; while :; do /opt/qubes/libexec/upgrades-status-notify started-by-init; sleep ${qubes_update_check_interval:-172800}; done'
+	echo "qubes_update_check: started"
+}
+qubes_update_check_stop()
+{
+	[ -f $pidfile ] && pkill -F $pidfile
+	rm -f $pidfile
+	return 0
+}
+load_rc_config $name
+: ${qubes_update_check_enable:=YES}	# on by default (gated on qubesdb); an rc.conf NO still wins
+export qubes_update_check_delay qubes_update_check_interval
+run_rc_command "$1"

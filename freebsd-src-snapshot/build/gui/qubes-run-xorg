@@ -1,0 +1,138 @@
+#!/bin/sh
+# qubes-run-xorg -- BSD first pass of the Qubes GUI agent (FreeBSD and OpenBSD).
+# qubes-gui (root) runs this and watches its pid as the X server's.  It fills
+# the Xorg template from qubesdb as the Linux qubes-run-xorg does, starts the
+# default user's session (no window of its own) with su -l once :0 answers, and then
+# becomes Xorg (as root: no PAM, systemd or Xorg wrapper on these guests).
+PATH=/opt/qubes/bin:/usr/local/bin:/usr/local/sbin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
+export PATH
+OS=$(uname -s)
+case "$OS" in
+FreeBSD) ETC=/usr/local/etc/X11; FONTS=/usr/local/share/fonts ;;
+*)       ETC=/etc/X11; FONTS=/usr/X11R6/lib/X11/fonts ;;
+esac
+# Core fonts from the installed misc/75dpi/100dpi dirs (xterm's default
+# font was not found on FreeBSD); fonts.dir made where a package left none
+FP=
+for d in misc 75dpi 100dpi; do
+	[ -d "$FONTS/$d" ] || continue
+	[ -f "$FONTS/$d/fonts.dir" ] || mkfontdir "$FONTS/$d" 2>/dev/null
+	FP="${FP:+$FP,}$FONTS/$d/"
+done
+[ -n "$FP" ] || FP=built-ins
+SHARE=/usr/local/share/qubes-gui
+[ -n "$W" ] || W=1920
+[ -n "$H" ] || H=1080
+[ -n "$MEM" ] || MEM=$(( W * H * 4 / 1024 ))
+[ -n "$DEPTH" ] || DEPTH=24
+DUMMY_MAX_CLOCK=300
+PREFERRED_HSYNC=50
+RES="$W"x"$H"
+HTOTAL=$((W+3)); VTOTAL=$((H+3))
+CLOCK=$((PREFERRED_HSYNC*HTOTAL/1000))
+[ $CLOCK -gt $DUMMY_MAX_CLOCK ] && CLOCK=$DUMMY_MAX_CLOCK
+MODELINE="$CLOCK $W $((W+1)) $((W+2)) $HTOTAL $H $((H+1)) $((H+2)) $VTOTAL"
+HSYNC_START=$((CLOCK*1000/HTOTAL)); HSYNC_END=$((HSYNC_START+1))
+VREFR_START=$((CLOCK*1000000/HTOTAL/VTOTAL)); VREFR_END=$((VREFR_START+1))
+MEM_MIN="$(qubesdb-read /qubes-gui-videoram-min 2>/dev/null)"
+MEM_OVERHEAD="$(qubesdb-read /qubes-gui-videoram-overhead 2>/dev/null)"
+: "${MEM_MIN:=0}"
+: "${MEM_OVERHEAD:=$((1920 * 1080 * 4 / 1024))}"
+MEM=$((MEM + MEM_OVERHEAD))
+[ $MEM -lt $MEM_MIN ] && MEM=$MEM_MIN
+mkdir -p "$ETC"
+sed -e s/%MEM%/$MEM/ -e s/%DEPTH%/"$DEPTH"/ -e s/%MODELINE%/"$MODELINE"/ \
+    -e s/%HSYNC_START%/"$HSYNC_START"/ -e s/%HSYNC_END%/"$HSYNC_END"/ \
+    -e s/%VREFR_START%/"$VREFR_START"/ -e s/%VREFR_END%/"$VREFR_END"/ \
+    -e s/%RES%/"QB$RES"/ -e s/%GUI_DOMID%/"$GUI_DOMID"/ -e "s|%FONTPATH%|$FP|" \
+    < "$SHARE/xorg-qubes.conf.template" > "$ETC/xorg-qubes.conf"
+# The session never runs as root: qubesdb /default-user, else "user"
+DEFAULT_USER="$(qubesdb-read /default-user 2>/dev/null)"
+case "$DEFAULT_USER" in ""|root|toor) DEFAULT_USER=user ;; esac
+id "$DEFAULT_USER" >/dev/null 2>&1 || DEFAULT_USER=
+# the qubes input driver inside Xorg connects to this socket: Xorg runs as root
+# on FreeBSD; OpenBSD's Xorg drops to _x11 (privsep) before drivers load
+chown "${DEFAULT_USER:-root}" /var/run/xf86-qubes-socket 2>/dev/null
+[ "$OS" = OpenBSD ] && chgrp _x11 /var/run/xf86-qubes-socket 2>/dev/null
+chmod 770 /var/run/xf86-qubes-socket 2>/dev/null
+# The session: wait for :0, then as the user ~/.xsession if it exists, else a
+# windowless placeholder (no xterm at start; apps come from the menu or qvm-run,
+# as in a Linux app qube). No qrexec-fork-server: on these guests /dev/xen/* is root-only,
+# so a fork server run as the user cannot open the vchan, and the agent would
+# hand every user call to it (they timed out). Instead, once
+# the session program has run for a second, root writes the marker
+# /var/run/qubes/gui-session-up.<user> that qubes.WaitForSession waits for, and
+# the root window gets _QUBES_SESSION_UP = 1 (if xprop is there).
+mkdir -p /var/run/qubes /var/log/qubes
+MARK=/var/run/qubes/gui-session-up.${DEFAULT_USER:-none}
+rm -f /var/run/qubes/gui-session-up.*
+SL=/var/log/qubes/gui-session.log
+# the session program, run by su -l as a command so the user's shell does not matter
+SS=/var/run/qubes/gui-session.sh
+cat > "$SS" <<'EOS'
+#!/bin/sh
+DISPLAY=:0; XAUTHORITY="$HOME/.Xauthority"; export DISPLAY XAUTHORITY
+# Use a UTF-8 locale when the login gives none (OpenBSD's default class sets no LANG, so
+# apps ran in US-ASCII: non-ASCII titles and pastes were mangled); Linux has locale.conf
+[ -n "${LC_ALL:-}${LC_CTYPE:-}${LANG:-}" ] || { LANG=C.UTF-8; export LANG; }
+( sleep 1; command -v xprop >/dev/null 2>&1 && xprop -root -f _QUBES_SESSION_UP 32c -set _QUBES_SESSION_UP 1 ) &
+# Keyboard layout from dom0 (qubesdb /keyboard-layout), as upstream's qubes-keymap autostart
+for k in /opt/qubes/libexec/qubes-keymap /usr/local/libexec/qubes/qubes-keymap; do [ -x "$k" ] && { "$k" </dev/null >/dev/null 2>&1 & break; }; done
+# Window icons to dom0 (qubes.WindowIconUpdater), as upstream's qubes-icon-sender autostart
+for k in /opt/qubes/libexec/qubes-icon-sender-run /usr/local/libexec/qubes/qubes-icon-sender-run; do [ -x "$k" ] && { "$k" </dev/null >/dev/null 2>&1 & break; }; done
+if [ -x "$HOME/.xsession" ]; then exec "$HOME/.xsession"; fi
+# No window at start. The placeholder keeps the session (and the marker) alive; if it is killed
+# the loop below restarts it like any ended session.
+exec sleep 2147483647
+EOS
+chmod 755 "$SS"
+# Start the session only when :0 answers (previously it started
+# after 20 s even with no X server, which made qubes.WaitForSession pass with no
+# GUI), and log why when it doesn't. The marker needs X up and the session alive.
+(
+	exec 9>&-	# not the gntdev fd (OpenBSD)
+	if [ -z "$DEFAULT_USER" ]; then
+		echo "$(date) qubes-run-xorg: no session user (default-user missing, no account \"user\"); no session" >> "$SL"
+		exit 1
+	fi
+	i=0
+	while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done
+	if [ ! -S /tmp/.X11-unix/X0 ]; then
+		echo "$(date) qubes-run-xorg: no X socket /tmp/.X11-unix/X0 after 30 s; no session (see /var/log/Xorg.qubes.log, /var/log/qubes/xorg-start.log)" >> "$SL"
+		exit 1
+	fi
+	# The session is restarted when it ends, at most 5 starts in all, with
+	# a growing pause; each start may log at most 1000 lines (head closes the
+	# pipe, so a session that floods its output dies and counts as one start).
+	# A failing xterm wrote ~790,000 lines in seconds in a test chroot.
+	n=0
+	while [ $n -lt 5 ] && [ -S /tmp/.X11-unix/X0 ]; do
+		n=$((n + 1))
+		echo "$(date) qubes-run-xorg: session as $DEFAULT_USER (start $n of 5)" >> "$SL"
+		su -l "$DEFAULT_USER" -c "$SS" 2>&1 < /dev/null | head -n 1000 >> "$SL" &
+		sp=$!
+		sleep 1
+		if kill -0 $sp 2>/dev/null && [ -S /tmp/.X11-unix/X0 ]; then : > "$MARK"; fi
+		wait $sp
+		rm -f "$MARK"
+		sleep $((n * 2))
+	done
+	echo "$(date) qubes-run-xorg: session started $n times; not restarting it again" >> "$SL"
+) < /dev/null &
+XFLAGS="-nolisten tcp -noreset -novtswitch"
+if [ "$OS" = OpenBSD ]; then
+	# OpenBSD:
+	# - "-sharevt is not supported with wscons": no -sharevts
+	# - a PVH guest has no wsdisplay, and xf86OpenConsole then stops with "No
+	#   console driver found"; conshim.so (LD_PRELOAD) answers its /dev/ttyC*
+	#   open and ioctls with /dev/null and success. Used only when ttyC0 can't be opened.
+	# - Xorg drops root (privsep, _x11) before drivers load, and xendev opens are
+	#   root-only: open gntdev here as root and pass the fd (dummyqbs's gntshr
+	#   takes QUBES_XENGNT_FD). Xorg as _x11 can then share pages through it.
+	( : < /dev/ttyC0 ) 2>/dev/null || { LD_PRELOAD=/usr/local/lib/qubes-gui/conshim.so; export LD_PRELOAD; }
+	exec 9<>/dev/xen/gntdev && QUBES_XENGNT_FD=9 && export QUBES_XENGNT_FD
+else
+	XFLAGS="$XFLAGS -sharevts"
+fi
+# Xorg's own stderr (e.g. a fatal error before its log file is open) goes here
+exec Xorg :0 $XFLAGS -config xorg-qubes.conf -logfile /var/log/Xorg.qubes.log 2>> /var/log/qubes/xorg-start.log

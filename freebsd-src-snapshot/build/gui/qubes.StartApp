@@ -1,0 +1,22 @@
+#!/bin/sh
+# Preserve caller precedence, omitting empty entries (the current directory).
+_dirs=${PATH:-}:/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/sbin:/usr/sbin:/bin:/usr/bin:
+PATH=
+while [ -n "$_dirs" ]; do
+	_d=${_dirs%%:*}
+	_dirs=${_dirs#*:}
+	[ -n "$_d" ] || continue
+	case ":$PATH:" in *:"$_d":*) ;; *) PATH=${PATH:+$PATH:}$_d ;; esac
+done
+unset _dirs
+unset _d
+export PATH
+
+QUBES_VMSHELL_USER=$(/usr/bin/id -un) || exit 1
+export QUBES_VMSHELL_USER
+if [ -r /opt/qubes/libexec/qubes-vmshell-hook ]; then
+	. /opt/qubes/libexec/qubes-vmshell-hook
+fi
+arg=${1:-${QREXEC_SERVICE_ARGUMENT:-}}
+case "$arg" in ''|.*|*[!A-Za-z0-9_.+-]*) exit 1 ;; esac
+exec qubes-desktop-run "$arg"

@@ -1,0 +1,10 @@
+kind: git (signed tags), the Qubes agent sources build/build-agents-from-source.sh fetches
+qubes-core-vchan-xen   https://github.com/QubesOS/qubes-core-vchan-xen   462339ee7b81cab34255c3ea73f4de16c45c9892  tag mm_462339ee  (unpatched)
+qubes-core-qubesdb     https://github.com/QubesOS/qubes-core-qubesdb     54ce9b261b96270d4b68970deff36c32b77d72c4  tag mm_54ce9b26  + series/qubes-agents/qubes-core-qubesdb 0001-0002
+qubes-core-qrexec      https://github.com/QubesOS/qubes-core-qrexec      662cbf08f7433633470d34b5cd05676b035c609f  tag mm_662cbf08  + series/qubes-agents/qubes-core-qrexec 0001-0007
+qubes-core-agent-linux https://github.com/QubesOS/qubes-core-agent-linux e1cf5585 (short hash on record, release4.3)    qubesagent/firewall.py only, sha256 1c7f00bc60cbb5b6d240e46fa70815665607ccc0cb4e8f8f96eb90005c75396d (pins/qubes-core-agent-linux.pin)
+xen                    https://downloads.xenproject.org/release/xen/4.21.0/xen-4.21.0.tar.gz  sha256 6b92967972576c87e210e4a3b9d6f3cf0080739971efcf3c114fe07a2681fe92 (pins/xen.pin) -> pkg/qubes-vm-agent/xenvchan/build-xenvchan.sh
+verified: recorded commits and tags (qrexec and qubesdb tags verified with git verify-tag on 2026-11-21;
+  the vchan-xen tag was not independently re-verified). During future builds, build/build-agents-from-source.sh
+  checks each checkout's commit id and, when VERIFY_TAGS=1 is set, runs git verify-tag using a GNUPGHOME
+  holding the Qubes Master Signing Key / qubes-secpack chain.

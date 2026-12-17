@@ -1,0 +1,44 @@
+#!/bin/sh
+# upgrades-installed-check for BSD qubes (2026-12-11); same contract as upstream v4.3.48
+# package-managers/upgrades-installed-check:
+#   prints 'true' if all upgrades are installed, 'false' if some are pending, nothing if it can't tell;
+#   'skip-refresh' as $1 skips the catalogue refresh; exit code is the package tool's.
+# FreeBSD (pkg, including the base system on pkgbase) and OPNsense (its packages through pkg; OPNsense's base
+# and kernel sets are not checked here, CLAIMED gap).
+# 0.1.4.9 : one lock for the update run and the update check (both lock and unlock our packages around
+# their general pass, so a check during a run could unlock what the run locked): taken here with lockf(1) on
+# /var/run/qubes/qubes-update.lock; a nested call (the run's own upgrades-status-notify) already holds it
+if [ -z "${QUBES_UPDATE_LOCK:-}" ]; then
+	mkdir -p /var/run/qubes
+	QUBES_UPDATE_LOCK=1 lockf -k -t 120 /var/run/qubes/qubes-update.lock "$0" "$@"; r=$?
+	[ $r = 75 ] && { echo "upgrades-installed-check: another update run or check holds /var/run/qubes/qubes-update.lock (waited 120 s)" >&2; exit 75; }
+	exit $r
+fi
+. /opt/qubes/libexec/qubes-update-env
+if [ "${1:-}" != skip-refresh ]; then
+	u=$(pkg update 2>&1); urc=$?; echo "$u" >&2
+	[ $urc = 0 ] || exit $urc
+	# L3: pkg 2.x exits 0 on a bad signature; that is not "up to date"
+	echo "$u" | grep -qE 'signature verification failure|Invalid signature' && exit 1
+fi
+# 0.1.4.5: our packages (qubes-vm-*) count only from the 'qubes' repository: the general check runs with them
+# locked when possible (as qubes-update-run's pass), then a check of their own against -r qubes
+ours=$(qubes_ours); locked=
+for p in $ours; do [ "$(pkg query '%k' $p 2>/dev/null)" = 0 ] && pkg lock -y $p >/dev/null 2>&1 && locked="$locked $p"; done
+out=$(LC_ALL=C pkg upgrade -n 2>&1); rc=$?
+for p in $locked; do pkg unlock -y $p >/dev/null 2>&1; done
+if [ -n "$ours" ] && pkg -vv 2>/dev/null | awk '/^[[:space:]]*"?qubes"?[[:space:]]*:[[:space:]]*\{/ { f = 1; next }
+		f && /^[[:space:]]*\}/ { exit } f && tolower($0) ~ /enabled/ { print; exit }' | grep -qiE 'yes|true'; then
+	oq=$(LC_ALL=C pkg upgrade -n -r qubes $ours 2>&1); orc=$?
+	echo "$oq" >&2
+	[ $orc = 0 ] || exit $orc
+	out="$out
+$oq"
+fi
+echo "$out" >&2
+if echo "$out" | grep -Eq 'Number of packages to be (upgraded|installed|reinstalled|removed)|INSTALLED PACKAGES TO BE UPGRADED'; then
+	echo false; exit 0
+elif echo "$out" | grep -q 'Your packages are up to date'; then
+	echo true; exit 0
+fi
+exit $rc

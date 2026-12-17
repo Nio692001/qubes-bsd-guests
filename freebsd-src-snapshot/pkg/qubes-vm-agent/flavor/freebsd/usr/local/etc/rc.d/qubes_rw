@@ -1,0 +1,18 @@
+#!/bin/sh
+# PROVIDE: qubes_rw
+# REQUIRE: mountcritlocal
+# BEFORE: qubes_agent LOGIN
+# KEYWORD: nojail
+# FreeBSD template model (2026-12-10): the private disk on /rw and /home bound from it, before the Qubes agents start.
+. /etc/rc.subr
+name=qubes_rw
+rcvar=qubes_rw_enable
+start_cmd="${name}_start"
+stop_cmd=":"
+qubes_rw_start()
+{
+	/opt/qubes/sbin/qubes-rw-setup >> /var/log/qubes-rw.log 2>&1
+}
+load_rc_config $name
+: ${qubes_rw_enable:=NO}
+run_rc_command "$1"

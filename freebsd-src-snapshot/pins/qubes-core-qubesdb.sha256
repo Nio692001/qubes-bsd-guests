@@ -1,0 +1,2 @@
+45cd9a356ddaf78bdf1b2db9c4a2ca7d1d33ad48443374f1563334983c945299 0001-client-include-string.h.patch
+da3ba89de736bf963dac2ec1df465f1e4842648f586d31f3782474abdc871097 0002-client-compute-the-sockaddr_un-length-portably.patch

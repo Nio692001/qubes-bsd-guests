@@ -1,0 +1,61 @@
+From f3c6d9a3b97a766062f283f77e66b9e854fe557e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Roger=20Pau=20Monn=C3=A9?= <royger@FreeBSD.org>
+Date: Tue, 24 Nov 2026 15:41:57 +0100
+Subject: [PATCH] xen/gntdev: avoid stale gref_previous element if revoking
+ foreign access fails
+
+With the current logic the gref_previous local variable will be stale if
+the grant reference cannot be revoked, as that condition uses a continue
+statement without updating gref_previous.  This causes the wrong element to
+be unlinked and freed from the list.
+
+Adjust the logic to remove the continue statements, as it's easier to keep
+gref_previous updated in a single place.
+
+Overall we might also consider using a plain TAILQ instead of a STAILQ, but
+that's a bigger change.
+
+Fixes: 78eb32933bb3 ("xen: add a grant-table user-space device")
+Reported by: Scott Blomenkamp
+Sponsored by: Advanced Micro Devices, Inc.
+MFC after: 1 week
+---
+ sys/dev/xen/gntdev/gntdev.c | 20 +++++++++++---------
+ 1 file changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/sys/dev/xen/gntdev/gntdev.c b/sys/dev/xen/gntdev/gntdev.c
+index 05af70d8e646..38906a2736d5 100644
+--- a/sys/dev/xen/gntdev/gntdev.c
++++ b/sys/dev/xen/gntdev/gntdev.c
+@@ -269,17 +269,19 @@ gref_list_dtor(struct cleanup_data_struct *cleanup_data)
+ 			if (gref->notify) {
+ 				notify(gref->notify, gref->page);
+ 			}
+-			if (gref->gref_id != GRANT_REF_INVALID) {
+-				if (gnttab_query_foreign_access(gref->gref_id))
+-					continue;
+-				if (gnttab_end_foreign_access_ref(gref->gref_id)
+-				    == 0)
+-					continue;
++			/* Attempt to free the grant reference. */
++			if (gref->gref_id != GRANT_REF_INVALID &&
++			    !gnttab_query_foreign_access(gref->gref_id) &&
++			    gnttab_end_foreign_access_ref(gref->gref_id)) {
+ 				gnttab_free_grant_reference(gref->gref_id);
++				gref->gref_id = GRANT_REF_INVALID;
++			}
++			/* If not granted anymore, attempt to free the page. */
++			if (gref->gref_id == GRANT_REF_INVALID) {
++				vm_page_unwire_noq(gref->page);
++				vm_page_free(gref->page);
++				gref->page = NULL;
+ 			}
+-			vm_page_unwire_noq(gref->page);
+-			vm_page_free(gref->page);
+-			gref->page = NULL;
+ 		}
+ 		if (gref->page == NULL) {
+ 			if (gref_previous == NULL)
+-- 
+2.55.0
+

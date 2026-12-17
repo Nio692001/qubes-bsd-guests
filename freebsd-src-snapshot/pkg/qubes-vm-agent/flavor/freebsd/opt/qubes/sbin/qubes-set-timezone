@@ -1,0 +1,10 @@
+#!/bin/sh
+# qubes-set-timezone for FreeBSD qubes:
+# The qube's zone from dom0 (qubesdb /qubes-timezone), as Linux qubes take it. Refuses a name that isn't a plain zone file.
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+untrusted_tz=$(timeout 3 /opt/qubes/bin/qubesdb-read /qubes-timezone 2>/dev/null) || { logger -t qubes-set-timezone "no /qubes-timezone"; exit 1; }
+case "$untrusted_tz" in ""|*..*|/*|*[!A-Za-z0-9_+/-]*) logger -t qubes-set-timezone "refused zone name"; exit 1;; esac
+[ -f "/usr/share/zoneinfo/$untrusted_tz" ] || { logger -t qubes-set-timezone "no zone file for the name"; exit 1; }
+tz=$untrusted_tz
+[ "$(readlink /etc/localtime)" = "/usr/share/zoneinfo/$tz" ] && exit 0
+ln -sf "/usr/share/zoneinfo/$tz" /etc/localtime && logger -t qubes-set-timezone "zone set to $tz"

@@ -1,0 +1,18 @@
+#!/bin/sh
+# PROVIDE: qubes_readvertise
+# REQUIRE: LOGIN qubes_agent
+# KEYWORD: nojail
+# Once per boot, in the background: qubes-readvertise (qubes.PostInstall: the services and features this qube offers,
+# committed to dom0), so a missed run after an install or upgrade fixes itself (2026-12-12).
+. /etc/rc.subr
+name=qubes_readvertise
+rcvar=qubes_readvertise_enable
+start_cmd="${name}_start"
+stop_cmd=":"
+qubes_readvertise_start()
+{
+	daemon -f /opt/qubes/libexec/qubes-readvertise 180
+}
+load_rc_config $name
+: ${qubes_readvertise_enable:=YES}	# on by default (gated on qubesdb); an rc.conf NO still wins
+run_rc_command "$1"

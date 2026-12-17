@@ -1,0 +1,17 @@
+#!/bin/sh
+# qubes-ipv6-privacy IF (2026-12-13): RFC 8981 temporary IPv6 addresses on a network qube's
+# physical uplink, preferred as the source, as Linux sys-net has them (NetworkManager nm-31-randomize-mac.conf:
+# ipv6.ip6-privacy=2 on every connection = kernel use_tempaddr 2: make temporary addresses and prefer them).
+# FreeBSD: net.inet6.ip6.use_tempaddr=1 + prefer_tempaddr=1 (global sysctls), then a new router solicitation so an
+# address made before the switch gets its temporary partner now, not at the next RA. Called by qubes-uplink for the
+# uplink it picks; NAT66 for clients keeps the stable address (qubes-netvm-setup: a rotating source would break the
+# rules). Last line: "QUBES-IPV6-PRIVACY <if> temporary=<addr|none>".
+IF=${1:?usage: qubes-ipv6-privacy IF}
+sysctl -q net.inet6.ip6.use_tempaddr=1 >/dev/null && sysctl -q net.inet6.ip6.prefer_tempaddr=1 >/dev/null || { echo "QUBES-IPV6-PRIVACY $IF sysctl-failed"; exit 1; }
+rtsol "$IF" >/dev/null 2>&1
+t=; i=0
+while [ $i -lt 20 ]; do
+    t=$(ifconfig "$IF" 2>/dev/null | awk '$1 == "inet6" && / temporary/ && !/deprecated|tentative|detached/ {sub(/%.*/, "", $2); print $2; exit}')
+    [ -n "$t" ] && break; sleep 0.5; i=$((i + 1))
+done
+echo "QUBES-IPV6-PRIVACY $IF temporary=${t:-none}"
