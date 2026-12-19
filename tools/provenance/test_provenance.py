@@ -161,6 +161,55 @@ class RecordCommands(unittest.TestCase):
         self.assertNotIn("ok-cmd", md)
 
 
+class Pending(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "state.sqlite")
+        make_db(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_sessions_are_read_from_commit_trailers(self):
+        log = ("c1\x1f2026-12-18T01:01:00+00:00\x1fAI-Session: T2\n\x1e"
+               "c2\x1f2026-12-18T01:04:00+00:00\x1fAI-Model: none (human)\n\x1e"
+               "c3\x1f2026-12-18T01:06:00+00:00\x1fAI-Session: T2\n\x1e")
+        got = pv.sessions_in_log(log)
+        self.assertEqual(list(got), ["T2"])
+        self.assertEqual([c["sha"] for c in got["T2"]], ["c1", "c3"])
+
+    def test_a_child_session_resolves_to_its_directing_session(self):
+        self.assertEqual(pv.root_of(self.db, "T2"), "T1")
+        self.assertEqual(pv.root_of(self.db, "T1"), "T1")
+        self.assertEqual(pv.thread_for_short(self.db, "T2"), "T2")
+
+    def test_a_mere_mention_of_a_session_is_not_parenthood(self):
+        db = sqlite3.connect(self.db)
+        db.execute("insert into orchestration_v2_projection_turn_items values ('M0','T9','R9',0,'dynamic_tool','z',?)",
+                   (json.dumps({"toolName": "mcp__t3-code__delegate_task",
+                                "input": {"task": "see what T2 did"}, "output": json.dumps({"childThreadId": "T8"})}),))
+        # Put the real parent's delegate call after the mention, as in the live database.
+        row = db.execute("select * from orchestration_v2_projection_turn_items where turn_item_id='I3'").fetchone()
+        db.execute("delete from orchestration_v2_projection_turn_items where turn_item_id='I3'")
+        db.execute("insert into orchestration_v2_projection_turn_items values (?,?,?,?,?,?,?)", row)
+        db.commit()
+        db.close()
+        self.assertEqual(pv.root_of(self.db, "T2"), "T1")
+
+    def test_records_list_every_session_they_cover(self):
+        md = pv.draft_record(pv.export_thread(self.db, "T1"), "h")
+        self.assertIn("Sessions covered: `T1`, `T2`", md)
+        rec = Path(self.tmp.name, "sessions")
+        rec.mkdir()
+        Path(rec, "r.md").write_text(md)
+        self.assertEqual(pv.covered_sessions(rec), {"T1", "T2"})
+
+    def test_export_can_keep_only_runs_in_a_time_window(self):
+        doc = pv.export_thread(self.db, "T1", since="2026-12-18T02:00:00Z")
+        self.assertEqual(doc["threads"][0]["runs"], [])
+        self.assertEqual(len(doc["threads"]), 1)
+
+
 class Hook(unittest.TestCase):
     def test_commit_msg_hook_refuses_undeclared_commit(self):
         with tempfile.TemporaryDirectory() as d:

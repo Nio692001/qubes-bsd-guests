@@ -9,6 +9,7 @@ Subcommands:
   trailers FILE           add AI-Model/AI-Harness/AI-Session trailers (commit-msg hook)
   export THREAD_ID        write the full private session export and print its sha256
   record EXPORT.json      print a draft public session record (markdown)
+  pending --repo R --records DIR   list directing sessions with commits but no record
 
 Private inputs that never enter a repository:
   AI_PROVENANCE_DENYLIST  regex per line of setup-specific names
@@ -198,13 +199,15 @@ KEEP = {"user_message": ("text",), "assistant_message": ("text",), "reasoning": 
 CHILD_RX = re.compile(r'"?childThreadId"?\s*:\s*"([^"]+)"')
 
 
-def _thread(c, tid, seen):
+def _thread(c, tid, seen, since=None, until=None):
     title = c.execute("select title from orchestration_v2_projection_threads where thread_id=?", (tid,)).fetchone()
     t = {"thread_id": tid, "title": title[0] if title else None, "runs": []}
     children = []
     for run_id, ordinal, provider, status, req, done, pj in c.execute(
             "select run_id, ordinal, provider, status, requested_at, completed_at, payload_json "
             "from orchestration_v2_projection_runs where thread_id=? order by ordinal", (tid,)).fetchall():
+        if (since and (req or "") < since) or (until and (req or "") > until):
+            continue
         sel = json.loads(pj).get("modelSelection") or {}
         run = {"ordinal": ordinal, "provider": sel.get("instanceId") or provider, "model": sel.get("model"),
                "options": _options(sel), "status": status, "requested_at": req, "completed_at": done, "items": []}
@@ -224,19 +227,116 @@ def _thread(c, tid, seen):
     return t, children
 
 
-def export_thread(db, thread_id):
+def export_thread(db, thread_id, since=None, until=None):
+    """Export a session and the sessions it started; optionally only runs requested in [since, until]."""
     seen, out, queue = {thread_id}, [], [thread_id]
     with _connect(db) as c:
         while queue:
-            t, kids = _thread(c, queue.pop(0), seen)
+            t, kids = _thread(c, queue.pop(0), seen, since, until)
             out.append(t)
             queue.extend(kids)
-    return {"format": "ai-provenance-export/1", "root_thread": thread_id,
+    return {"format": "ai-provenance-export/1", "root_thread": thread_id, "since": since, "until": until,
             "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "threads": out}
 
 
 def canonical(doc):
     return json.dumps(doc, sort_keys=True, ensure_ascii=False, indent=1).encode()
+
+
+# ---- sessions that still need a record ------------------------------------
+
+LOG_FORMAT = "%H%x1f%cI%x1f%(trailers:key=AI-Session)%x1e"
+
+
+def sessions_in_log(log):
+    """Map AI-Session short id -> commits, from `git log --format=LOG_FORMAT` output."""
+    out = {}
+    for rec in log.split("\x1e"):
+        parts = rec.strip("\n").split("\x1f")
+        if len(parts) < 3:
+            continue
+        m = re.search(r"AI-Session: (\S+)", parts[2])
+        if m:
+            out.setdefault(m.group(1), []).append({"sha": parts[0], "date": parts[1]})
+    return out
+
+
+def thread_for_short(db, short):
+    with _connect(db) as c:
+        for (tid,) in c.execute("select thread_id from orchestration_v2_projection_threads"):
+            if short_id(tid) == short:
+                return tid
+    return None
+
+
+def _parent(c, tid):
+    try:
+        row = c.execute("select thread_id from orchestration_v2_projection_subagents "
+                        "where child_thread_id=? limit 1", (tid,)).fetchone()
+        if row:
+            return row[0]
+    except sqlite3.OperationalError:
+        pass
+    # Only the call that created the session counts: a delegate_task output or a sub-agent item
+    # naming it as childThreadId. A session merely mentioned in a prompt is not a child.
+    for parent, typ, pj in c.execute(
+            "select thread_id, type, payload_json from orchestration_v2_projection_turn_items "
+            "where thread_id<>? and type in ('dynamic_tool','subagent') and instr(payload_json, ?) > 0",
+            (tid, tid)):
+        p = json.loads(pj)
+        if typ == "subagent" and p.get("childThreadId") == tid:
+            return parent
+        if typ == "dynamic_tool" and str(p.get("toolName", "")).endswith("delegate_task"):
+            out = p.get("output")
+            text = out if isinstance(out, str) else json.dumps(out)
+            if tid in CHILD_RX.findall(text.replace('\\"', '"')):
+                return parent
+    return None
+
+
+def root_of(db, thread_id):
+    """The directing session: follow delegated and sub-agent sessions up to the top."""
+    seen = {thread_id}
+    with _connect(db) as c:
+        while True:
+            parent = _parent(c, thread_id)
+            if not parent or parent in seen:
+                return thread_id
+            seen.add(parent)
+            thread_id = parent
+
+
+def covered_sessions(records_dir):
+    ids = set()
+    for f in Path(records_dir).glob("*.md"):
+        for line in f.read_text(errors="replace").splitlines():
+            if line.startswith("Sessions covered:"):
+                ids.update(re.findall(r"`([^`]+)`", line))
+    return ids
+
+
+def pending(db, repos, records_dir, since):
+    covered = covered_sessions(records_dir) if Path(records_dir).is_dir() else set()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", since):
+        since += "T00:00:00"  # git reads a bare date as that day at the current time of day
+    roots = {}
+    for repo in repos:
+        log = subprocess.run(["git", "-C", repo, "log", "--all", f"--since={since}", f"--format={LOG_FORMAT}"],
+                             capture_output=True, text=True, check=True).stdout
+        for short, commits in sessions_in_log(log).items():
+            if short in covered:
+                continue
+            tid = thread_for_short(db, short)
+            root = root_of(db, tid) if tid else None
+            key = short_id(root) if root else short
+            r = roots.setdefault(key, {"root_session": key, "root_thread": root, "sessions": set(), "commits": []})
+            r["sessions"].add(short)
+            r["commits"] += [dict(c, repo=Path(repo).name) for c in commits]
+    out = []
+    for r in roots.values():
+        dates = sorted(c["date"] for c in r["commits"])
+        out.append({**r, "sessions": sorted(r["sessions"]), "first": dates[0], "last": dates[-1]})
+    return sorted(out, key=lambda r: r["first"])
 
 
 # ---- public record draft ----------------------------------------------------------
@@ -263,6 +363,7 @@ def _draft(doc, sha, title):
         lines.append(f"| {prov} | {model} | {opts or '-'} | {', '.join(sorted(where))} |")
     lines += ["", f"Full private export: sha256 `{sha}` (format {doc['format']}, root session "
               f"`{short_id(doc['root_thread'])}`). Available on request.", "",
+              "Sessions covered: " + ", ".join(f"`{short_id(t['thread_id'])}`" for t in doc["threads"]), "",
               "## Prompts and outputs", ""]
     for t in doc["threads"]:
         lines.append(f"### {t['title'] or short_id(t['thread_id'])}")
@@ -335,8 +436,16 @@ def cmd_trailers(a):
     return 0
 
 
+def cmd_pending(a):
+    rows = pending(default_db(), a.repo, a.records, a.since)
+    for r in rows:
+        r["commits"] = len(r["commits"])
+        print(json.dumps(r))
+    return 0
+
+
 def cmd_export(a):
-    doc = export_thread(default_db(), a.thread)
+    doc = export_thread(default_db(), a.thread, since=a.since, until=a.until)
     data = canonical(doc)
     sha = hashlib.sha256(data).hexdigest()
     store = Path(os.environ.get("AI_PROVENANCE_STORE", str(Path.home() / "provenance-private"))) / a.project
@@ -362,7 +471,11 @@ def main(argv=None):
     s.set_defaults(fn=cmd_scan)
     t = sub.add_parser("trailers"); t.add_argument("file"); t.set_defaults(fn=cmd_trailers)
     e = sub.add_parser("export"); e.add_argument("thread"); e.add_argument("--project", default="misc")
+    e.add_argument("--since"); e.add_argument("--until")
     e.set_defaults(fn=cmd_export)
+    pd = sub.add_parser("pending", help="list directing sessions with commits but no record")
+    pd.add_argument("--repo", action="append", required=True); pd.add_argument("--records", required=True)
+    pd.add_argument("--since", default="2026-12-18"); pd.set_defaults(fn=cmd_pending)
     r = sub.add_parser("record"); r.add_argument("export"); r.add_argument("--title", default="Session")
     r.set_defaults(fn=cmd_record)
     a = ap.parse_args(argv)
