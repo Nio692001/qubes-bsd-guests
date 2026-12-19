@@ -1,6 +1,6 @@
 # How the OpenBSD template was built: tools, record and sources
 
-Written 18 December 2026, for OpenBSD Drop 2.2. It covers the OpenBSD work only.
+Written 18 December 2026, for OpenBSD Drop 2.2. It covers the OpenBSD work; FreeBSD and OPNsense have their own account in [freebsd-opnsense.md](freebsd-opnsense.md).
 
 This answers four questions a reviewer asked: which tools, models and settings were used; whether the prompts and AI outputs can be seen; whether the commit history is a full record; and what source material the work relied on.
 
