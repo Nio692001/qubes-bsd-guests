@@ -67,7 +67,23 @@ done
 The FreeBSD build takes the shared display and controller sources from patch
 0004. Its backend uses net80211, wpa_supplicant and dhclient. A masked X11
 dialog handles sign-in on images without ssh-askpass. It supports printable
-ASCII input. Apply patch 0005 to the GUI agent source and rebuild it first. Set `GUI_OUT` to its staging root. Then run the following from the repository root on the FreeBSD builder.
+ASCII input.
+
+Build the FreeBSD GUI agent first. Its recipe is in `freebsd-src-snapshot/build/gui/pkg/`
+(release 1's GUI package was prebuilt outside the tree). `GUISRC` is upstream
+`qubes-gui-agent-linux` with patches 0001 through 0005 applied in order, `GUICOMMON` is
+upstream `qubes-gui-common`, `XROOT` holds the X packages installed with `pkg -r`, and `CAT`
+is a verified FreeBSD:15:amd64 `packagesite.pkg`. The package version is 0.1.0.11 (from
+`build/gui/pkg/VERSION`, or `PKGVER`). The core agent is 0.1.4.17.
+
+```sh
+export GUI_OUT="$(mktemp -d)"
+OUT="$GUI_OUT" sh freebsd-src-snapshot/build/gui/pkg/build-gui-freebsd.sh
+sh freebsd-src-snapshot/build/gui/install-gui-overlays.sh "$GUI_OUT"
+sh freebsd-src-snapshot/build/gui/pkg/build-pkg-freebsd.sh "$GUI_OUT" "$PKGDIR"
+```
+
+Then build the tray overlay from the repository root on the FreeBSD builder.
 
 ```sh
 export OUT="$(mktemp -d)"
@@ -78,7 +94,7 @@ export TRAY_ROOT="$OUT"
 Set `XROOT` when using unpacked X11 dependencies. The template assembler
 installs the overlay when `TRAY_ROOT` is supplied. The GUI agent itself also
 needs patch 0005 applied to its source before packaging for both systems.
-The existing FreeBSD release 1 package predates that change.
+The FreeBSD release 1 package (0.1.0.10) predates that change.
 
 Rebuild the FreeBSD agent package with the updated qubes-uplink and
 qubes-wifi-mac scripts. The tray replaces the temporary scan address with

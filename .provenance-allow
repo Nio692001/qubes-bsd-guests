@@ -2,3 +2,5 @@
 # One regex per line, with a comment saying why.
 # Made-up, locally administered MAC used as test data in freebsd-src-snapshot/build/gui/test-tray-mac.sh (reviewed 2026-12-19).
 ^02:00:00:00:00:01$
+# The project's public no-reply maintainer identity, used in package manifests such as freebsd-src-snapshot/build/gui/pkg/build-pkg-freebsd.sh (reviewed 2026-12-19).
+^qubes-bsd-guests@users\.noreply\.invalid$

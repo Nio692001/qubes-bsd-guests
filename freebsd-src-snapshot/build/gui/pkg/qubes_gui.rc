@@ -1,0 +1,37 @@
+#!/bin/sh
+# PROVIDE: qubes_gui
+# REQUIRE: qubes_agent LOGIN
+# KEYWORD: shutdown
+#
+# qubes_gui -- the Qubes GUI agent (FreeBSD rc.d).
+# Starts /opt/qubes/bin/qubes-gui when qubesdb says /qubes-gui-enabled is
+# True; qubes-gui starts Xorg and the session through qubes-run-xorg.
+# Enable with sysrc qubes_gui_enable=YES.
+. /etc/rc.subr
+name=qubes_gui
+rcvar=qubes_gui_enable
+load_rc_config $name
+: ${qubes_gui_enable:=NO}
+: ${qubes_gui_flags:=}
+pidfile=/var/run/qubes/qubes-gui.pid
+command=/usr/sbin/daemon
+procname=/opt/qubes/bin/qubes-gui
+command_args="-f -p ${pidfile} -o /var/log/qubes/gui-agent.log env DISPLAY=:0 ${procname} ${qubes_gui_flags}"
+start_precmd=qubes_gui_precmd
+qubes_gui_precmd()
+{
+	mkdir -p /var/run/qubes /var/log/qubes
+	en=$(/opt/qubes/bin/qubesdb-read --default=True /qubes-gui-enabled 2>/dev/null || echo True)
+	# qvm-service switches the agent reads (vmside.c: QUBES_SERVICE_DIR,
+	# /var/run/qubes-service on the BSDs), from qubesdb /qubes-service/<name>
+	mkdir -p /var/run/qubes-service
+	for s in gui-agent-clipboard-wipe gui-agent-virtual-input-device; do
+		if [ "$(/opt/qubes/bin/qubesdb-read /qubes-service/$s 2>/dev/null)" = 1 ]; then : > /var/run/qubes-service/$s; else rm -f /var/run/qubes-service/$s; fi
+	done
+	if [ "$en" != "True" ]; then
+		echo "qubes_gui: /qubes-gui-enabled is $en, not starting"
+		return 1
+	fi
+	return 0
+}
+run_rc_command "$1"

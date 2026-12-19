@@ -1,0 +1,35 @@
+#!/bin/sh
+# qubes.WaitForSession -- the Qubes GUI agent on FreeBSD.
+# Returns once the user's GUI session is up. Upstream waits for
+# /var/run/qubes/qrexec-server.<user>.sock (the user's qrexec-fork-server); these
+# guests run no fork server (/dev/xen/* is root-only, so a user fork server
+# breaks every user call), so it also accepts X :0 + qubes-gui running + the
+# marker /var/run/qubes/gui-session-up.<user> that qubes-run-xorg writes as root
+# once the session program runs (or the root window property _QUBES_SESSION_UP = 1).
+# Exits 0 at once when qubesdb says the GUI is off. dom0 bounds the wait (qvm-run's timeout).
+set -eu
+PATH=/opt/qubes/bin:/usr/local/bin:/usr/local/sbin:/usr/X11R6/bin:/bin:/usr/bin:/sbin:/usr/sbin
+export PATH
+if [ -n "${QREXEC_SERVICE_ARGUMENT-}" ]; then echo "No argument is allowed" >&2; exit 1; fi
+gui=$(qubesdb-read /qubes-gui-enabled 2>/dev/null || echo True)
+[ -n "$gui" ] || gui=True
+[ "$gui" = True ] || exit 0
+user=$(qubesdb-read /default-user 2>/dev/null || echo user)
+# as qubes-run-xorg: the GUI session never runs as root
+case "$user" in ""|root|toor) user=user ;; esac
+sock="/var/run/qubes/qrexec-server.$user.sock"
+xup() {
+	if [ "$(id -un)" = "$user" ]; then
+		DISPLAY=:0 xprop -root _QUBES_SESSION_UP 2>/dev/null
+	else
+		su -m "$user" -c 'DISPLAY=:0 xprop -root _QUBES_SESSION_UP' 2>/dev/null
+	fi | grep -q '= 1'
+}
+while :; do
+	[ -S "$sock" ] && exit 0
+	if [ -S /tmp/.X11-unix/X0 ] && pgrep -x qubes-gui >/dev/null 2>&1 && \
+	    { [ -f "/var/run/qubes/gui-session-up.$user" ] || { command -v xprop >/dev/null 2>&1 && xup; }; }; then
+		exit 0
+	fi
+	sleep 0.1
+done

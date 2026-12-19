@@ -26,3 +26,19 @@ library. Leave other shared-library requirements intact.
 
 Run `sh build/gui/test-gui-startapp-path.sh` to check the staged paths,
 contents, permissions and launcher behavior offline.
+
+## Building the GUI package
+
+`pkg/` holds the FreeBSD GUI package recipe (from Drop 3; release 1's
+package was prebuilt outside this tree). Apply `common/gui-agent-bsd`
+patches 0001 through 0005 to upstream `qubes-gui-agent-linux`, then:
+
+1. `pkg/build-gui-freebsd.sh` compiles the agent, the Xorg drivers and the
+   helpers into `OUT` (inputs `GUISRC`, `GUICOMMON`, `XROOT`).
+2. `install-gui-overlays.sh OUT` adds the FreeBSD overlays above.
+3. `pkg/build-pkg-freebsd.sh OUT PKGDIR` writes the package (inputs
+   `GUISRC` and `CAT`; version from `pkg/VERSION` or `PKGVER`).
+
+`pkg/qubes_gui.rc` and `pkg/qubes.WaitForSession` are FreeBSD's own copies:
+the shared session wait expects `/var/run/qubes-rc-done`, which the FreeBSD
+agent does not write.
