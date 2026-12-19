@@ -92,9 +92,11 @@ No prebuilt OPNsense images or binary packages are shipped here. Everything buil
 
 ## How it was built
 
-Most of this code was written with an AI coding assistant (Claude) under human direction and review. The
-security review so far was also done by AI and is not yet independent; see the tester guide for the two
-findings dealt with before this drop.
+Most of this code was written by AI coding assistants under human direction and review: mainly Claude
+(Anthropic), with OpenAI Codex and Google Antigravity used while preparing Drop 2.2. The security review so far
+was also done by AI and is not yet independent; see the tester guide for the two findings dealt with before
+this drop. [docs/provenance/](docs/provenance/README.md) describes the tools, models and settings, how complete
+the development record is, the sources used, and three worked examples taken from the session records.
 
 ## Thanks
 
