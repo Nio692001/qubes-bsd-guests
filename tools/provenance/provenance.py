@@ -315,6 +315,13 @@ def covered_sessions(records_dir):
     return ids
 
 
+def _records_only(repo, sha):
+    """A commit that only adds or edits provenance records does not itself need a record."""
+    files = subprocess.run(["git", "-C", repo, "show", "--name-only", "--format=", sha],
+                           capture_output=True, text=True, check=True).stdout.split()
+    return bool(files) and all(f.startswith("docs/provenance/") for f in files)
+
+
 def pending(db, repos, records_dir, since):
     covered = covered_sessions(records_dir) if Path(records_dir).is_dir() else set()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", since):
@@ -324,7 +331,8 @@ def pending(db, repos, records_dir, since):
         log = subprocess.run(["git", "-C", repo, "log", "--all", f"--since={since}", f"--format={LOG_FORMAT}"],
                              capture_output=True, text=True, check=True).stdout
         for short, commits in sessions_in_log(log).items():
-            if short in covered:
+            commits = [c for c in commits if not _records_only(repo, c["sha"])]
+            if short in covered or not commits:
                 continue
             tid = thread_for_short(db, short)
             root = root_of(db, tid) if tid else None

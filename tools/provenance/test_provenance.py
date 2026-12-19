@@ -204,6 +204,20 @@ class Pending(unittest.TestCase):
         Path(rec, "r.md").write_text(md)
         self.assertEqual(pv.covered_sessions(rec), {"T1", "T2"})
 
+    def test_commits_that_only_add_records_need_no_record(self):
+        repo = Path(self.tmp.name, "repo")
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t" + "@" + "t.invalid"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        for path, sid in (("src.c", "T2"), ("docs/provenance/sessions/r.md", "T1")):
+            f = repo / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x\n")
+            subprocess.run(git + ["add", path], check=True)
+            subprocess.run(git + ["commit", "-q", "-m", f"c\n\nAI-Model: m\nAI-Session: {sid}"], check=True)
+        rows = pv.pending(self.db, [str(repo)], os.path.join(self.tmp.name, "none"), "2000-01-01")
+        self.assertEqual([r["sessions"] for r in rows], [["T2"]])
+
     def test_export_can_keep_only_runs_in_a_time_window(self):
         doc = pv.export_thread(self.db, "T1", since="2026-12-18T02:00:00Z")
         self.assertEqual(doc["threads"][0]["runs"], [])
