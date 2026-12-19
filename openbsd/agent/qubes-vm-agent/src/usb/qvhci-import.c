@@ -36,11 +36,24 @@ struct usbip_hdr {
 } __attribute__((packed));
 
 #define NPEND 256
-static struct { uint32_t seq, id, dir; int used; } pend[NPEND];
+static struct { uint32_t seq, id, dir; int used, device_desc; } pend[NPEND];
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static int devfd = -1;
 static const char *statef;
 static uint32_t gdevid;
+static int superspeed;
+
+/* qvhci is a USB 2 high-speed bus. SuperSpeed encodes endpoint zero's
+ * packet size as an exponent. Present the high-speed control packet size
+ * on both the eight-byte probe and the full device descriptor read.
+ * The backend still manages packetization on the physical bus. */
+static void
+adapt_device_desc(uint8_t *data, size_t len)
+{
+	if (len >= 8 && data[0] == 18 && data[1] == 1 &&
+	    data[3] == 3 && data[7] == 9)
+		data[7] = 64;
+}
 
 static void
 onsig(int s)
@@ -118,6 +131,9 @@ reqloop(void *arg)
 			syslog(LOG_ERR, "too many requests in flight");
 			break;
 		}
+		pend[i].device_desc = superspeed && rq->dir && rq->ep == 0 &&
+		    rq->setup[0] == 0x80 && rq->setup[1] == 6 &&
+		    rq->setup[2] == 0 && rq->setup[3] == 1;
 		pend[i].used = 1; pend[i].seq = ++seq; pend[i].id = rq->id; pend[i].dir = rq->dir;
 		pthread_mutex_unlock(&mtx);
 		memset(&h, 0, sizeof(h));
@@ -171,9 +187,10 @@ main(int argc, char **argv)
 	if (strcmp(spd, "1.5") == 0) speed = QVHCI_SPEED_LOW;
 	else if (strcmp(spd, "12") == 0) speed = QVHCI_SPEED_FULL;
 	else if (strcmp(spd, "480") == 0 || strcmp(spd, "53.3-480") == 0) speed = QVHCI_SPEED_HIGH;
-	else if (strcmp(spd, "5000") == 0 || strcmp(spd, "10000") == 0 || strcmp(spd, "20000") == 0)
+	else if (strcmp(spd, "5000") == 0 || strcmp(spd, "10000") == 0 || strcmp(spd, "20000") == 0) {
+		superspeed = 1;
 		speed = QVHCI_SPEED_HIGH;
-	else
+	} else
 		errx(1, "bad speed \"%s\"", spd);
 	if ((devfd = open("/dev/qvhci", O_RDWR)) < 0)
 		err(1, "/dev/qvhci");
@@ -204,11 +221,12 @@ main(int argc, char **argv)
 		{
 			uint32_t s = ntohl(h.seqnum), id = 0, dir = 0;
 			int32_t act = (int32_t)ntohl(h.u.ret.actual);
-			int found = 0;
+			int found = 0, device_desc = 0;
 
 			pthread_mutex_lock(&mtx);
 			for (k = 0; k < NPEND; k++)
 				if (pend[k].used && pend[k].seq == s) {
+					device_desc = pend[k].device_desc;
 					id = pend[k].id; dir = pend[k].dir; pend[k].used = 0; found = 1;
 					break;
 				}
@@ -224,6 +242,8 @@ main(int argc, char **argv)
 			if (dir && act > 0) {
 				if (readn(0, ibuf + sizeof(*rs), act) != 1)
 					break;
+				if (device_desc && rs->status == 0)
+					adapt_device_desc(ibuf + sizeof(*rs), act);
 				rs->actual = act;
 			}
 			if (write(devfd, ibuf, sizeof(*rs) + rs->actual) < 0)
