@@ -10,9 +10,11 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# Works from tests/ or from tools/provenance/, so the same file can be copied between repos.
-ROOT = next(p for p in (HERE, *HERE.parents) if (p / "tools/provenance/provenance.py").exists())
-sys.path.insert(0, str(ROOT / "tools" / "provenance"))
+# Works next to provenance.py (infra/provenance, tools/provenance) or from a repo's tests/ folder,
+# so the same file can be copied between repos.
+TOOL = HERE if (HERE / "provenance.py").exists() else next(
+    p / "tools/provenance" for p in HERE.parents if (p / "tools/provenance/provenance.py").exists())
+sys.path.insert(0, str(TOOL))
 import provenance as pv  # noqa: E402
 
 
@@ -231,7 +233,7 @@ class Hook(unittest.TestCase):
             msg.write_text("Fix x\n")
             env = {k: v for k, v in os.environ.items() if k != "T3CODE_THREAD_ID"}
             env["AI_PROVENANCE_DENYLIST"] = os.path.join(d, "none")
-            r = subprocess.run([str(ROOT / "tools/provenance/hooks/commit-msg"), str(msg)],
+            r = subprocess.run([str(TOOL / "hooks/commit-msg"), str(msg)],
                                env=env, capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("AI-Model", r.stderr)
