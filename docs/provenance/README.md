@@ -43,3 +43,27 @@ This answers four questions a reviewer asked: which tools, models and settings w
 1. [Example 1: the uplink privacy scripts](example-1-uplink.md). A feature written, tested and then fixed when a later check showed a leak.
 2. [Example 2: the Wi-Fi key helper](example-2-wifi-key.md). Code that handles a secret, and a test that proves it can catch the leak it is meant to catch.
 3. [Example 3: the release scrub](example-3-release-scrub.md). Cleaning a package for release, where the AI's own check found leftovers in compiled files and it stopped to ask.
+
+## 6. From 18 December 2026: recorded as it happens
+
+Sections 1 to 5 reconstruct the earlier work from the records that survive. From 18 December
+2026 the record is kept while the work is done, in the same way across this project and its
+sister projects:
+
+1. **Real commits.** Changes reach this repository as the actual development commits, not as one
+   snapshot per drop. This replaces section 1, item 1, for new work.
+2. **The model on every commit.** Each AI commit carries `AI-Model`, `AI-Harness` and
+   `AI-Session` trailers. They are filled in automatically from the agent workspace's own record,
+   not typed by the agent. A commit made by hand says `AI-Model: none (human)`. Run
+   `git log --format='%h %s%n%(trailers)'` to see them.
+3. **Session records** in [sessions/](sessions/): models, settings, prompts, main outputs,
+   reviews, tests actually run, AI errors and the owner's edits. Each record carries the SHA-256 of
+   the private full export.
+4. **AI errors** are listed in [AI-ERRORS.md](AI-ERRORS.md), starting with those in the worked
+   examples above.
+5. **Privacy scan.** Every commit is checked for keys, tokens, email addresses, LAN and MAC
+   addresses, and a private list of setup-specific names (`tools/provenance/`). Enable it in a
+   clone with `git config core.hooksPath tools/provenance/hooks`.
+
+**Limits.** The checks run on the developer's machine and can be bypassed. The records are
+summaries, not full transcripts.

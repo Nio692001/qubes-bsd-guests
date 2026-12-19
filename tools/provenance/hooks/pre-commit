@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Refuses commits whose added lines fail the privacy scan.
+exec python3 -I "$(dirname "$0")/../provenance.py" scan --staged

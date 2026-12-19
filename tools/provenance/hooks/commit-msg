@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Adds AI-Model/AI-Harness/AI-Session trailers (from the T3 Code session) and
+# refuses commits whose author is undeclared or whose message fails the privacy scan.
+set -e
+here=$(dirname "$0")
+python3 -I "$here/../provenance.py" trailers "$1"
+python3 -I "$here/../provenance.py" scan --message "$1"

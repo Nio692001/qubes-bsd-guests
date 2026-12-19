@@ -1,0 +1,2 @@
+# Public allowlist: reviewed patterns that may appear despite the privacy scan.
+# One regex per line, with a comment saying why.
