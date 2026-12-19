@@ -118,7 +118,8 @@ the qube has no device-model stubdomain.
 2. **VM agent** Follow the [agent build notes](../openbsd/agent-build/README.md)
    for both vchan copies, then use [build-pkg.sh](../openbsd/agent/qubes-vm-agent/build-pkg.sh)
    with `AGENT_BIN_DIR` and `PREVPKG`. The recipe also needs the pinned service,
-   audio and user-tool inputs and the external release check `../release/leak-guard.sh`.
+   audio and user-tool inputs. The release check it runs, [leak-guard.sh](../openbsd/agent/release/leak-guard.sh),
+   is in the tree; a builder may add its own patterns in `LEAK_GUARD_PATTERNS`.
 3. **GUI agent** Apply [patches 0001–0003](../common/gui-agent-bsd/) in order to
    `qubes-gui-agent-linux`. Run `bsd/build-openbsd.sh` with `XROOT`, `QSTAGE` and
    `OUT`, then `bsd/pkg/build-pkg-openbsd.sh "$OUT" "$PKGDIR"`.

@@ -8,7 +8,8 @@
  * setifwpakey: PSK = PBKDF2-SHA1(passphrase, name, 4096, 32 bytes)), then wipes both from memory.
  * Prints nothing about the name or the passphrase; the only output is one line:
  *   "WIFI-KEY ok IFACE wpa" / "WIFI-KEY ok IFACE open" or "WIFI-KEY FAIL <why>" (exit 1; 2 = bad input).
- * Called by qubes-wifi-join (the passphrase goes in through a pipe from a shell builtin printf).
+ * Called by qubes-wifi-join (the passphrase goes in through a pipe from ksh's builtin print; OpenBSD's printf is
+ * /usr/bin/printf, whose arguments would show in ps).
  */
 #include <sys/types.h>
 #include <sys/ioctl.h>

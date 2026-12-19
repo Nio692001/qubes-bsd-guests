@@ -108,11 +108,11 @@ strip $S/usr/local/sbin/qubes-gw-arp; chmod 555 $S/usr/local/sbin/qubes-gw-arp |
 [ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-mac)" = 2cf19ed019ca761ff496251f1b20ecc7cb617caf6ef3cd638c295e08b0b0f556 ] || die "qubes-wifi-mac is not v3 2cf19ed0"
 # 0.1.6.15 (2026-12-14, networking a92573f): qubes-uplink v2: a Wi-Fi card's hostname.<card> is read with ksh builtins and
 # its name and wpakey go to qubes-wifi-key on stdin (netstart put wpakey on ifconfig's command line); without the helper
-# it refuses Wi-Fi. QUBES_WIFI_KEY=yes (the default) builds the helper in (source 0416b7f2);
+# it refuses Wi-Fi. QUBES_WIFI_KEY=yes (the default) builds the helper in (source b8edf450);
 # QUBES_WIFI_KEY=no keeps the no-Wi-Fi variant for guests without a passed-through iwm(4) device.
 [ "$(sha256 -q $S/usr/local/sbin/qubes-uplink)" = 9f991fa9be2ed6042941a0469f3ecfc89798314c877671381247e1dd1d263642 ] || die "qubes-uplink is not v2 a92573f 9f991fa9"
 if [ "${QUBES_WIFI_KEY:-yes}" = yes ]; then
-	[ "$(sha256 -q $H/src/wifi/qubes-wifi-key.c)" = 0416b7f25a4755573e1379a9ed9e3d09a6bf13312349bba03e2cc94199aef57f ] || die "qubes-wifi-key.c is not 0416b7f2"
+	[ "$(sha256 -q $H/src/wifi/qubes-wifi-key.c)" = b8edf4502a68e3a05e1b212e27aab9e68423e3592bccdd9cc6f75da129ba0657 ] || die "qubes-wifi-key.c is not b8edf450"
 	cc -O2 -Wall -Wextra -o $S/usr/local/sbin/qubes-wifi-key $H/src/wifi/qubes-wifi-key.c -lutil || die "cc qubes-wifi-key"
 	strip $S/usr/local/sbin/qubes-wifi-key; chmod 555 $S/usr/local/sbin/qubes-wifi-key || die "qubes-wifi-key mode"
 	# Both join and --wipe require the sys-net role. Keep the installed helper pinned.
