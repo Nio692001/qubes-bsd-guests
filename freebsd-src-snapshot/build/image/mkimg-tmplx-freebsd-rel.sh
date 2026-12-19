@@ -92,8 +92,6 @@ if [ -n "${TRAY_ROOT:-}" ]; then
         [ "$f" != qubes-network-control ] || mode=500
         install -m "$mode" "$TRAY_ROOT$bindir/$f" "$M$bindir/$f"
     done
-    install -m 555 "$TRAY_ROOT/opt/qubes/bin/qubes-gui" "$M/opt/qubes/bin/qubes-gui"
-    install -m 555 "$H/gui/qubes-run-xorg" "$M/opt/qubes/libexec/qubes/qubes-run-xorg"
 fi
 sh "$H/base/quiet-login.sh" "$M"
 QUBES_ROOT="$M" "$M/usr/local/sbin/qubes-fbsd-kernel" enable hvm

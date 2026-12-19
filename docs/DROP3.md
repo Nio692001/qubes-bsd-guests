@@ -87,7 +87,7 @@ Then build the tray overlay from the repository root on the FreeBSD builder.
 
 ```sh
 export OUT="$(mktemp -d)"
-GUI_CLIENT="$GUI_OUT/opt/qubes/bin/qubes-gui" CHECK=1 sh freebsd-src-snapshot/build/gui/build-network-tray.sh
+CHECK=1 sh freebsd-src-snapshot/build/gui/build-network-tray.sh
 export TRAY_ROOT="$OUT"
 ```
 
