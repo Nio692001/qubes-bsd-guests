@@ -22,10 +22,13 @@ la() { # hex on stdin -> locally administered unicast MAC from its first 6 bytes
 setmac() {
     case $1 in
     wlan[0-9]*) p=$(sysctl -n net.wlan.$(echo "$1" | tr -dc 0-9).%parent 2>/dev/null) || { echo "QUBES-WIFI-MAC $1 no parent"; return 1; }
-        ifconfig "$1" destroy && ifconfig "$1" create wlandev "$p" wlanaddr "$2" >/dev/null || { echo "QUBES-WIFI-MAC $1 recreate with $2 failed"; ifconfig "$1" >/dev/null 2>&1 || ifconfig "$1" create wlandev "$p" >/dev/null; return 1; } ;;
+        ifconfig "$1" destroy || return 1
+        ifconfig "$1" create wlandev "$p" wlanaddr "$2" >/dev/null || return 1
+        # Never enable the card after a rejected or ignored address change.
+        [ "$(cur "$1")" = "$2" ] || return 1 ;;
     *) ifconfig "$1" down; ifconfig "$1" ether "$2" || { echo "QUBES-WIFI-MAC $1 set $2 failed"; ifconfig "$1" up; return 1; } ;;
     esac
-    ifconfig "$1" up; sleep 2; }
+    ifconfig "$1" up || return 1; sleep 2; }
 # scan IF with retries (a scan right after the card came up can come back empty): up to 3 rounds, 4 s each
 scanc() { n=0; for i in 1 2 3; do ifconfig "$1" scan >/dev/null 2>&1; sleep 4; n=$(ifconfig "$1" list scan 2>/dev/null | tail -n +2 | grep -c .); [ "$n" -gt 0 ] && break; done; echo "$n"; }
 case ${1:-} in
@@ -34,12 +37,15 @@ scan)
     n=$(scanc "$IF"); echo "QUBES-WIFI-MAC $IF scan lladdr=$(cur "$IF") networks=$n" ;;
 scan-keep)
     IF=${2:?scan-keep IF}; ifconfig "$IF" up; n=$(scanc "$IF"); echo "QUBES-WIFI-MAC $IF scan-keep lladdr=$(cur "$IF") networks=$n" ;;
-join)
+join|tray-join)
     # v3: the network name comes on stdin, never as an argument (ps shows arguments); hashed with sh's printf builtin
     IF=${2:?join IF, the network name on stdin}; IFS= read -r SSID || SSID=""; [ -n "$SSID" ] || { echo "QUBES-WIFI-MAC $IF join: no network name on stdin"; exit 2; }
     mkdir -p $C; [ -s $S ] || { (umask 077; od -An -N32 -tx1 /dev/random | tr -d ' \n' > $S); }
-    boot=$(sysctl -n kern.boottime | sed 's/.*sec = \([0-9]*\).*/\1/')
+    [ -s "$S" ] || exit 1
+    boot=$(sysctl -n kern.boottime | sed -n 's/^[^{]*{ *sec = \([0-9][0-9]*\),.*/\1/p')
+    [ -n "$boot" ] || exit 1
     m=$(printf '%s|%s|%s' "$(cat $S)" "$SSID" "$boot" | sha256 -q | la); setmac "$IF" "$m" || exit 1
+    [ "$1" != tray-join ] || exit 0
     echo "QUBES-WIFI-MAC $IF join lladdr=$(cur "$IF")" ;;
 show)
     IF=${2:?show IF}; echo "QUBES-WIFI-MAC $IF lladdr=$(cur "$IF") hw=$(hw "$IF")" ;;

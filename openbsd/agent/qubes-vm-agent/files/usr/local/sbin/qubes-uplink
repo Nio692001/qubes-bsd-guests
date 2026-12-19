@@ -21,9 +21,12 @@ L() { logger -t qubes-uplink "$*"; }
 n=""
 for i in $(jot 15); do n=$(q /name) && [ -n "$n" ] && break; sleep 1; done
 [ -n "$n" ] || { L "qubesdb not answering: nothing changed"; exit 1; }
-[ -n "$(q /qubes-ip)" ] && { L "this qube has a netvm: not a sys-net, nothing to do"; exit 0; }
+q /qubes-netvm-gateway >/dev/null || exit 0
+ip=$(q /qubes-ip); rc=$?
+[ "$rc" = 2 ] && [ -z "$ip" ] || exit 0
 cards=""
-for c in $(ifconfig -l); do
+# OpenBSD lists interfaces with -a. Read only each record header.
+for c in $(ifconfig -a | awk -F: '/^[a-z][a-z0-9]*[0-9]: flags=/{print $1}'); do
 	case $c in lo*|enc*|pflog*|pfsync*|xnb*|xnf*|vether*|bridge*|veb*|tpmr*|gif*|gre*|tun*|tap*|wg*|carp*|vlan*|trunk*|aggr*|mpe*|mpw*|mpip*|egre*|nvgre*|vxlan*|etherip*|pair*|svlan*|lo) continue ;; esac
 	ifconfig "$c" | grep -q "lladdr" || continue
 	cards="$cards $c"
@@ -86,7 +89,7 @@ for c in $cards; do
 		# not joined: a random MAC while it only scans (NetworkManager wifi.scan-rand-mac-address=yes)
 		[ -x /usr/local/sbin/qubes-wifi-mac ] && /usr/local/sbin/qubes-wifi-mac scan "$c" >/dev/null 2>&1
 	else
-		ifconfig "$c" inet autoconf inet6 autoconf up && L "$c: wired, DHCP and IPv6 autoconf"
+		ifconfig "$c" inet autoconf up && ifconfig "$c" inet6 autoconf && L "$c: wired, DHCP and IPv6 autoconf"
 		[ -x /usr/local/sbin/qubes-ipv6-privacy ] && L "$(/usr/local/sbin/qubes-ipv6-privacy "$c" | tail -1)"
 	fi
 done

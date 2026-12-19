@@ -1,0 +1,186 @@
+/* FreeBSD net80211 backend for the shared tray controller. */
+#include <openssl/evp.h>
+#include <sys/stat.h>
+#include <time.h>
+
+static void
+parse_nodes(struct result *r, const unsigned char *p, size_t len)
+{
+	while (len >= sizeof(struct ieee80211req_scan_result) && r->count < NETWORKS) {
+		struct ieee80211req_scan_result s;
+		memcpy(&s, p, sizeof(s));
+		if (s.isr_len < sizeof(s) || s.isr_len > len ||
+		    s.isr_ie_off < sizeof(s) || s.isr_ie_off + s.isr_ssid_len > s.isr_len)
+			break;
+		const unsigned char *id = p + s.isr_ie_off;
+		int n = s.isr_ssid_len;
+		int locked = !!(s.isr_capinfo & IEEE80211_CAPINFO_PRIVACY);
+		int valid = n > 0 && n <= 32;
+		for (int i = 0; valid && i < n; i++)
+			if (id[i] < 32 || id[i] > 126) valid = 0;
+		for (int i = 0; valid && i < r->count; i++)
+			if ((int)strlen(r->nets[i].ssid) == n && r->nets[i].locked == locked &&
+			    !memcmp(r->nets[i].ssid, id, n)) valid = 0;
+		if (valid) {
+			struct network *net = &r->nets[r->count++];
+			memcpy(net->ssid, id, n);
+			net->ssid[n] = 0;
+			net->locked = locked;
+		}
+		len -= s.isr_len;
+		p += s.isr_len;
+	}
+}
+
+static int
+discover(int fd, char *name, struct result *r)
+{
+	struct ieee80211req req = {0};
+	struct ieee80211_scan_req sr = {0};
+	unsigned char buf[32768];
+	if (!run((char *[]){"/sbin/ifconfig", name, "up", NULL}, NULL))
+		return 0;
+	strlcpy(req.i_name, name, sizeof(req.i_name));
+	sr.sr_flags = IEEE80211_IOC_SCAN_ACTIVE | IEEE80211_IOC_SCAN_ONCE |
+	    IEEE80211_IOC_SCAN_NOPICK | IEEE80211_IOC_SCAN_NOJOIN;
+	sr.sr_duration = IEEE80211_IOC_SCAN_FOREVER;
+	req.i_type = IEEE80211_IOC_SCAN_REQ;
+	req.i_data = &sr;
+	req.i_len = sizeof(sr);
+	if (ioctl(fd, SIOCS80211, &req) && errno != EINPROGRESS && errno != EBUSY)
+		return 0;
+	sleep(2);
+	for (int i = 0; i < 10; i++) {
+		req.i_type = IEEE80211_IOC_SCAN_RESULTS;
+		req.i_data = buf;
+		req.i_len = sizeof(buf);
+		if (ioctl(fd, SIOCG80211, &req) == 0 && req.i_len <= sizeof(buf)) {
+			parse_nodes(r, buf, req.i_len);
+			if (r->count) return 1;
+		} else if (errno != EBUSY && errno != EAGAIN)
+			return 0;
+		usleep(500000);
+	}
+	return 1;
+}
+
+static void
+hex(char *dst, const unsigned char *src, size_t n)
+{
+	for (size_t i = 0; i < n; i++)
+		snprintf(dst+2*i, 3, "%02x", src[i]);
+}
+
+/* Use a pipe instead of a configuration file. Encode the network name as
+ * hex so received text cannot introduce supplicant configuration directives. */
+static int
+supplicant(struct request *q)
+{
+	char id[65] = {0}, key[65] = {0}, config[320], pidfile[96];
+	unsigned char psk[32] = {0};
+	size_t n = strlen(q->ssid);
+	hex(id, (unsigned char *)q->ssid, n);
+	if (*q->pass) {
+		if (!PKCS5_PBKDF2_HMAC_SHA1(q->pass, strlen(q->pass),
+		    (unsigned char *)q->ssid, n, 4096, sizeof(psk), psk)) {
+			explicit_bzero(psk, sizeof(psk));
+			return 0;
+		}
+		hex(key, psk, sizeof(psk));
+		explicit_bzero(psk, sizeof(psk));
+	}
+	int len = snprintf(config, sizeof(config), "ctrl_interface=/var/run/qubes-tray-wpa\nnetwork={\n ssid=%s\n %s%s\n}\n",
+	    id, *key ? "psk=" : "key_mgmt=NONE", key);
+	explicit_bzero(key, sizeof(key));
+	snprintf(pidfile, sizeof(pidfile), "/var/run/wpa_supplicant/%s.pid", q->name);
+	int fds[2], status, ok = 0;
+	if (mkdir("/var/run/wpa_supplicant", 0700) && errno != EEXIST) goto done;
+	if (mkdir("/var/run/qubes-tray-wpa", 0700) && errno != EEXIST) goto done;
+	if (len < 0 || (size_t)len >= sizeof(config) || pipe(fds)) goto done;
+	pid_t pid = fork();
+	if (!pid) {
+		if (dup2(fds[0], STDIN_FILENO) < 0) _exit(1);
+		closefrom(3);
+		execl("/usr/sbin/wpa_supplicant", "wpa_supplicant", "-B", "-i",
+		    q->name, "-D", "bsd", "-P", pidfile, "-c", "/dev/fd/0", NULL);
+		_exit(1);
+	}
+	close(fds[0]);
+	ok = pid > 0 && !transfer(fds[1], config, len, 1);
+	close(fds[1]);
+	if (pid > 0)
+		ok = waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+		    !WEXITSTATUS(status) && ok;
+done:
+	explicit_bzero(config, sizeof(config));
+	return ok;
+}
+
+/* Carrier can appear before the WPA handshake finishes. Keep the status
+ * output private and require a complete state line before starting DHCP. */
+static int
+authenticated(const char *name)
+{
+	int fds[2], status;
+	if (pipe(fds)) return 0;
+	pid_t pid = fork();
+	if (!pid) {
+		if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(1);
+		closefrom(3);
+		alarm(2);
+		execl("/usr/sbin/wpa_cli", "wpa_cli", "-p", "/var/run/qubes-tray-wpa",
+		    "-i", name, "status", NULL);
+		_exit(1);
+	}
+	close(fds[1]);
+	FILE *fp = fdopen(fds[0], "r");
+	int ok = 0;
+	if (fp) {
+		char line[512];
+		while (fgets(line, sizeof(line), fp))
+			if (!strcmp(line, "wpa_state=COMPLETED\n")) ok = 1;
+		explicit_bzero(line, sizeof(line));
+		fclose(fp);
+	} else close(fds[0]);
+	return pid > 0 && waitpid(pid, &status, 0) == pid &&
+	    WIFEXITED(status) && !WEXITSTATUS(status) && ok;
+}
+
+static int
+configure_freebsd(struct request *q, int type)
+{
+	char *name = q->name;
+	if (type == IFM_IEEE80211)
+		run((char *[]){"/usr/sbin/service", "wpa_supplicant", "onestop", name, NULL}, NULL);
+	run((char *[]){"/usr/sbin/service", "dhclient", "onestop", name, NULL}, NULL);
+	if (q->op == DISCONNECT)
+		return run((char *[]){"/sbin/ifconfig", name, "down", NULL}, NULL);
+	if (q->op == JOIN) {
+		/* The scan address is temporary. Send only the network name to
+		 * the same per-network, per-boot address helper as saved profiles. */
+		struct request identity = {0};
+		strlcpy(identity.ssid, q->ssid, sizeof(identity.ssid));
+		if (!run((char *[]){"/opt/qubes/bin/qubes-wifi-mac", "tray-join",
+		    name, NULL}, &identity)) return 0;
+		if (!supplicant(q)) return 0;
+		explicit_bzero(q->pass, sizeof(q->pass));
+		struct timespec start, now;
+		int have_start = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
+		while (!authenticated(name)) {
+			if (!have_start || clock_gettime(CLOCK_MONOTONIC, &now) ||
+			    now.tv_sec - start.tv_sec >= 25) {
+				/* Stopping the supplicant also lowers the interface.
+				 * Keep scanning available without auto-joining another AP. */
+				if (run((char *[]){"/usr/sbin/service", "wpa_supplicant",
+				    "onestop", name, NULL}, NULL))
+					run((char *[]){"/sbin/ifconfig", name, "roaming",
+					    "manual", "up", NULL}, NULL);
+				return AUTH_TIMEOUT;
+			}
+			sleep(1);
+		}
+	} else if (!run((char *[]){"/sbin/ifconfig", name, "up", NULL}, NULL))
+		return 0;
+	run((char *[]){"/sbin/ifconfig", name, "inet6", "-ifdisabled", "accept_rtadv", NULL}, NULL);
+	return run((char *[]){"/sbin/dhclient", "-b", name, NULL}, NULL);
+}

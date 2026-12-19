@@ -16,6 +16,10 @@ done
 /usr/local/libexec/qubes/qubes-home-fill
 # 0.1.6.6 (r12 clock): ntpd only in the clock VM, elsewhere off and the clock from dom0 (qubes-clock-setup)
 /usr/local/libexec/qubes/qubes-clock-setup
+# The uplink checks the provider role and the absence of an upstream.
+if [ -x /usr/local/sbin/qubes-uplink ]; then
+	/usr/local/sbin/qubes-uplink </dev/null >/dev/null 2>&1 &
+fi
 for s; do
 	[ -x /etc/rc.d/$s ] || { echo "$(date) no /etc/rc.d/$s"; continue; }
 	# the update check runs only where dom0 turned the qubes-update-check service on (its rc_pre reads qubesdb);

@@ -71,7 +71,7 @@ gui() {
 check 'GUI patches apply, exact blob hashes and package version' gui
 
 agent=openbsd/agent/qubes-vm-agent
-check 'agent version' grep -Fxq 0.1.6.22 "$agent/VERSION"
+check 'agent version' grep -Fxq 0.1.6.23 "$agent/VERSION"
 check 'agent syntax' sh -n "$agent/build-pkg.sh"
 # Exercise the real input selection and install loop, stopping before compilation.
 sed -e 's/^H=.*; VER=/H=.; VER=/' -e '/^for t in read write rm multiread list watch/,$d' "$agent/build-pkg.sh" > "$tmp/stage"
@@ -245,9 +245,9 @@ docs() {
 check 'release versions, changes and PVH guide' docs
 hygiene() {
 	# Exact pre-existing hits only: the pinned doas marker (SCAN-REPORT.md)
-	# and the image recipe's deletion of an obsolete service from the base.
+	# and the image recipe cleanup, including the published FreeBSD snapshot.
 	git grep --untracked -I -E 'D[E]V-|Q[A]-|T[4]80|ai\.Exec|lab[@]|OWNER[-]NAME|owner[@]example\.invalid|qubes-bsd[-]repo|\bbd-[0-9]{1,3}\b' > "$tmp/hits"
-	[ "$(digest < "$tmp/hits")" = 8aebb18387a37b59827908b23d5d04ad1211c5647d5cd34953657538f287d1cc ] ||
+	[ "$(digest < "$tmp/hits")" = 63a8fb082054b7cacf2123b73f53fae66dd87d06edef24e3327436af82b44fe4 ] ||
 	    { echo 'Unexpected hygiene matches in:'; cut -d: -f1 "$tmp/hits" | sort -u; exit 1; }
 }
 check 'repository hygiene' hygiene

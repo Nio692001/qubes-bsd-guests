@@ -101,6 +101,16 @@ chmod 755 "$SS"
 		echo "$(date) qubes-run-xorg: no X socket /tmp/.X11-unix/X0 after 30 s; no session (see /var/log/Xorg.qubes.log, /var/log/qubes/xorg-start.log)" >> "$SL"
 		exit 1
 	fi
+	# Drop 3 network controls for a provider without an upstream.
+	(
+		db=/opt/qubes/bin/qubesdb-read
+		ctl=/usr/local/libexec/qubes/qubes-network-control
+		[ "$OS" = FreeBSD ] && [ -x "$db" ] && [ -x "$ctl" ] || exit 0
+		/usr/bin/timeout 3 "$db" /qubes-netvm-gateway >/dev/null || exit 0
+		ip=$(/usr/bin/timeout 3 "$db" /qubes-ip)
+		[ "$?" = 2 ] && [ -z "$ip" ] || exit 0
+		exec "$ctl" "$DEFAULT_USER"
+	) </dev/null >/dev/null 2>&1 &
 	# The session is restarted when it ends, at most 5 starts in all, with
 	# a growing pause; each start may log at most 1000 lines (head closes the
 	# pipe, so a session that floods its output dies and counts as one start).

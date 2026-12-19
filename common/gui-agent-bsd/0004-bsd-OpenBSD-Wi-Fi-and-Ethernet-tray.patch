@@ -1,0 +1,1375 @@
+diff --git a/bsd/build-openbsd.sh b/bsd/build-openbsd.sh
+index cb3282d149ee83a342707bc7c8a79415036d9c43..15a65ca63d4c7f504a34fdcfe601a1588821e1ae 100755
+--- a/bsd/build-openbsd.sh
++++ b/bsd/build-openbsd.sh
+@@ -112,6 +112,14 @@ install -m 755 "$T/bsd/gui5/qubes-keymap" "$O/usr/local/libexec/qubes/qubes-keym
+ cc -O2 -Wall -I$X/include -o "$O/usr/local/bin/qubes-icon-sender" "$T/bsd/gui5/qubes-icon-sender.c" -L$X/lib -Wl,-rpath,/usr/X11R6/lib -lX11 && strip "$O/usr/local/bin/qubes-icon-sender" \
+     && echo "LINK-OK qubes-icon-sender" || { echo "LINK-FAIL qubes-icon-sender"; fail=1; }
+ install -m 755 "$T/bsd/gui5/qubes-icon-sender-run" "$O/usr/local/libexec/qubes/qubes-icon-sender-run"
++tray="$O/usr/local/libexec/qubes/qubes-network-tray"
++cc -O2 -Wall -Wextra -I$X/include -o "$tray" "$T/bsd/gui5/qubes-network-tray.c" \
++    -L$X/lib -Wl,-rpath,/usr/X11R6/lib -lX11
++strip "$tray"
++control="$O/usr/local/libexec/qubes/qubes-network-control"
++cc -O2 -Wall -Wextra -o "$control" "$T/bsd/gui5/qubes-network-control.c"
++strip "$control"
++chmod 500 "$control"
+ install -m 755 "$T/bsd/gui5/20-qubes-gui-agent.sh" "$O/etc/qubes/post-install.d/20-qubes-gui-agent.sh"
+ install -m 644 "$T/bsd/gui5/profile-display.sh" "$O/usr/local/share/qubes-gui/profile-display.sh"
+ install -m 644 "$T/bsd/gui5/kshrc" "$O/usr/local/share/qubes-gui/kshrc"
+diff --git a/bsd/gui5/network-control.h b/bsd/gui5/network-control.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e80e4ebeb95628eec00c1770e9c974c82bb82c46
+--- /dev/null
++++ b/bsd/gui5/network-control.h
+@@ -0,0 +1,60 @@
++/* Private, inherited stream between the session tray and its controller. */
++#include <sys/socket.h>
++#include <net/if.h>
++#include <errno.h>
++#include <string.h>
++#include <unistd.h>
++
++#define NETWORKS 48
++#ifdef __FreeBSD__
++#define AUTH_TIMEOUT (-1)
++#endif
++enum operation { DISCOVER = 1, JOIN, AUTO, DISCONNECT };
++struct network {
++	char ssid[33];
++	int locked;
++};
++struct request {
++	char name[IFNAMSIZ];
++	enum operation op;
++	char ssid[33], pass[64];
++};
++struct result {
++	int ok, count;
++	struct network nets[NETWORKS];
++};
++
++static int
++transfer(int fd, void *p, size_t len, int sending)
++{
++	unsigned char *b = p;
++	while (len) {
++		ssize_t n = sending ? write(fd, b, len) : read(fd, b, len);
++		if (n == -1 && errno == EINTR)
++			continue;
++		if (n <= 0)
++			return -1;
++		len -= n;
++		b += n;
++	}
++	return 0;
++}
++
++static int
++physical(const char *name, int type)
++{
++	static const char *skip[] = {
++#ifdef __FreeBSD__
++		"xn", "vtnet", "epair", "lagg", "tun", "ng", "netmap", "wlanmon",
++#endif
++		"xnf", "xnb", "vio", "vmx", "vether", "vlan", "svlan",
++		"bridge", "veb", "trunk", "aggr", "tap", "pair", "carp",
++		"vxlan", "etherip", "egre", "nvgre", "tpmr", "mpw", "vport"
++	};
++	if (type != IFM_ETHER && type != IFM_IEEE80211)
++		return 0;
++	for (size_t i = 0; i < sizeof(skip)/sizeof(skip[0]); i++)
++		if (!strncmp(name, skip[i], strlen(skip[i])))
++			return 0;
++	return 1;
++}
+diff --git a/bsd/gui5/qubes-network-control.c b/bsd/gui5/qubes-network-control.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..df6c097e2f189b165fe2a67827f5ee8583a7c155
+--- /dev/null
++++ b/bsd/gui5/qubes-network-control.c
+@@ -0,0 +1,218 @@
++/* Root session launcher. No display access, public socket or doas rule. */
++#include <sys/types.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <sys/resource.h>
++#include <net/if.h>
++#include <net/if_media.h>
++#include <netinet/in.h>
++#ifdef __FreeBSD__
++#include <net/ethernet.h>
++#include <net80211/_ieee80211.h>
++#else
++#include <netinet/if_ether.h>
++#endif
++#include <net80211/ieee80211.h>
++#include <net80211/ieee80211_ioctl.h>
++#include <pwd.h>
++#include <grp.h>
++#include <signal.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <fcntl.h>
++#include "network-control.h"
++
++static int
++run(char *const args[], struct request *join)
++{
++	int fds[2], status;
++	if (pipe(fds))
++		return 0;
++	pid_t pid = fork();
++	if (pid == 0) {
++		if (dup2(fds[0], STDIN_FILENO) < 0)
++			_exit(1);
++		closefrom(3);
++		alarm(12);
++		execv(args[0], args);
++		_exit(1);
++	}
++	close(fds[0]);
++	int ok = pid > 0;
++	if (join && ok) {
++		char lines[100];
++		int n = snprintf(lines, sizeof(lines), "%s\n%s\n", join->ssid, join->pass);
++		ok = transfer(fds[1], lines, n, 1) == 0;
++		explicit_bzero(lines, sizeof(lines));
++	}
++	close(fds[1]);
++	if (pid < 0)
++		return 0;
++	while (waitpid(pid, &status, 0) < 0)
++		if (errno != EINTR)
++			return 0;
++	return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
++}
++
++#ifdef __FreeBSD__
++#include "network-freebsd.h"
++#else
++static void
++add_network(struct result *r, const struct ieee80211_nodereq *n)
++{
++	int len = n->nr_nwid_len;
++	if (len < 1 || len > 32 || r->count >= NETWORKS)
++		return;
++	for (int i = 0; i < len; i++)
++		if (n->nr_nwid[i] < 32 || n->nr_nwid[i] > 126)
++			return;
++	int locked = !!(n->nr_capinfo & IEEE80211_CAPINFO_PRIVACY);
++	for (int i = 0; i < r->count; i++)
++		if (strlen(r->nets[i].ssid) == (size_t)len &&
++		    !memcmp(r->nets[i].ssid, n->nr_nwid, len) && r->nets[i].locked == locked)
++			return;
++	struct network *net = &r->nets[r->count++];
++	memcpy(net->ssid, n->nr_nwid, len);
++	net->ssid[len] = 0;
++	net->locked = locked;
++}
++
++static int
++discover(int fd, char *name, struct result *r)
++{
++	struct ifreq req = {0};
++	struct ieee80211_nodereq nodes[128] = {0};
++	struct ieee80211_nodereq_all all = {0};
++	strlcpy(req.ifr_name, name, sizeof(req.ifr_name));
++	strlcpy(all.na_ifname, name, sizeof(all.na_ifname));
++	all.na_node = nodes;
++	all.na_size = sizeof(nodes);
++	if (ioctl(fd, SIOCGIFFLAGS, &req))
++		return 0;
++	if (!(req.ifr_flags & IFF_UP)) {
++		req.ifr_flags |= IFF_UP;
++		if (ioctl(fd, SIOCSIFFLAGS, &req))
++			return 0;
++	}
++	/* ALLNODES returns the old cache before starting a background scan.
++	 * Firmware loading may also precede IFF_RUNNING on a cold start. */
++	int primed = 0;
++	for (int attempt = 0; attempt <= 12; attempt++) {
++		if (attempt) usleep(500000);
++		all.na_nodes = 0;
++		if (ioctl(fd, SIOCG80211ALLNODES, &all)) {
++			if (errno == ENETDOWN || errno == EBUSY || errno == EAGAIN)
++				continue;
++			return 0;
++		}
++		if (!primed) {
++			primed = 1;
++			sleep(2);
++			continue;
++		}
++		for (int i = 0; i < all.na_nodes && i < 128; i++)
++			add_network(r, &nodes[i]);
++		if (r->count) return 1;
++	}
++	return primed;
++}
++
++#endif
++
++static int
++allowed(const struct request *q, int type)
++{
++	if (!memchr(q->name, 0, sizeof(q->name)) || !physical(q->name, type))
++		return 0;
++	size_t n = strspn(q->name, "abcdefghijklmnopqrstuvwxyz");
++	if (!n || !q->name[n] || strspn(q->name+n, "0123456789") != strlen(q->name+n))
++		return 0;
++	if (q->op == DISCONNECT)
++		return 1;
++	if (type == IFM_ETHER)
++		return q->op == AUTO;
++	if (q->op == DISCOVER)
++		return 1;
++	return q->op == JOIN && q->ssid[0] && !q->ssid[32] && !q->pass[63] &&
++	    !strpbrk(q->ssid, "\r\n") && !strpbrk(q->pass, "\r\n") &&
++	    (!q->pass[0] || strlen(q->pass) >= 8);
++}
++
++static int
++action(int fd, struct request *q, struct result *r)
++{
++	struct ifmediareq m = {0};
++	if (!memchr(q->name, 0, sizeof(q->name))) return 0;
++	memcpy(m.ifm_name, q->name, sizeof(m.ifm_name));
++	if (ioctl(fd, SIOCGIFMEDIA, &m))
++		return 0;
++	int type = IFM_TYPE(m.ifm_current ? m.ifm_current : m.ifm_active);
++	if (!allowed(q, type))
++		return 0;
++	char *name = q->name;
++	if (q->op == DISCOVER)
++		return discover(fd, name, r);
++#ifdef __FreeBSD__
++	return configure_freebsd(q, type);
++#else
++	if (q->op == DISCONNECT) {
++		if (type == IFM_IEEE80211)
++			return run((char *[]){"/sbin/ifconfig", name, "-wpakey", "nwid", "", "down", NULL}, NULL);
++		return run((char *[]){"/sbin/ifconfig", name, "down", NULL}, NULL);
++	}
++	if (q->op == JOIN && !run((char *[]){"/usr/local/sbin/qubes-wifi-key", name, NULL}, q))
++		return 0;
++	/* OpenBSD accepts one address family per invocation. */
++	if (!run((char *[]){"/sbin/ifconfig", name, "inet", "autoconf", "up", NULL}, NULL))
++		return 0;
++	return run((char *[]){"/sbin/ifconfig", name, "inet6", "autoconf", NULL}, NULL);
++#endif
++}
++
++int
++main(int argc, char **argv)
++{
++	struct rlimit zero = {0, 0};
++	int pair[2];
++	if (argc != 2 || getuid() || setrlimit(RLIMIT_CORE, &zero))
++		return 1;
++	struct passwd *pw = getpwnam(argv[1]);
++	if (!pw || !pw->pw_uid || socketpair(AF_UNIX, SOCK_STREAM, 0, pair))
++		return 1;
++	pid_t pid = fork();
++	if (pid < 0)
++		return 1;
++	if (!pid) {
++		if (setgroups(1, &pw->pw_gid) || setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) ||
++		    setresuid(pw->pw_uid, pw->pw_uid, pw->pw_uid) ||
++		    dup2(pair[1], STDIN_FILENO) < 0)
++			_exit(1);
++		closefrom(3);
++		if (chdir(pw->pw_dir) || setenv("HOME", pw->pw_dir, 1) ||
++		    setenv("DISPLAY", ":0", 1) || unsetenv("XAUTHORITY"))
++			_exit(1);
++		execl("/usr/local/libexec/qubes/qubes-network-tray", "qubes-network-tray", NULL);
++		_exit(1);
++	}
++	close(pair[1]);
++	signal(SIGPIPE, SIG_IGN);
++	int fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0)
++		return 1;
++	for (;;) {
++		struct request q = {0};
++		struct result r = {0};
++		if (transfer(pair[0], &q, sizeof(q), 0)) {
++			explicit_bzero(&q, sizeof(q));
++			break;
++		}
++		r.ok = action(fd, &q, &r);
++		explicit_bzero(&q, sizeof(q));
++		if (transfer(pair[0], &r, sizeof(r), 1))
++			break;
++	}
++	close(pair[0]);
++	waitpid(pid, NULL, 0);
++	return 0;
++}
+diff --git a/bsd/gui5/qubes-network-tray.c b/bsd/gui5/qubes-network-tray.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fc01724d3d006e453ff96d933930c537d3b4e94
+--- /dev/null
++++ b/bsd/gui5/qubes-network-tray.c
+@@ -0,0 +1,610 @@
++/* OpenBSD sys-net link indicators. Network requests use an inherited channel. */
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <sys/ioctl.h>
++#include <net/if.h>
++#include <net/if_media.h>
++#include <netinet/in.h>
++#include <ifaddrs.h>
++#include <X11/Xlib.h>
++#include <X11/Xutil.h>
++#include <X11/keysym.h>
++#include <errno.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <arpa/inet.h>
++#include <sys/wait.h>
++#include <signal.h>
++#include "network-control.h"
++
++enum state { DOWN, UNKNOWN, OFFLINE, WAITING, READY };
++struct card {
++	char name[IFNAMSIZ];
++	int wifi, v4, v6;
++	enum state state;
++	Window icon, detail;
++	int seen, page, confirm;
++	char ip4[INET_ADDRSTRLEN], ip6[INET6_ADDRSTRLEN], message[90];
++	struct result list;
++	struct card *next;
++};
++static struct card *cards;
++static Display *d;
++static Window root, manager;
++static Atom selection, opcode, embed, closemsg;
++static GC gc;
++static unsigned long colors[5], fg, bg;
++
++static void
++sample(struct card *c, struct ifaddrs *list, unsigned flags, unsigned status)
++{
++	c->v4 = c->v6 = 0;
++	for (struct ifaddrs *a = list; a; a = a->ifa_next) {
++		if (!a->ifa_addr || strcmp(c->name, a->ifa_name))
++			continue;
++		if (a->ifa_addr->sa_family == AF_INET) {
++			in_addr_t ip = ntohl(((struct sockaddr_in *)a->ifa_addr)->sin_addr.s_addr);
++			if (ip && ip >> 24 != 127 && ip >> 16 != 0xa9fe)
++				c->v4 = inet_ntop(AF_INET, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, c->ip4, sizeof(c->ip4)) != NULL;
++		} else if (a->ifa_addr->sa_family == AF_INET6) {
++			struct in6_addr *ip = &((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr;
++			if (!IN6_IS_ADDR_LINKLOCAL(ip) && !IN6_IS_ADDR_UNSPECIFIED(ip) &&
++			    !IN6_IS_ADDR_LOOPBACK(ip))
++				c->v6 = inet_ntop(AF_INET6, ip, c->ip6, sizeof(c->ip6)) != NULL;
++		}
++	}
++	if (!(flags & IFF_UP))
++		c->state = DOWN;
++	else if (!(status & IFM_AVALID))
++		c->state = UNKNOWN;
++	else if (!(status & IFM_ACTIVE))
++		c->state = OFFLINE;
++	else
++		c->state = c->v4 || c->v6 ? READY : WAITING;
++}
++
++static struct card *busy;
++static int connected = 1, waiting;
++static pid_t prompt;
++static int answer = -1;
++static struct request request;
++
++static const char *
++label(const struct card *c)
++{
++#ifdef __FreeBSD__
++	if (busy == c && waiting && request.op == JOIN)
++		return "Authenticating...";
++#endif
++	switch (c->state) {
++	case DOWN: return "Interface disabled";
++	case UNKNOWN: return "Link status unknown";
++	case OFFLINE: return c->wifi ? "Not associated" : "No carrier";
++	case WAITING: return "Link up, waiting for address";
++	case READY: return "Link up, address configured";
++	}
++	abort();
++}
++
++static void
++button(Window w, int x, int y, int width, const char *s)
++{
++	XDrawRectangle(d, w, gc, x, y, width, 24);
++	XDrawString(d, w, gc, x+8, y+16, s, strlen(s));
++}
++
++static void
++panel(struct card *c)
++{
++	Window w = c->detail;
++	char line[110];
++	XClearWindow(d, w);
++	XSetForeground(d, gc, fg);
++	snprintf(line, sizeof(line), "%s (%s) - %s",
++	    c->wifi ? "Wi-Fi" : "Ethernet", c->name, label(c));
++	XDrawString(d, w, gc, 12, 21, line, strlen(line));
++	snprintf(line, sizeof(line), "IPv4: %s", c->v4 ? c->ip4 : "none");
++	XDrawString(d, w, gc, 12, 42, line, strlen(line));
++	snprintf(line, sizeof(line), "IPv6: %s", c->v6 ? c->ip6 : "none");
++	XDrawString(d, w, gc, 12, 61, line, strlen(line));
++	button(w, 12, 74, 158, c->wifi ? "Scan networks" : "Connect (automatic)");
++	button(w, 182, 74, 110, "Disconnect");
++	button(w, 304, 74, 96, "Close");
++	const char *msg = !connected ? "Network controller unavailable" :
++	    busy == c ? (request.op == DISCOVER ? "Scanning for networks..." : "Working...") :
++	    busy ? "Another adapter is busy" : c->message;
++	if (busy == c && prompt) {
++		snprintf(line, sizeof(line), "Signing in to %s", request.ssid);
++		msg = line;
++	}
++	XDrawString(d, w, gc, 12, 120, msg, strlen(msg));
++	if (!c->wifi)
++		return;
++	for (int i = 0; i < 8 && c->page+i < c->list.count; i++) {
++		struct network *n = &c->list.nets[c->page+i];
++		snprintf(line, sizeof(line), "%-32s   %s", n->ssid,
++		    n->locked ? "Sign in..." : "Open network");
++		button(w, 12, 132+28*i, 388, line);
++	}
++	if (c->page) button(w, 12, 360, 90, "Previous");
++	if (c->page+8 < c->list.count) button(w, 110, 360, 90, "Next");
++	if (c->confirm >= 0) button(w, 214, 360, 186, "Join open network");
++}
++
++static void
++finish(const char *message)
++{
++	if (busy) {
++		strlcpy(busy->message, message, sizeof(busy->message));
++		busy = NULL;
++	}
++	explicit_bzero(&request, sizeof(request));
++	for (struct card *c = cards; c; c = c->next)
++		if (c->detail) panel(c);
++}
++
++static void
++submit(void)
++{
++	waiting = transfer(STDIN_FILENO, &request, sizeof(request), 1) == 0;
++	explicit_bzero(request.pass, sizeof(request.pass));
++	if (!waiting) {
++		connected = 0;
++		finish("Controller unavailable");
++	} else if (busy && busy->detail)
++		panel(busy);
++}
++
++static void
++reply(void)
++{
++	struct result r;
++	waiting = 0;
++	if (transfer(STDIN_FILENO, &r, sizeof(r), 0) || r.count < 0 || r.count > NETWORKS) {
++		connected = 0;
++		finish("Controller unavailable");
++	}
++#ifdef __FreeBSD__
++	else if (r.ok == AUTH_TIMEOUT)
++		finish("Wi-Fi authentication timed out. Check sign-in and retry.");
++#endif
++	else if (!r.ok)
++		finish("Request failed. Check the adapter and try again.");
++	else if (request.op == DISCOVER) {
++		if (busy) {
++			busy->list = r;
++			busy->page = 0;
++		}
++		finish(r.count ? "Select a network" : "No visible networks. Try scanning again.");
++	} else
++		finish(request.op == DISCONNECT ? "Disconnect requested" :
++		    "Connection requested. Check link status above.");
++}
++
++/* Identify only the dialog launched for this request. Askpass ignores
++ * -geometry and otherwise centers itself on a different monitor. */
++static char instance[48];
++
++static void
++place_prompt(Window w)
++{
++	XClassHint hint = {0};
++	XWindowAttributes a, b;
++	Window child;
++	int x, y;
++	if (!busy || !busy->detail || !prompt || !XGetClassHint(d, w, &hint))
++		return;
++	int ours = hint.res_name && !strcmp(hint.res_name, instance);
++	if (hint.res_name) XFree(hint.res_name);
++	if (hint.res_class) XFree(hint.res_class);
++	if (!ours || !XGetWindowAttributes(d, busy->detail, &a) ||
++	    !XGetWindowAttributes(d, w, &b) ||
++	    !XTranslateCoordinates(d, busy->detail, root, (a.width-b.width)/2,
++	    (a.height-b.height)/2, &x, &y, &child))
++		return;
++	XSetTransientForHint(d, w, busy->detail);
++	XMoveWindow(d, w, x, y);
++	XRaiseWindow(d, w);
++	XSelectInput(d, root, NoEventMask);
++	XFlush(d);
++}
++
++static void
++signin(void)
++{
++	int p[2];
++	if (pipe(p)) {
++		finish("Cannot open sign-in dialog");
++		return;
++	}
++	snprintf(instance, sizeof(instance), "qubesWifi%08x%08x",
++	    arc4random(), arc4random());
++	XSelectInput(d, root, SubstructureNotifyMask);
++	XSync(d, False);
++	prompt = fork();
++	if (!prompt) {
++		if (dup2(p[1], STDOUT_FILENO) < 0)
++			_exit(1);
++		close(STDIN_FILENO);
++		closefrom(3);
++#ifdef __FreeBSD__
++		execl("/usr/local/libexec/qubes/qubes-network-prompt", "qubes-network-prompt", instance, NULL);
++#else
++		execl("/usr/X11R6/bin/ssh-askpass", "ssh-askpass", "-name", instance, "Wi-Fi passphrase", NULL);
++#endif
++		_exit(1);
++	}
++	close(p[1]);
++	if (prompt < 0) {
++		XSelectInput(d, root, NoEventMask);
++		close(p[0]);
++		prompt = 0;
++		finish("Cannot open sign-in dialog");
++		return;
++	}
++	answer = p[0];
++	panel(busy);
++}
++
++static void
++answer_ready(void)
++{
++	char buf[65] = {0};
++	int status = 0;
++	size_t n = 0;
++	while (n < sizeof(buf)) {
++		ssize_t got = read(answer, buf+n, sizeof(buf)-n);
++		if (got < 0 && errno == EINTR) continue;
++		if (got <= 0) {
++			if (got < 0) n = 0;
++			break;
++		}
++		n += got;
++	}
++	XSelectInput(d, root, NoEventMask);
++	close(answer);
++	answer = -1;
++	pid_t done = waitpid(prompt, &status, 0);
++	prompt = 0;
++	if (!busy || done < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
++		explicit_bzero(buf, sizeof(buf));
++		finish("Sign-in cancelled or unavailable");
++		return;
++	}
++	if (n > 0 && buf[n-1] == '\n') n--;
++	if (n < 8 || n > 63 || memchr(buf, 0, n) || memchr(buf, '\n', n)) {
++		explicit_bzero(buf, sizeof(buf));
++		finish("A protected network requires 8 to 63 characters");
++		return;
++	}
++	memcpy(request.pass, buf, n);
++	explicit_bzero(buf, sizeof(buf));
++	submit();
++}
++
++static void
++dismiss(struct card *c)
++{
++	if (busy == c && prompt) {
++		kill(prompt, SIGTERM);
++		busy = NULL;
++	}
++	if (c->detail) XDestroyWindow(d, c->detail);
++	c->detail = None;
++	c->confirm = -1;
++}
++
++static void
++activate(struct card *c, int x, int y)
++{
++	if (y >= 74 && y <= 98 && x >= 304 && x <= 400) {
++		dismiss(c);
++		return;
++	}
++	if (busy || waiting || prompt || !connected)
++		return;
++	int index = -1;
++	enum operation op;
++	if (y >= 74 && y <= 98 && x >= 12 && x <= 170)
++		op = c->wifi ? DISCOVER : AUTO;
++	else if (y >= 74 && y <= 98 && x >= 182 && x <= 292)
++		op = DISCONNECT;
++	else if (c->wifi && x >= 12 && x <= 400 && y >= 132 && y < 356 &&
++	    (y-132)%28 <= 24 && c->page+(y-132)/28 < c->list.count) {
++		index = c->page+(y-132)/28;
++		if (!c->list.nets[index].locked) {
++			c->confirm = index;
++			snprintf(c->message, sizeof(c->message), "Unencrypted: %s", c->list.nets[index].ssid);
++			panel(c);
++			return;
++		}
++		op = JOIN;
++	} else if (c->wifi && y >= 360 && y <= 384) {
++		if (x >= 214 && x <= 400 && c->confirm >= 0) {
++			index = c->confirm;
++			op = JOIN;
++		} else {
++			if (x >= 12 && x <= 102 && c->page) c->page -= 8;
++			if (x >= 110 && x <= 200 && c->page+8 < c->list.count) c->page += 8;
++			c->confirm = -1;
++			panel(c);
++			return;
++		}
++	} else return;
++	c->confirm = -1;
++	busy = c;
++	if (op == DISCOVER) c->list.count = 0;
++	request.op = op;
++	strlcpy(request.name, c->name, sizeof(request.name));
++	if (index >= 0) {
++		struct network *n = &c->list.nets[index];
++		strlcpy(request.ssid, n->ssid, sizeof(request.ssid));
++		if (n->locked) {
++			signin();
++			return;
++		}
++	}
++	submit();
++}
++
++static void
++paint(struct card *c)
++{
++	XWindowAttributes a;
++	char title[80];
++	snprintf(title, sizeof(title), "%s (%s) - %s",
++	    c->wifi ? "Wi-Fi" : "Ethernet", c->name, label(c));
++	if (c->detail) panel(c);
++	Window w = c->icon;
++	if (!w || !XGetWindowAttributes(d, w, &a))
++		return;
++	XStoreName(d, w, title);
++	int s = a.width < a.height ? a.width : a.height;
++	if (s < 8)
++		return;
++	int u = s/8, x = (a.width-8*u)/2, y = (a.height-8*u)/2;
++	XClearWindow(d, w);
++	XSetForeground(d, gc, fg);
++	XSetLineAttributes(d, gc, u, LineSolid, CapRound, JoinRound);
++	if (c->wifi) {
++		for (int r = 2*u; r <= 6*u; r += 2*u)
++			XDrawArc(d, w, gc, x+4*u-r, y+7*u-r, 2*r, 2*r, 55*64, 70*64);
++		XFillArc(d, w, gc, x+3*u, y+6*u, 2*u, 2*u, 0, 360*64);
++	} else {
++		XDrawRectangle(d, w, gc, x+u, y+u, 6*u, 4*u);
++		for (int i = 2; i <= 6; i += 2)
++			XDrawLine(d, w, gc, x+i*u, y+u, x+i*u, y+2*u);
++		XDrawLine(d, w, gc, x+4*u, y+5*u, x+4*u, y+7*u);
++	}
++	XSetForeground(d, gc, colors[c->state]);
++	if (c->state == DOWN || c->state == OFFLINE)
++		XDrawLine(d, w, gc, x+u, y+7*u, x+7*u, y+u);
++	else
++		XFillArc(d, w, gc, x+5*u, y+5*u, 3*u, 3*u, 0, 360*64);
++}
++
++static Window
++window(int width, int height)
++{
++	Window w = XCreateSimpleWindow(d, root, 0, 0, width, height, 0, fg, bg);
++	XSelectInput(d, w, ExposureMask | StructureNotifyMask | ButtonPressMask | KeyPressMask);
++	return w;
++}
++
++static void
++dock(struct card *c)
++{
++	unsigned long info[] = {0, 1};
++	c->icon = window(24, 24);
++	XChangeProperty(d, c->icon, embed, embed, 32, PropModeReplace,
++	    (unsigned char *)info, 2);
++	XEvent e = {0};
++	e.xclient.type = ClientMessage;
++	e.xclient.window = manager;
++	e.xclient.message_type = opcode;
++	e.xclient.format = 32;
++	e.xclient.data.l[2] = c->icon;
++	XSendEvent(d, manager, False, NoEventMask, &e);
++}
++
++static void
++scan(int fd)
++{
++	struct ifaddrs *list;
++	if (getifaddrs(&list)) {
++		for (struct card *c = cards; c; c = c->next) {
++			c->state = UNKNOWN;
++			c->v4 = c->v6 = 0;
++			paint(c);
++		}
++		return;
++	}
++	Window owner = XGetSelectionOwner(d, selection);
++	for (struct card *c = cards; c; c = c->next) {
++		c->seen = 0;
++		if (manager != owner && c->icon) {
++			XDestroyWindow(d, c->icon);
++			c->icon = None;
++		}
++	}
++	manager = owner;
++	for (struct ifaddrs *a = list; a; a = a->ifa_next) {
++		if (!a->ifa_addr || a->ifa_addr->sa_family != AF_LINK)
++			continue;
++		struct card *c;
++		for (c = cards; c && strcmp(c->name, a->ifa_name); c = c->next)
++			;
++		struct ifmediareq m = {0};
++		strlcpy(m.ifm_name, a->ifa_name, sizeof(m.ifm_name));
++		int type = 0;
++		if (ioctl(fd, SIOCGIFMEDIA, &m) == 0)
++			type = IFM_TYPE(m.ifm_current ? m.ifm_current : m.ifm_active);
++		if (!type && c) {
++			m.ifm_status = 0;
++			type = c->wifi ? IFM_IEEE80211 : IFM_ETHER;
++		}
++		if (!physical(a->ifa_name, type))
++			continue;
++		if (!c) {
++			if (!(c = calloc(1, sizeof(*c))))
++				continue;
++			strlcpy(c->name, a->ifa_name, sizeof(c->name));
++			c->confirm = -1;
++			c->next = cards;
++			cards = c;
++		}
++		enum state old = c->state;
++		int v4 = c->v4, v6 = c->v6, wifi = c->wifi;
++		c->seen = 1;
++		c->wifi = type == IFM_IEEE80211;
++		sample(c, list, a->ifa_flags, m.ifm_status);
++		if (manager && !c->icon) {
++			dock(c);
++			paint(c);
++		} else if (c->detail || old != c->state || v4 != c->v4 || v6 != c->v6 || wifi != c->wifi)
++			paint(c);
++	}
++	freeifaddrs(list);
++	for (struct card **p = &cards; *p;) {
++		struct card *c = *p;
++		/* Changing a FreeBSD Wi-Fi address briefly removes the interface. */
++		if (c->seen || (busy == c && waiting && request.op == JOIN)) {
++			p = &c->next;
++			continue;
++		}
++		if (c->icon) XDestroyWindow(d, c->icon);
++		dismiss(c);
++		if (busy == c) busy = NULL;
++		*p = c->next;
++		free(c);
++	}
++}
++
++static void
++event(XEvent *e)
++{
++	if (e->type == MapNotify && e->xmap.event == root) {
++		place_prompt(e->xmap.window);
++		return;
++	}
++	for (struct card *c = cards; c; c = c->next) {
++		Window w = e->xany.window;
++		if (w != c->icon && w != c->detail)
++			continue;
++		if (e->type == DestroyNotify) {
++			if (w == c->icon) c->icon = None;
++			else {
++				c->detail = None;
++				dismiss(c);
++			}
++		} else if (e->type == ButtonPress && w == c->detail) {
++			if (e->xbutton.button == Button1)
++				activate(c, e->xbutton.x, e->xbutton.y);
++		} else if (e->type == ButtonPress || (w == c->detail &&
++		    ((e->type == KeyPress && XLookupKeysym(&e->xkey, 0) == XK_Escape) ||
++		    (e->type == ClientMessage &&
++		    (Atom)e->xclient.data.l[0] == closemsg)))) {
++			if (c->detail) {
++				dismiss(c);
++			} else {
++				c->detail = window(416, c->wifi ? 400 : 136);
++				XStoreName(d, c->detail, c->wifi ? "Wi-Fi status" : "Ethernet status");
++				XSetWMProtocols(d, c->detail, &closemsg, 1);
++				XMapRaised(d, c->detail);
++				if (c->wifi && e->xbutton.button == Button1)
++					activate(c, 20, 80);
++			}
++		} else if (e->type == Expose || e->type == ConfigureNotify)
++			paint(c);
++		return;
++	}
++}
++
++/* A tray manager can disappear between querying the owner and docking. */
++static int
++xerror(Display *display, XErrorEvent *e)
++{
++	(void)display;
++	if (e->error_code != BadWindow && e->error_code != BadDrawable)
++		exit(1);
++	return 0;
++}
++
++static long long
++millis(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++int
++main(void)
++{
++	if (getuid() == 0 || geteuid() == 0)
++		return 1;
++	int fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd == -1 || !(d = XOpenDisplay(NULL)))
++		return 1;
++	XSetErrorHandler(xerror);
++	root = DefaultRootWindow(d);
++	char name[64];
++	snprintf(name, sizeof(name), "_NET_SYSTEM_TRAY_S%d", DefaultScreen(d));
++	selection = XInternAtom(d, name, False);
++	snprintf(name, sizeof(name), "_QUBES_NETWORK_TRAY_S%d", DefaultScreen(d));
++	Atom unique = XInternAtom(d, name, False);
++	Window guard = window(1, 1);
++	XGrabServer(d);
++	if (XGetSelectionOwner(d, unique) != None) {
++		XUngrabServer(d);
++		XCloseDisplay(d);
++		return 0;
++	}
++	XSetSelectionOwner(d, unique, guard, CurrentTime);
++	XUngrabServer(d);
++	opcode = XInternAtom(d, "_NET_SYSTEM_TRAY_OPCODE", False);
++	embed = XInternAtom(d, "_XEMBED_INFO", False);
++	closemsg = XInternAtom(d, "WM_DELETE_WINDOW", False);
++	gc = XCreateGC(d, root, 0, NULL);
++	bg = BlackPixel(d, DefaultScreen(d));
++	fg = WhitePixel(d, DefaultScreen(d));
++	const char *palette[] = {"#aaaaaa", "#8dbaff", "#ff5555", "#ffbb22", "#47e38e"};
++	for (int i = 0; i < 5; i++) {
++		XColor color, exact;
++		colors[i] = XAllocNamedColor(d, DefaultColormap(d, DefaultScreen(d)),
++		    palette[i], &color, &exact) ? color.pixel : fg;
++	}
++	signal(SIGPIPE, SIG_IGN);
++	long long next = 0;
++	for (;;) {
++		if (millis() >= next) {
++			scan(fd);
++			next = millis() + 3000;
++		}
++		if (XPending(d)) {
++			XEvent e;
++			XNextEvent(d, &e);
++			if (e.type == SelectionClear && e.xselectionclear.selection == unique)
++				return 0;
++			event(&e);
++			continue;
++		}
++		long long wait = next - millis();
++		struct pollfd p[] = {
++			{ .fd = ConnectionNumber(d), .events = POLLIN },
++			{ .fd = waiting ? STDIN_FILENO : -1, .events = POLLIN },
++			{ .fd = answer, .events = POLLIN }
++		};
++		if (wait > 0 && poll(p, 3, wait) < 0) {
++			if (errno == EINTR) continue;
++			return 1;
++		}
++		if (p[1].revents) { reply(); next = 0; }
++		if (p[2].revents) answer_ready();
++	}
++}
+diff --git a/bsd/gui5/test-network-control.c b/bsd/gui5/test-network-control.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..53c50075a417054c0c88606d7a4f41e6a6355c13
+--- /dev/null
++++ b/bsd/gui5/test-network-control.c
+@@ -0,0 +1,43 @@
++/* No network calls. Test the same filters used by the session controller. */
++#include <assert.h>
++#define main controller_main
++#include "qubes-network-control.c"
++#undef main
++
++int
++main(void)
++{
++	struct request q = { .name = "em0", .op = AUTO };
++	assert(allowed(&q, IFM_ETHER));
++	assert(!allowed(&q, IFM_IEEE80211));
++	q.op = DISCOVER;
++	assert(!allowed(&q, IFM_ETHER));
++	assert(allowed(&q, IFM_IEEE80211));
++	q.op = DISCONNECT;
++	assert(allowed(&q, IFM_ETHER));
++	strcpy(q.name, "xnf0");
++	assert(!allowed(&q, IFM_ETHER));
++	strcpy(q.name, "-a");
++	assert(!allowed(&q, IFM_ETHER));
++	strcpy(q.name, "iwx0");
++	q.op = JOIN;
++	assert(!allowed(&q, IFM_IEEE80211));
++	strcpy(q.ssid, "test");
++	assert(allowed(&q, IFM_IEEE80211));
++	assert(!allowed(&q, IFM_ETHER));
++	q.ssid[0] = '\n';
++	assert(!allowed(&q, IFM_IEEE80211));
++	struct result r = {0};
++	struct ieee80211_nodereq n = { .nr_nwid_len = 4, .nr_nwid = "test" };
++	add_network(&r, &n);
++	add_network(&r, &n);
++	assert(r.count == 1 && !r.nets[0].locked);
++	n.nr_capinfo = IEEE80211_CAPINFO_PRIVACY;
++	add_network(&r, &n);
++	assert(r.count == 2 && r.nets[1].locked);
++	n.nr_nwid[0] = '\n';
++	add_network(&r, &n);
++	assert(r.count == 2);
++	puts("PASS media, operation and scan list checks");
++	return 0;
++}
+diff --git a/bsd/gui5/test-network-scan.c b/bsd/gui5/test-network-scan.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..738ec12d8f2edcaf9388f4ddef19a12cbda7a25e
+--- /dev/null
++++ b/bsd/gui5/test-network-scan.c
+@@ -0,0 +1,52 @@
++/* Test cold firmware and delayed scan results without touching hardware. */
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <sys/ioctl.h>
++#include <net/if.h>
++#include <netinet/in.h>
++#include <netinet/if_ether.h>
++#include <net80211/ieee80211.h>
++#include <net80211/ieee80211_ioctl.h>
++#include <assert.h>
++#include <errno.h>
++#include <string.h>
++#include <unistd.h>
++static int reads, fail;
++static int
++fake_ioctl(int fd, unsigned long op, void *arg)
++{
++	(void)fd;
++	if (op == SIOCGIFFLAGS || op == SIOCSIFFLAGS) return 0;
++	assert(op == SIOCG80211ALLNODES);
++	reads++;
++	if (fail || reads == 1) {
++		errno = ENETDOWN;
++		return -1;
++	}
++	struct ieee80211_nodereq_all *all = arg;
++	if (reads >= 4) {
++		all->na_nodes = 1;
++		all->na_node->nr_nwid_len = 4;
++		memcpy(all->na_node->nr_nwid, "test", 4);
++		all->na_node->nr_capinfo = IEEE80211_CAPINFO_PRIVACY;
++	}
++	return 0;
++}
++#define ioctl fake_ioctl
++#define usleep(n) ((void)(n))
++#define sleep(n) ((void)(n))
++#define main controller_main
++#include "qubes-network-control.c"
++#undef main
++int
++main(void)
++{
++	struct result r = {0};
++	assert(discover(-1, "iwm0", &r));
++	assert(reads == 4 && r.count == 1 && r.nets[0].locked);
++	reads = 0;
++	fail = 1;
++	assert(!discover(-1, "iwm0", &r) && reads == 13);
++	puts("PASS delayed Wi-Fi scan and bounded interface failure");
++	return 0;
++}
+diff --git a/bsd/gui5/test-network-tray-x11.c b/bsd/gui5/test-network-tray-x11.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d14b5e09118a0c9c1b961c3cfb58cb91d33e0fbd
+--- /dev/null
++++ b/bsd/gui5/test-network-tray-x11.c
+@@ -0,0 +1,224 @@
++/* Run in a private Xvfb display. Only interface discovery is simulated. */
++#include <assert.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <sys/ioctl.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++#include <net/if_media.h>
++
++static struct sockaddr linkaddr = { .sa_family = AF_LINK };
++static struct ifaddrs xen = { .ifa_name = "xnf0", .ifa_addr = &linkaddr };
++static struct ifaddrs wifi = { .ifa_name = "iwx0", .ifa_addr = &linkaddr,
++    .ifa_flags = IFF_UP, .ifa_next = &xen };
++static struct ifaddrs eth = { .ifa_name = "em0", .ifa_addr = &linkaddr,
++    .ifa_flags = IFF_UP, .ifa_next = &wifi };
++static int
++media(struct ifmediareq *m)
++{
++	m->ifm_current = !strcmp(m->ifm_name, "iwx0") ? IFM_IEEE80211 : IFM_ETHER;
++	m->ifm_status = IFM_AVALID | (m->ifm_current == IFM_ETHER ? IFM_ACTIVE : 0);
++	return 0;
++}
++#define getifaddrs(p) (*(p) = &eth, 0)
++#define freeifaddrs(p) ((void)(p))
++#define ioctl(fd,cmd,m) ((void)(fd), media(m))
++#define main tray_main
++#include "qubes-network-tray.c"
++#undef main
++#include <X11/keysym.h>
++#include <X11/extensions/XTest.h>
++
++static void
++check_dock(void)
++{
++	XEvent e;
++	XSync(d, False);
++	for (struct card *c = cards; c; c = c->next) {
++		assert(XCheckTypedWindowEvent(d, manager, ClientMessage, &e));
++		assert(e.xclient.message_type == opcode && e.xclient.data.l[1] == 0);
++		Window w = e.xclient.data.l[2];
++		assert(w == cards->icon || w == cards->next->icon);
++		Atom type;
++		int fmt;
++		unsigned long n, rest;
++		unsigned char *data;
++		assert(XGetWindowProperty(d, w, embed, 0, 2, False, embed,
++		    &type, &fmt, &n, &rest, &data) == Success);
++		assert(type == embed && fmt == 32 && n == 2 && ((long *)data)[1] == 1);
++		XFree(data);
++		XReparentWindow(d, w, manager, 0, 0);
++		XMapWindow(d, w);
++	}
++	assert(!XCheckTypedWindowEvent(d, manager, ClientMessage, &e));
++}
++
++int
++main(void)
++{
++	if (!getenv("PRIVATE_XVFB_TEST") || strcmp(getenv("PRIVATE_XVFB_TEST"), "yes")) {
++		fputs("Requires a private Xvfb display and PRIVATE_XVFB_TEST=yes\n", stderr);
++		return 1;
++	}
++	d = XOpenDisplay(NULL);
++	assert(d);
++	root = DefaultRootWindow(d);
++	gc = DefaultGC(d, DefaultScreen(d));
++	fg = WhitePixel(d, DefaultScreen(d));
++	selection = XInternAtom(d, "_NET_SYSTEM_TRAY_S0", False);
++	opcode = XInternAtom(d, "_NET_SYSTEM_TRAY_OPCODE", False);
++	embed = XInternAtom(d, "_XEMBED_INFO", False);
++	closemsg = XInternAtom(d, "WM_DELETE_WINDOW", False);
++	assert(!XGetSelectionOwner(d, selection));
++	scan(-1);
++	assert(cards && cards->next && !cards->next->next && !cards->icon);
++	Window host = window(60, 30);
++	XMapWindow(d, host);
++	XSetSelectionOwner(d, selection, host, CurrentTime);
++	scan(-1);
++	check_dock();
++	assert(cards->wifi && cards->state == OFFLINE && cards->next->state == WAITING);
++	for (struct card *c = cards; c; c = c->next) {
++		XEvent click = {0};
++		click.xbutton.type = ButtonPress;
++		click.xbutton.window = c->icon;
++		event(&click);
++		assert(c->detail);
++		paint(c);
++		XWindowAttributes a;
++		assert(XGetWindowAttributes(d, c->detail, &a) && a.map_state == IsViewable);
++		event(&click);
++		assert(!c->detail);
++	}
++	/* Two overlapping embedders and a separate input connection, as on
++	 * the guest. Exercise server routing instead of assigning event.window. */
++	Display *input = XOpenDisplay(NULL);
++	assert(input);
++	Window slots[2] = { window(24,24), window(24,24) };
++	XReparentWindow(d, cards->icon, slots[0], 0, 0);
++	XReparentWindow(d, cards->next->icon, slots[1], 0, 0);
++	for (int i = 0; i < 2; i++) XMapWindow(d, slots[i]);
++	for (int i = 0; i < 4; i++) {
++		struct card *c = i % 2 ? cards->next : cards;
++		XWindowAttributes a;
++		XRaiseWindow(d, slots[i%2]);
++		assert(XGetWindowAttributes(d, slots[i%2], &a));
++		XTestFakeMotionEvent(input, DefaultScreen(input), a.x+10, a.y+10, 0);
++		XTestFakeButtonEvent(input, Button3, True, 0);
++		XTestFakeButtonEvent(input, Button3, False, 0);
++		XSync(input, False);
++		XSync(d, False);
++		XEvent click;
++		assert(XCheckTypedEvent(d, ButtonPress, &click));
++		assert(click.xbutton.window == c->icon);
++		event(&click);
++		assert(c->detail);
++		char *title = NULL;
++		assert(XFetchName(d, c->detail, &title));
++		assert(!strcmp(title, c->wifi ? "Wi-Fi status" : "Ethernet status"));
++		XFree(title);
++		dismiss(c);
++	}
++	XCloseDisplay(input);
++	for (int i = 0; i < 2; i++) {
++		XReparentWindow(d, i ? cards->next->icon : cards->icon, host, 0, 0);
++		XDestroyWindow(d, slots[i]);
++	}
++	puts("PASS alternating hardware-style clicks across overlapping tray windows");
++	/* A private peer records actions without modifying any adapter. */
++	int pair[2];
++	assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
++	assert(dup2(pair[0], STDIN_FILENO) == 0);
++	close(pair[0]);
++	struct request q;
++	struct result r = { .ok = 1, .count = 2,
++	    .nets = { { "Test protected", 1 }, { "Test open", 0 } } };
++	struct card *w = cards, *e = cards->next;
++	w->detail = window(416, 400);
++	XMoveWindow(d, w->detail, 30, 42);
++	XMapWindow(d, w->detail);
++	e->detail = window(416, 136);
++	activate(e, 20, 84);
++	assert(!transfer(pair[1], &q, sizeof(q), 0) && q.op == AUTO && !strcmp(q.name, "em0"));
++	assert(!transfer(pair[1], &r, sizeof(r), 1));
++	reply();
++	activate(e, 190, 84);
++	assert(!transfer(pair[1], &q, sizeof(q), 0) && q.op == DISCONNECT);
++	assert(!transfer(pair[1], &r, sizeof(r), 1));
++	reply();
++	activate(w, 20, 84);
++	assert(!transfer(pair[1], &q, sizeof(q), 0) && q.op == DISCOVER && !strcmp(q.name, "iwx0"));
++	assert(!transfer(pair[1], &r, sizeof(r), 1));
++	reply();
++	activate(w, 20, 165);
++	assert(w->confirm == 1 && !busy && !waiting);
++	activate(w, 220, 370);
++	assert(!transfer(pair[1], &q, sizeof(q), 0) && q.op == JOIN && !q.pass[0]);
++	assert(!transfer(pair[1], &r, sizeof(r), 1));
++	reply();
++	for (int i = 0; i < 3; i++) {
++		activate(w, 20, 140);
++		assert(prompt > 0 && answer >= 0);
++		Window mapped = None;
++		for (int j = 0; j < 100 && !mapped; j++) {
++			Window top, parent, *children;
++			unsigned count;
++			assert(XQueryTree(d, root, &top, &parent, &children, &count));
++			for (unsigned k = 0; k < count; k++) {
++				XWindowAttributes a;
++				if (children[k] != host && children[k] != w->detail && XGetWindowAttributes(d, children[k], &a)
++				    && a.map_state == IsViewable)
++					mapped = children[k];
++			}
++			XFree(children);
++			usleep(20000);
++		}
++		assert(mapped);
++		XEvent m;
++		while (XCheckTypedWindowEvent(d, root, MapNotify, &m)) event(&m);
++		Window owner = None;
++		assert(XGetTransientForHint(d, mapped, &owner) && owner == w->detail);
++		XWindowAttributes pos;
++		assert(XGetWindowAttributes(d, mapped, &pos));
++		assert(pos.x == 30+(416-pos.width)/2 && pos.y == 42+(400-pos.height)/2);
++		usleep(100000);
++		for (int j = 0; j < (i == 2 ? 9 : 1); j++) {
++			KeySym sym = i == 0 ? XK_Escape : i == 2 && j < 8 ? XK_x : XK_Return;
++			KeyCode key = XKeysymToKeycode(d, sym);
++			XTestFakeKeyEvent(d, key, True, 0);
++			XTestFakeKeyEvent(d, key, False, 0);
++		}
++		XSync(d, False);
++		struct pollfd p = { .fd = answer, .events = POLLIN };
++		assert(poll(&p, 1, 3000) > 0);
++		answer_ready();
++		if (i < 2) {
++			assert(!waiting && !busy);
++			struct pollfd peer = { .fd = pair[1], .events = POLLIN };
++			assert(poll(&peer, 1, 0) == 0);
++		} else {
++			assert(waiting && !transfer(pair[1], &q, sizeof(q), 0));
++			assert(q.op == JOIN && strlen(q.pass) == 8 && !strcmp(q.ssid, r.nets[0].ssid));
++			explicit_bzero(&q, sizeof(q));
++			assert(!transfer(pair[1], &r, sizeof(r), 1));
++			reply();
++		}
++	}
++	puts("PASS Ethernet actions, Wi-Fi scan, open confirmation, askpass cancel, empty and submit");
++	dismiss(w);
++	dismiss(e);
++	XSetSelectionOwner(d, selection, None, CurrentTime);
++	scan(-1);
++	assert(!cards->icon && !cards->next->icon);
++	XSetSelectionOwner(d, selection, host, CurrentTime);
++	scan(-1);
++	check_dock();
++	eth.ifa_next = &xen;
++	scan(-1);
++	assert(cards && !cards->wifi && !cards->next);
++	XSync(d, False);
++	XCloseDisplay(d);
++	puts("PASS X11 dual dock, detail windows, manager restart, adapter removal");
++	return 0;
++}
+diff --git a/bsd/gui5/test-network-tray.c b/bsd/gui5/test-network-tray.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..374c4b0ca0fd71af56cc03c2913b9bf0a617f851
+--- /dev/null
++++ b/bsd/gui5/test-network-tray.c
+@@ -0,0 +1,58 @@
++/* Compile on OpenBSD with the same X11 flags as qubes-network-tray.c. */
++#include <assert.h>
++#include <arpa/inet.h>
++#define main tray_main
++#include "qubes-network-tray.c"
++#undef main
++
++int
++main(void)
++{
++	struct card eth = { .name = "em0" };
++	struct card wifi = { .name = "iwm0", .wifi = 1 };
++	struct sockaddr_in v4 = { .sin_family = AF_INET };
++	struct sockaddr_in6 v6 = { .sin6_family = AF_INET6 };
++	struct ifaddrs b = { .ifa_name = wifi.name, .ifa_addr = (struct sockaddr *)&v6 };
++	struct ifaddrs a = { .ifa_name = eth.name, .ifa_addr = (struct sockaddr *)&v4, .ifa_next = &b };
++	unsigned up = IFM_AVALID | IFM_ACTIVE;
++
++	assert(physical("em0", IFM_ETHER));
++	assert(physical("iwx0", IFM_IEEE80211));
++	assert(!physical("xnf0", IFM_ETHER));
++	assert(!physical("xnb1", IFM_ETHER));
++	assert(!physical("bridge0", IFM_ETHER));
++	assert(!physical("vlan2", IFM_ETHER));
++	assert(!physical("lo0", 0));
++	assert(inet_pton(AF_INET, "192.0.2.1", &v4.sin_addr) == 1);
++	assert(inet_pton(AF_INET6, "fe80::1", &v6.sin6_addr) == 1);
++	sample(&eth, &a, IFF_UP, up);
++	sample(&wifi, &a, IFF_UP, IFM_AVALID);
++	assert(eth.state == READY && eth.v4 && !eth.v6);
++	assert(!strcmp(label(&wifi), "Not associated") && !wifi.v4 && !wifi.v6);
++	sample(&wifi, &a, IFF_UP, up);
++	assert(wifi.state == WAITING);
++#ifdef __FreeBSD__
++	busy = &wifi;
++	waiting = 1;
++	request.op = JOIN;
++	assert(!strcmp(label(&wifi), "Authenticating..."));
++	assert(!strcmp(label(&eth), "Link up, address configured"));
++	waiting = 0;
++	busy = NULL;
++	assert(!strcmp(label(&wifi), "Link up, waiting for address"));
++#endif
++	assert(inet_pton(AF_INET6, "2001:db8::1", &v6.sin6_addr) == 1);
++	sample(&wifi, &a, IFF_UP, up);
++	sample(&eth, &a, IFF_UP, IFM_AVALID);
++	assert(wifi.state == READY && wifi.v6 && !wifi.v4);
++	assert(!strcmp(label(&eth), "No carrier"));
++	sample(&eth, &a, 0, up);
++	assert(eth.state == DOWN);
++	sample(&wifi, &a, IFF_UP, 0);
++	assert(wifi.state == UNKNOWN);
++	assert(inet_pton(AF_INET, "169.254.2.1", &v4.sin_addr) == 1);
++	sample(&eth, &a, IFF_UP, up);
++	assert(eth.state == WAITING && !eth.v4);
++	puts("PASS Ethernet and Wi-Fi independent link and address states");
++	return 0;
++}
+diff --git a/bsd/pkg/VERSION b/bsd/pkg/VERSION
+index 2445495b130f732e03079253d1774c1251290017..662262d1fa05487e5982d85eaf69409a8cd3022d 100644
+--- a/bsd/pkg/VERSION
++++ b/bsd/pkg/VERSION
+@@ -1 +1 @@
+-0.1.0.14
++0.1.0.19
+diff --git a/bsd/pkg/build-pkg-openbsd.sh b/bsd/pkg/build-pkg-openbsd.sh
+index a0855578ed637469e3de48501f1f22a935409ef8..f31c3dfd53066f917e5d46f4786584e765ea4f6b 100755
+--- a/bsd/pkg/build-pkg-openbsd.sh
++++ b/bsd/pkg/build-pkg-openbsd.sh
+@@ -24,6 +24,8 @@ H=$(cd "$(dirname "$0")" && pwd); T=$(cd "$H/.." && pwd); VER=${PKGVER:-$(cat $H
+ CAP=9999987
+ die() { echo "BUILD-PKG FAIL $*"; exit 1; }
+ [ -x $GO/usr/local/bin/qubes-gui ] && [ -f $GO/usr/X11R6/lib/modules/drivers/dummyqbs_drv.so ] || die "no build-openbsd.sh output in $GO"
++[ -x "$GO/usr/local/libexec/qubes/qubes-network-tray" ] || die "missing network tray"
++[ -x "$GO/usr/local/libexec/qubes/qubes-network-control" ] || die "missing network controller"
+ S=$(mktemp -d /tmp/qvg-stage.XXXXXX) || die mktemp; W=$(mktemp -d /tmp/qvg-work.XXXXXX) || die mktemp
+ trap 'rm -rf $S $W' EXIT
+ mkdir -p $OUT || die outdir
+@@ -58,6 +60,7 @@ for f in $(grep -rlaF /build/ $S); do
+ done
+ # modes as the core package: executables 0555, other files 0444, root:wheel
+ find $S -type f -perm -100 -exec chmod 555 {} + || die "chmod 555"
++chmod 500 "$S/usr/local/libexec/qubes/qubes-network-control" || die "network controller mode"
+ find $S -type f ! -perm -100 -exec chmod 444 {} + || die "chmod 444"
+ big=$(find $S -type f -size +$((CAP / 512))); [ -z "$big" ] || die "over the Salt cap: $big"
+ # the libraries the agent links (for the install-time check and the log)
+diff --git a/bsd/qubes-run-xorg b/bsd/qubes-run-xorg
+index 80a7a0c8cf9247b56f39516e7c53ecffc9ad7142..07a2620e74e648496b19cee93563dfaa8de467d7 100755
+--- a/bsd/qubes-run-xorg
++++ b/bsd/qubes-run-xorg
+@@ -101,6 +101,16 @@ chmod 755 "$SS"
+ 		echo "$(date) qubes-run-xorg: no X socket /tmp/.X11-unix/X0 after 30 s; no session (see /var/log/Xorg.qubes.log, /var/log/qubes/xorg-start.log)" >> "$SL"
+ 		exit 1
+ 	fi
++	# Network controller only for a GUI network provider without an upstream.
++	(
++		[ "$OS" = OpenBSD ] || exit 0
++		db=/usr/local/bin/qubesdb-read
++		[ -x "$db" ] || exit 0
++		/usr/bin/timeout 3 "$db" /qubes-netvm-gateway >/dev/null || exit 0
++		ip=$(/usr/bin/timeout 3 "$db" /qubes-ip)
++		[ "$?" = 2 ] && [ -z "$ip" ] || exit 0
++		exec /usr/local/libexec/qubes/qubes-network-control "$DEFAULT_USER"
++	) </dev/null >/dev/null 2>&1 &
+ 	# wfs5: the session is restarted when it ends, at most 5 starts in all, with
+ 	# a growing pause; each start may log at most 1000 lines (head closes the
+ 	# pipe, so a session that floods its output dies and counts as one start).

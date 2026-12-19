@@ -78,6 +78,14 @@ for l in $(tar tzf $M/var/sysmerge/xetc.tgz | grep '^\./etc/fonts/conf\.d/.*\.co
 done
 [ -e $M/etc/fonts/conf.d/60-latin.conf ] || fail fontconf
 chroot $M /usr/bin/env PATH=/usr/X11R6/bin:/usr/bin:/bin /usr/X11R6/bin/fc-cache -s > /dev/null 2>&1
+# Optional offline firmware for a network provider. Verify the signed
+# OpenBSD catalogue using the guest release key before installing.
+if [ -n "${FW80:-}" ]; then
+    (cd "$FW80" && signify -C -p "$M/etc/signify/openbsd-80-fw.pub" \
+        -x SHA256.sig iwm-firmware-20240410.tgz iwx-firmware-20251021p0.tgz) || fail firmware-signature
+    DESTDIR="$M" /usr/sbin/fw_update -p "$FW80" iwm iwx || fail firmware-install
+    [ -s "$M/etc/firmware/iwm-8265-36" ] || fail firmware-8265
+fi
 # the packaged agent, kernel and GUI agent, signed, from a copy of the catalogue
 rm -rf $M/tmp/qrepo; mkdir -p $M/tmp/qrepo $M/tmp/qadopt; cp $REPO/*.tgz $REPO/SHA256* $M/tmp/qrepo/ 2>/dev/null; ls $M/tmp/qrepo/*.tgz >/dev/null || fail repo-copy
 tar xzf $A -C $M/tmp/qadopt sbin/qubes-adopt || fail adopt-from-agent-tgz

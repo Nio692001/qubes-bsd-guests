@@ -2,6 +2,8 @@
 
 Status: **early testing, Qubes OS 4.3 only.** Not for daily use or production networks yet.
 
+[Drop 3 development](docs/DROP3.md) adds Wi-Fi and Ethernet tray controls for OpenBSD and FreeBSD. The published templates remain at OpenBSD Drop 2.2 and FreeBSD release 1.
+
 This repository holds the source of everything in the OpenBSD 8.0 template for Qubes OS 4.3 that is not
 stock OpenBSD: the Xen kernel patch series, the Qubes agents and their build, the GUI agent port, the audio
 agent, the user-level file copy and open tools, and the template recipe. This is the **Drop 2.2 tester release**.

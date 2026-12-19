@@ -1,0 +1,19 @@
+diff --git a/gui-agent/vmside.c b/gui-agent/vmside.c
+--- a/gui-agent/vmside.c
++++ b/gui-agent/vmside.c
+@@ -2306,6 +2306,15 @@ static void handle_button(Ghandles * g, XID winid)
+     if (wd && wd->is_docked) {
+         /* get position of embeder, not icon itself*/
+         winid = wd->embeder;
++        /* Embedders can overlap in the guest. The input driver uses a
++         * separate channel, so finish stacking before injecting a click.
++         * The synchronous attributes reply orders both X requests. */
++        XWindowAttributes attr;
+         XRaiseWindow(g->display, winid);
++        if (!XGetWindowAttributes(g->display, winid, &attr))
++            return;
++        int x = key.x >= 0 && key.x < attr.width ? key.x : attr.width / 2;
++        int y = key.y >= 0 && key.y < attr.height ? key.y : attr.height / 2;
++        feed_xdriver(g, 'M', attr.x + x, attr.y + y);
+     }
+ 

@@ -110,7 +110,7 @@ strip $S/usr/local/sbin/qubes-gw-arp; chmod 555 $S/usr/local/sbin/qubes-gw-arp |
 # its name and wpakey go to qubes-wifi-key on stdin (netstart put wpakey on ifconfig's command line); without the helper
 # it refuses Wi-Fi. QUBES_WIFI_KEY=yes (the default) builds the helper in (source b8edf450);
 # QUBES_WIFI_KEY=no keeps the no-Wi-Fi variant for guests without a passed-through iwm(4) device.
-[ "$(sha256 -q $S/usr/local/sbin/qubes-uplink)" = 9f991fa9be2ed6042941a0469f3ecfc89798314c877671381247e1dd1d263642 ] || die "qubes-uplink is not v2 a92573f 9f991fa9"
+[ "$(sha256 -q $S/usr/local/sbin/qubes-uplink)" = 9cf6c70bd89333a832347d0cdd223ee6ccc98f5930197471479ed0c95bf8d1b3 ] || die "qubes-uplink differs from the Drop 3 source"
 if [ "${QUBES_WIFI_KEY:-yes}" = yes ]; then
 	[ "$(sha256 -q $H/src/wifi/qubes-wifi-key.c)" = b8edf4502a68e3a05e1b212e27aab9e68423e3592bccdd9cc6f75da129ba0657 ] || die "qubes-wifi-key.c is not b8edf450"
 	cc -O2 -Wall -Wextra -o $S/usr/local/sbin/qubes-wifi-key $H/src/wifi/qubes-wifi-key.c -lutil || die "cc qubes-wifi-key"

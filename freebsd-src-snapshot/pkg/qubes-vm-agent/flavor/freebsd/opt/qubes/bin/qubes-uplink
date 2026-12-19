@@ -39,8 +39,8 @@ for c in $wired; do
 done
 if [ -n "$wifi" ]; then
     ifconfig wlan0 >/dev/null 2>&1 || ifconfig wlan0 create wlandev "$wifi" || log "wlan0 on $wifi failed"
-    ifconfig wlan0 up
     if [ -f $C/wpa_supplicant.conf ]; then
+        ifconfig wlan0 up
         # Per-network/per-boot stable MAC: a MAC of its own per network and boot (NetworkManager cloned-mac-address=stable), from the
         # first ssid= of the qube's own conf; only the name is read, never the key
         ssid=$(sed -n 's/^[[:space:]]*ssid="\(.*\)"[[:space:]]*$/\1/p' $C/wpa_supplicant.conf | head -1)
@@ -49,10 +49,19 @@ if [ -n "$wifi" ]; then
         pgrep -U 0 -f "dhclient: wlan0" >/dev/null || dhclient -b wlan0 >/dev/null 2>&1
         ifconfig wlan0 inet6 -ifdisabled accept_rtadv 2>/dev/null
         [ -z "$up" ] && { up=wlan0; [ -x $P/qubes-ipv6-privacy ] && log "$($P/qubes-ipv6-privacy wlan0 | tail -1)"; }
-    else
-        # not joined: a random MAC while it only scans (NetworkManager wifi.scan-rand-mac-address=yes)
-        [ -x $P/qubes-wifi-mac ] && $P/qubes-wifi-mac scan wlan0 >/dev/null 2>&1
-        log "Wi-Fi $wifi up as wlan0, not joined: no $C/wpa_supplicant.conf (random MAC for scans)"
+    elif pgrep -U 0 -f 'wpa_supplicant.*wlan0' >/dev/null; then
+        # A tray join has no saved profile. Recreating the interface here
+        # would tear down authentication and any outstanding DHCP request.
+        if [ -z "$up" ] && ifconfig wlan0 | grep -q 'status: associated'; then
+            up=wlan0
+        fi
+    elif mkdir /var/run/qubes-wlan0-scan 2>/dev/null; then
+        # Only initialize once per boot, including after a manual disconnect.
+        # The helper applies the private address before enabling the radio.
+        if [ ! -x $P/qubes-wifi-mac ] || ! $P/qubes-wifi-mac scan wlan0 >/dev/null 2>&1; then
+            rmdir /var/run/qubes-wlan0-scan
+            log "Wi-Fi scan initialization failed"
+        fi
     fi
 fi
 [ -z "$up" ] && [ -n "$wired" ] && up=$(echo $wired | cut -d' ' -f1)   # cable not in yet: rules on it anyway

@@ -84,6 +84,17 @@ if [ "$LAB_REPO" = 0 ]; then
 		rm -f "$M$rf"
 	done
 fi
+if [ -n "${TRAY_ROOT:-}" ]; then
+    bindir=/usr/local/libexec/qubes
+    install -d -m 755 "$M$bindir"
+    for f in qubes-network-control qubes-network-tray qubes-network-prompt; do
+        mode=555
+        [ "$f" != qubes-network-control ] || mode=500
+        install -m "$mode" "$TRAY_ROOT$bindir/$f" "$M$bindir/$f"
+    done
+    install -m 555 "$TRAY_ROOT/opt/qubes/bin/qubes-gui" "$M/opt/qubes/bin/qubes-gui"
+    install -m 555 "$H/gui/qubes-run-xorg" "$M/opt/qubes/libexec/qubes/qubes-run-xorg"
+fi
 sh "$H/base/quiet-login.sh" "$M"
 QUBES_ROOT="$M" "$M/usr/local/sbin/qubes-fbsd-kernel" enable hvm
 grep -qx hvm "$M/var/db/qubes/fbsd-kernel.enabled" || die "HVM selection failed"
