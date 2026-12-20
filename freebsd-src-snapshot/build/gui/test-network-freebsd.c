@@ -21,5 +21,13 @@ main(void)
 	assert(!physical("xn0", IFM_ETHER) && !physical("vtnet0", IFM_ETHER));
 	assert(physical("wlan0", IFM_IEEE80211));
 	puts("PASS FreeBSD scan records and virtual adapter exclusions");
+
+	/* Never ask an associated, non-background-scanning card to scan. */
+	assert(scan_flags(0, 0) & IEEE80211_IOC_SCAN_ACTIVE);
+	assert(!(scan_flags(0, 1) & IEEE80211_IOC_SCAN_BGSCAN));
+	assert(scan_flags(1, 0) == 0);
+	assert(scan_flags(1, 1) & IEEE80211_IOC_SCAN_BGSCAN);
+	puts("PASS no foreground scan while associated");
+
 	return 0;
 }

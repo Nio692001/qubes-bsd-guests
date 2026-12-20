@@ -32,6 +32,46 @@ parse_nodes(struct result *r, const unsigned char *p, size_t len)
 	}
 }
 
+/* An active scan request on an associated interface makes net80211 leave
+ * the network unless the driver can scan in the background (iwm cannot).
+ * Then only the cached scan results are read. 0 means: do not request. */
+static int
+scan_flags(int associated, int bgscan)
+{
+	int f = IEEE80211_IOC_SCAN_ACTIVE | IEEE80211_IOC_SCAN_ONCE |
+	    IEEE80211_IOC_SCAN_NOPICK | IEEE80211_IOC_SCAN_NOJOIN;
+	if (!associated)
+		return f;
+	return bgscan ? f | IEEE80211_IOC_SCAN_BGSCAN : 0;
+}
+
+static int
+associated(int fd, const char *name)
+{
+	struct ifmediareq m = {0};
+	strlcpy(m.ifm_name, name, sizeof(m.ifm_name));
+	return !ioctl(fd, SIOCGIFMEDIA, &m) && (m.ifm_status & IFM_AVALID) &&
+	    (m.ifm_status & IFM_ACTIVE);
+}
+
+static int
+bgscan_capable(int fd, const char *name)
+{
+	/* One channel slot is the smallest reply net80211 accepts. */
+	union {
+		struct ieee80211_devcaps_req dc;
+		unsigned char space[IEEE80211_DEVCAPS_SIZE(1)];
+	} caps;
+	struct ieee80211req req = {0};
+	memset(&caps, 0, sizeof(caps));
+	strlcpy(req.i_name, name, sizeof(req.i_name));
+	req.i_type = IEEE80211_IOC_DEVCAPS;
+	req.i_data = &caps;
+	req.i_len = IEEE80211_DEVCAPS_SIZE(1);
+	return !ioctl(fd, SIOCG80211, &req) &&
+	    (caps.dc.dc_drivercaps & IEEE80211_C_BGSCAN);
+}
+
 static int
 discover(int fd, char *name, struct result *r)
 {
@@ -41,15 +81,16 @@ discover(int fd, char *name, struct result *r)
 	if (!run((char *[]){"/sbin/ifconfig", name, "up", NULL}, NULL))
 		return 0;
 	strlcpy(req.i_name, name, sizeof(req.i_name));
-	sr.sr_flags = IEEE80211_IOC_SCAN_ACTIVE | IEEE80211_IOC_SCAN_ONCE |
-	    IEEE80211_IOC_SCAN_NOPICK | IEEE80211_IOC_SCAN_NOJOIN;
-	sr.sr_duration = IEEE80211_IOC_SCAN_FOREVER;
-	req.i_type = IEEE80211_IOC_SCAN_REQ;
-	req.i_data = &sr;
-	req.i_len = sizeof(sr);
-	if (ioctl(fd, SIOCS80211, &req) && errno != EINPROGRESS && errno != EBUSY)
-		return 0;
-	sleep(2);
+	sr.sr_flags = scan_flags(associated(fd, name), bgscan_capable(fd, name));
+	if (sr.sr_flags) {
+		sr.sr_duration = IEEE80211_IOC_SCAN_FOREVER;
+		req.i_type = IEEE80211_IOC_SCAN_REQ;
+		req.i_data = &sr;
+		req.i_len = sizeof(sr);
+		if (ioctl(fd, SIOCS80211, &req) && errno != EINPROGRESS && errno != EBUSY)
+			return 0;
+		sleep(2);
+	}
 	for (int i = 0; i < 10; i++) {
 		req.i_type = IEEE80211_IOC_SCAN_RESULTS;
 		req.i_data = buf;
