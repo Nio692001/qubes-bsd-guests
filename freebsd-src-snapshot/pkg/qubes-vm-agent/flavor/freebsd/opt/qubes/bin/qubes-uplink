@@ -2,7 +2,7 @@
 # qubes-uplink: physical uplink setup for a FreeBSD network qube (2026-12-11). With a physical card
 # passed through (PCI) and no Qubes netvm above it (no xn card with an address in qubesdb), Linux's sys-net brings
 # the card up with NetworkManager; here:
-# - wired cards (em igb ix ixl re bge alc age ale msk sk vge bce bnxt): DHCP and IPv6 autoconf, which rc.conf's
+# - wired cards (em igb ix ixl re bge alc age ale msk sk vge bce bnxt, and ue for USB Ethernet such as axge/ure/cdce): DHCP and IPv6 autoconf, which rc.conf's
 #   ifconfig_DEFAULT="DHCP inet6 accept_rtadv" already does at boot (netif); this script only checks and logs, and
 #   starts dhclient on a card that has none running;
 # - Wi-Fi cards (iwm iwx iwlwifi rtwn ath): wlan0 on the first one, then wpa_supplicant with the qube's own
@@ -20,7 +20,7 @@ for c in $cards; do case $c in xn[0-9]*) q /qubes-ip >/dev/null && { echo "qubes
 wired=; wifi=
 for c in $cards; do
     case $c in
-    em[0-9]*|igb[0-9]*|ix[0-9]*|ixl[0-9]*|re[0-9]*|bge[0-9]*|alc[0-9]*|age[0-9]*|ale[0-9]*|msk[0-9]*|sk[0-9]*|vge[0-9]*|bce[0-9]*|bnxt[0-9]*) wired="$wired $c";;
+    em[0-9]*|igb[0-9]*|ix[0-9]*|ixl[0-9]*|re[0-9]*|bge[0-9]*|alc[0-9]*|age[0-9]*|ale[0-9]*|msk[0-9]*|sk[0-9]*|vge[0-9]*|bce[0-9]*|bnxt[0-9]*|ue[0-9]*) wired="$wired $c";;
     esac
 done
 for d in iwm iwx iwlwifi rtwn ath; do
@@ -48,6 +48,7 @@ if [ -n "$wifi" ]; then
         pgrep -U 0 -f "wpa_supplicant.*wlan0" >/dev/null || wpa_supplicant -B -i wlan0 -c $C/wpa_supplicant.conf -s
         pgrep -U 0 -f "dhclient: wlan0" >/dev/null || dhclient -b wlan0 >/dev/null 2>&1
         ifconfig wlan0 inet6 -ifdisabled accept_rtadv 2>/dev/null
+        rtsol wlan0 >/dev/null 2>&1
         [ -z "$up" ] && { up=wlan0; [ -x $P/qubes-ipv6-privacy ] && log "$($P/qubes-ipv6-privacy wlan0 | tail -1)"; }
     elif pgrep -U 0 -f 'wpa_supplicant.*wlan0' >/dev/null; then
         # A tray join has no saved profile. Recreating the interface here

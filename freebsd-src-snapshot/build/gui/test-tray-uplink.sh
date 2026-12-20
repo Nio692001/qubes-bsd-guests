@@ -30,3 +30,21 @@ running=no
 test "$(wc -l <"$tmp/qubes-wifi-mac.log")" -eq 1
 test ! -e "$tmp/actions"
 echo 'PASS repeat setup preserves Wi-Fi sessions and initializes scanning once'
+
+# A USB Ethernet dock (ue0) with a cable is a wired uplink: DHCP and IPv6.
+ifconfig() {
+    case "$*" in
+    -l) echo ue0 ;;
+    ue0) echo "status: active" ;;
+    *) echo "$*" >>"$tmp/wired" ;;
+    esac
+}
+sysctl() { :; }
+dhclient() { echo "dhclient $*" >>"$tmp/wired"; }
+rtsol() { echo "rtsol $*" >>"$tmp/wired"; }
+pgrep() { return 1; }
+test "$( . "$tmp/uplink" )" = "qubes-uplink: ue0"
+grep -qx 'ue0 up' "$tmp/wired"
+grep -qx 'dhclient -b ue0' "$tmp/wired"
+grep -qx 'rtsol ue0' "$tmp/wired"
+echo 'PASS a USB Ethernet dock is a wired uplink with DHCP and IPv6'

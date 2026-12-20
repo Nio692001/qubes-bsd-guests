@@ -78,7 +78,7 @@ Build the FreeBSD GUI agent first. Its recipe is in `freebsd-src-snapshot/build/
 `qubes-gui-agent-linux` with patches 0001 through 0005 applied in order, `GUICOMMON` is
 upstream `qubes-gui-common`, `XROOT` holds the X packages installed with `pkg -r`, and `CAT`
 is a verified FreeBSD:15:amd64 `packagesite.pkg`. The package version is 0.1.0.11 (from
-`build/gui/pkg/VERSION`, or `PKGVER`). The core agent is 0.1.4.17.
+`build/gui/pkg/VERSION`, or `PKGVER`). The core agent is 0.1.4.18.
 
 ```sh
 export GUI_OUT="$(mktemp -d)"

@@ -57,7 +57,7 @@ df23d0450972c8b170f195456c742f9dea058310ccfc391c26850ad9db84414e 555 /usr/local/
 91d61fb9355fa7e744a8f0bc4c38418273517577876f94c36304e812e947326b 444 /usr/local/etc/pkg/repos/qubes-proxy.conf
 0964f82d4926c6e5e44f2cd3dadd517d052a2efedb21570772e956f19e091e68 555 /opt/qubes/bin/qubes-netvm-setup
 50be65452e442ad7c4515a8585f92d4d053259e9b50107613710da9ffce3a95b 555 /opt/qubes/bin/qubes-firewall-pf
-c026e726e98495e1b88f3b1f7b35fc2737d31f77bff600ec674bdda9b1f85174 555 /opt/qubes/bin/qubes-uplink
+983d2de88aaf48a83dd84771ddc58ae1e865e0c8b9ad459ae35eb550b5b02917 555 /opt/qubes/bin/qubes-uplink
 e5c5a9228888cdb1fe1b19c4be820a01aea21b147c41daac5375d9a4c4f69003 555 /opt/qubes/bin/qubes-dns-watch
 eeab137347ee0a55fa842b34828d49d70826fa5d08baa54ba76d92c6a6efd830 555 /opt/qubes/bin/qubes-ipv6-privacy
 28caa8beb42023a2e4b39f3351cc5cdab902df25f92ee88c9d29a17898bfa948 555 /opt/qubes/bin/qubes-wifi-mac

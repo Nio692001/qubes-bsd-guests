@@ -266,5 +266,12 @@ configure_freebsd(struct request *q, int type)
 	} else if (!run((char *[]){"/sbin/ifconfig", name, "up", NULL}, NULL))
 		return 0;
 	run((char *[]){"/sbin/ifconfig", name, "inet6", "-ifdisabled", "accept_rtadv", NULL}, NULL);
-	return run((char *[]){"/sbin/dhclient", "-b", name, NULL}, NULL);
+	if (!run((char *[]){"/sbin/dhclient", "-b", name, NULL}, NULL))
+		return 0;
+	/* IPv6 autoconfiguration with temporary addresses, as qubes-uplink and
+	 * OpenBSD's autoconf: a router solicitation now, detached so the reply
+	 * to the tray is not held up while the address forms. */
+	run((char *[]){"/usr/sbin/daemon", "-f", "/opt/qubes/bin/qubes-ipv6-privacy",
+	    name, NULL}, NULL);
+	return 1;
 }

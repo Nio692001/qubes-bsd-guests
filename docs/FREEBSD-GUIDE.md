@@ -21,7 +21,7 @@ This guide follows the two-track layout used across the `qubes-bsd-guests` relea
 | `sys-net` | `HVM` | Experimental | Includes wired/Wi-Fi uplink helpers (`qubes-uplink`, `qubes-wifi-mac`, `qubes-ipv6-privacy`, `qubes-dns-watch`); **real physical Network Interface Controller (`NIC`) Peripheral Component Interconnect (`PCI`) passthrough awaits external tester confirmation** |
 | `sys-net` | `PVH` | **Unsupported** | Xen and Qubes OS do not support `PCI` device passthrough in `PVH` mode; keep `sys-net` in `HVM` |
 
-**Scope of `freebsd-src-snapshot/` vs. Track 1 template:** The clean-room Track 2 build recipe in `freebsd-src-snapshot/` produces only the **core headless/netvm packages** (`qubes-vm-agent` `0.1.4.17` without prebuilt audio or GUI user-tools, and `qubes-vm-kernel-xen` `15.1.0.4` with `FULL_MODULES=1`), plus optional `OvmfXen` firmware (`ovmfxen/build-ovmfxen.sh`). The separate template assembler (`build/image/mkimg-tmplx-freebsd-rel.sh`) is the **Track 1 full desktop template assembler**: it cannot run from Track 2's core package outputs alone and requires an already-prepared FreeBSD 15.1 Qubes `GPT`+`ESP` base image (`BASE_IMG`), a `qubes-vm-agent` build supplied with `AUDIO=` (`sndio` + `virtual_oss` binaries), and a `qubes-vm-gui-agent` package (`0.1.0.11`). Since Drop 3 the GUI package recipe is in the tree: `build/gui/pkg/` builds it from upstream `qubes-gui-agent-linux` with `common/gui-agent-bsd` patches 0001 to 0005 (see section 4 and `docs/DROP3.md`). Audio source and rc files (`guest/audio/`) remain included for inspection alongside the Track 2 sources.
+**Scope of `freebsd-src-snapshot/` vs. Track 1 template:** The clean-room Track 2 build recipe in `freebsd-src-snapshot/` produces only the **core headless/netvm packages** (`qubes-vm-agent` `0.1.4.18` without prebuilt audio or GUI user-tools, and `qubes-vm-kernel-xen` `15.1.0.4` with `FULL_MODULES=1`), plus optional `OvmfXen` firmware (`ovmfxen/build-ovmfxen.sh`). The separate template assembler (`build/image/mkimg-tmplx-freebsd-rel.sh`) is the **Track 1 full desktop template assembler**: it cannot run from Track 2's core package outputs alone and requires an already-prepared FreeBSD 15.1 Qubes `GPT`+`ESP` base image (`BASE_IMG`), a `qubes-vm-agent` build supplied with `AUDIO=` (`sndio` + `virtual_oss` binaries), and a `qubes-vm-gui-agent` package (`0.1.0.11`). Since Drop 3 the GUI package recipe is in the tree: `build/gui/pkg/` builds it from upstream `qubes-gui-agent-linux` with `common/gui-agent-bsd` patches 0001 to 0005 (see section 4 and `docs/DROP3.md`). Audio source and rc files (`guest/audio/`) remain included for inspection alongside the Track 2 sources.
 
 **Verification scope.** On 17 December 2026, application qubes created from the Track 1 image booted in HVM and PVH on Qubes OS 4.3. Both passed post-install, graphical session, xterm launch and installed package checks. The audio service accepted 16 KiB of silence in each mode. These tests used offline qubes and did not check routing, physical network devices, audible playback or the microphone. The disk extracted from the unsigned RPM matched the tested input. The separate native build checks and two-template repository rehearsal also passed.
 
@@ -221,7 +221,7 @@ WORK=/tmp/fbsd-agents sh build/build-agents-from-source.sh
 
 (Pass `VERIFY_TAGS=1` to `build-agents-from-source.sh` if your `GnuPG` keyring holds the Qubes developer signing keys.)
 
-3. Package the **core headless/netvm packages** `qubes-vm-agent` (`0.1.4.17`, without prebuilt audio/user-tools) and `qubes-vm-kernel-xen` (`15.1.0.4`), and write relative checksums inside `/tmp/fbsd-out` (so `/tmp/fbsd-out` is not embedded into `SHA256SUMS`):
+3. Package the **core headless/netvm packages** `qubes-vm-agent` (`0.1.4.18`, without prebuilt audio/user-tools) and `qubes-vm-kernel-xen` (`15.1.0.4`), and write relative checksums inside `/tmp/fbsd-out` (so `/tmp/fbsd-out` is not embedded into `SHA256SUMS`):
 
 ```sh
 mkdir -p /tmp/fbsd-out
@@ -258,7 +258,7 @@ sudo install -m 0644 vmlinuz initramfs /var/lib/qubes/vm-kernels/ovmfxen-202608/
 
 Create a target StandaloneVM `fbsd-gw` from verified official FreeBSD `15.1-RELEASE` media (`GPT` + `UEFI` `ESP` + `UFS`, with `bash`, `python3`, and `xen-tools` installed). Confirm `gpart show` on `fbsd-gw` has an `efi` partition holding `/EFI/BOOT/BOOTX64.EFI` (copy `/boot/loader.efi` into `/EFI/BOOT/BOOTX64.EFI` on the `ESP` if absent) before attempting `PVH` later.
 
-1. Place `/tmp/fbsd-out/qubes-vm-agent-0.1.4.17.pkg`, `/tmp/fbsd-out/qubes-vm-kernel-xen-15.1.0.4.pkg`, and `/tmp/fbsd-out/SHA256SUMS` onto a small `FAT32` disk image partitioned with `gpart` in `fbsd-build`, **unmount that transfer filesystem inside `fbsd-build` first**, and attach the transfer disk to `fbsd-gw` via `qvm-block attach fbsd-gw <backend>:<dev>`.
+1. Place `/tmp/fbsd-out/qubes-vm-agent-0.1.4.18.pkg`, `/tmp/fbsd-out/qubes-vm-kernel-xen-15.1.0.4.pkg`, and `/tmp/fbsd-out/SHA256SUMS` onto a small `FAT32` disk image partitioned with `gpart` in `fbsd-build`, **unmount that transfer filesystem inside `fbsd-build` first**, and attach the transfer disk to `fbsd-gw` via `qvm-block attach fbsd-gw <backend>:<dev>`.
    **Disk safety rule:** On Qubes guests with a private volume, `xbd1` is normally the guest `/rw` private disk (`qubes-rw-setup`) — **never** guess `/dev/xbd1p1` blindly and **never** run destructive `gpart destroy` while any transfer disk is attached. Inspect attachment order, transfer image size, partition layout, and active mounts inside `fbsd-gw` first, then substitute the verified partition name in `XFER_PART` (for example `xbd2p1` when `xbd1` is the private disk, or `xbd1p1` only when confirmed) and stop if `sha256sum -c --strict` fails:
 
 ```sh
@@ -274,7 +274,7 @@ mkdir -p /mnt && mount -t msdosfs -o ro "/dev/${XFER_PART}" /mnt
 2. Only after `sha256sum -c --strict SHA256SUMS` succeeds with exit `0`, install `qubes-vm-agent` first and `qubes-vm-kernel-xen` second, verify installed package integrity, unmount `/mnt`, and **detach the transfer disk in `dom0` (`qvm-block detach fbsd-gw <backend>:<dev>`)**:
 
 ```sh
-pkg add /mnt/qubes-vm-agent-0.1.4.17.pkg
+pkg add /mnt/qubes-vm-agent-0.1.4.18.pkg
 pkg add /mnt/qubes-vm-kernel-xen-15.1.0.4.pkg
 pkg check -s qubes-vm-agent qubes-vm-kernel-xen
 cd / && umount /mnt
@@ -360,7 +360,7 @@ Expected: `kern.bootfile=/boot/kernel.qubes/kernel`, `hw.xnb.hotplug_wait=1` on 
 ## 4. Phase 4 — Template image assembly, updates, and known limits
 
 1. **Track 1 full desktop template assembler (`build/image/mkimg-tmplx-freebsd-rel.sh`):**
-   `build/image/mkimg-tmplx-freebsd-rel.sh` is the Track 1 template image assembler and **cannot be run with only the Track 2 headless/netvm core package outputs built in Phase 2**: it requires an already-prepared, cleanly shut down FreeBSD `15.1-RELEASE` Qubes `GPT` base root image (`BASE_IMG` with `freebsd-boot`, `efi` containing `/EFI/BOOT/BOOTX64.EFI`, `freebsd-swap`, `freebsd-ufs`, and Xorg/audio dependencies), plus a `PKGDIR` containing `qubes-vm-kernel-xen-15.1.0.4.pkg`, `qubes-vm-agent-0.1.4.17.pkg` **built with `AUDIO=` (`sndio` + `virtual_oss`)**, and `qubes-vm-gui-agent-0.1.0.11.pkg` built with `build/gui/pkg/` (below):
+   `build/image/mkimg-tmplx-freebsd-rel.sh` is the Track 1 template image assembler and **cannot be run with only the Track 2 headless/netvm core package outputs built in Phase 2**: it requires an already-prepared, cleanly shut down FreeBSD `15.1-RELEASE` Qubes `GPT` base root image (`BASE_IMG` with `freebsd-boot`, `efi` containing `/EFI/BOOT/BOOTX64.EFI`, `freebsd-swap`, `freebsd-ufs`, and Xorg/audio dependencies), plus a `PKGDIR` containing `qubes-vm-kernel-xen-15.1.0.4.pkg`, `qubes-vm-agent-0.1.4.18.pkg` **built with `AUDIO=` (`sndio` + `virtual_oss`)**, and `qubes-vm-gui-agent-0.1.0.11.pkg` built with `build/gui/pkg/` (below):
 
 ```sh
 BASE_IMG=/path/to/base.raw PKGDIR=/path/to/pkgs OUTDIR=/path/to/out \
