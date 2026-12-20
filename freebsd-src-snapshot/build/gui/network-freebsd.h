@@ -159,11 +159,46 @@ done:
 
 /* Carrier can appear before the WPA handshake finishes. Keep the status
  * output private and require a complete state line before starting DHCP. */
+enum wpa { WPA_UNKNOWN, WPA_COMPLETED, WPA_HANDSHAKE, WPA_SEARCHING };
+
+static enum wpa
+wpa_line(const char *line)
+{
+	if (strncmp(line, "wpa_state=", 10)) return WPA_UNKNOWN;
+	line += 10;
+	if (!strcmp(line, "COMPLETED\n")) return WPA_COMPLETED;
+	if (!strcmp(line, "4WAY_HANDSHAKE\n") || !strcmp(line, "GROUP_HANDSHAKE\n"))
+		return WPA_HANDSHAKE;
+	if (!strcmp(line, "DISCONNECTED\n") || !strcmp(line, "SCANNING\n") ||
+	    !strcmp(line, "AUTHENTICATING\n") || !strcmp(line, "ASSOCIATING\n") ||
+	    !strcmp(line, "ASSOCIATED\n") || !strcmp(line, "INACTIVE\n"))
+		return WPA_SEARCHING;
+	return WPA_UNKNOWN;
+}
+
+/* A wrong passphrase shows as handshakes that fall back to searching. One
+ * failed handshake can be noise; two in a row are reported as a refusal. */
+struct authwatch { int in_handshake, failures; };
+enum { AUTH_WAIT, AUTH_DONE, AUTH_REFUSED };
+
 static int
-authenticated(const char *name)
+auth_step(struct authwatch *w, enum wpa state)
+{
+	if (state == WPA_COMPLETED) return AUTH_DONE;
+	if (state == WPA_HANDSHAKE) w->in_handshake = 1;
+	else if (state == WPA_SEARCHING && w->in_handshake) {
+		w->in_handshake = 0;
+		if (++w->failures >= 2) return AUTH_REFUSED;
+	}
+	return AUTH_WAIT;
+}
+
+static enum wpa
+wpa_status(const char *name)
 {
 	int fds[2], status;
-	if (pipe(fds)) return 0;
+	enum wpa state = WPA_UNKNOWN;
+	if (pipe(fds)) return state;
 	pid_t pid = fork();
 	if (!pid) {
 		if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(1);
@@ -175,16 +210,19 @@ authenticated(const char *name)
 	}
 	close(fds[1]);
 	FILE *fp = fdopen(fds[0], "r");
-	int ok = 0;
 	if (fp) {
 		char line[512];
-		while (fgets(line, sizeof(line), fp))
-			if (!strcmp(line, "wpa_state=COMPLETED\n")) ok = 1;
+		while (fgets(line, sizeof(line), fp)) {
+			enum wpa s = wpa_line(line);
+			if (s != WPA_UNKNOWN) state = s;
+		}
 		explicit_bzero(line, sizeof(line));
 		fclose(fp);
 	} else close(fds[0]);
-	return pid > 0 && waitpid(pid, &status, 0) == pid &&
-	    WIFEXITED(status) && !WEXITSTATUS(status) && ok;
+	if (!(pid > 0 && waitpid(pid, &status, 0) == pid &&
+	    WIFEXITED(status) && !WEXITSTATUS(status)))
+		state = WPA_UNKNOWN;
+	return state;
 }
 
 static int
@@ -206,9 +244,11 @@ configure_freebsd(struct request *q, int type)
 		if (!supplicant(q)) return 0;
 		explicit_bzero(q->pass, sizeof(q->pass));
 		struct timespec start, now;
-		int have_start = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
-		while (!authenticated(name)) {
-			if (!have_start || clock_gettime(CLOCK_MONOTONIC, &now) ||
+		struct authwatch watch = {0};
+		int have_start = clock_gettime(CLOCK_MONOTONIC, &start) == 0, step;
+		while ((step = auth_step(&watch, wpa_status(name))) != AUTH_DONE) {
+			if (step == AUTH_REFUSED || !have_start ||
+			    clock_gettime(CLOCK_MONOTONIC, &now) ||
 			    now.tv_sec - start.tv_sec >= 25) {
 				/* Stopping the supplicant also lowers the interface.
 				 * Keep scanning available without auto-joining another AP. */
@@ -216,9 +256,12 @@ configure_freebsd(struct request *q, int type)
 				    "onestop", name, NULL}, NULL))
 					run((char *[]){"/sbin/ifconfig", name, "roaming",
 					    "manual", "up", NULL}, NULL);
+#ifdef AUTH_REJECTED
+				if (step == AUTH_REFUSED) return AUTH_REJECTED;
+#endif
 				return AUTH_TIMEOUT;
 			}
-			sleep(1);
+			usleep(500000);
 		}
 	} else if (!run((char *[]){"/sbin/ifconfig", name, "up", NULL}, NULL))
 		return 0;
