@@ -343,10 +343,10 @@ index 0000000000000000000000000000000000000000..5171a8cfe1303e2a536f733b88c8d4f4
 +}
 diff --git a/bsd/gui5/qubes-network-tray.c b/bsd/gui5/qubes-network-tray.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..909af14cb87085825b528c31006861aed058287f
+index 0000000000000000000000000000000000000000..f9273f8b822030590d4c4c6f594edd124afee586
 --- /dev/null
 +++ b/bsd/gui5/qubes-network-tray.c
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,636 @@
 +/* OpenBSD sys-net link indicators. Network requests use an inherited channel. */
 +#include <sys/types.h>
 +#include <sys/socket.h>
@@ -372,6 +372,9 @@ index 0000000000000000000000000000000000000000..909af14cb87085825b528c31006861ae
 +#include "network-control.h"
 +
 +enum state { DOWN, UNKNOWN, OFFLINE, WAITING, READY };
++/* dom0 tints tray icons with the qube's label colour, so the state is
++ * drawn as a shape too: slash, bar, cross, ring and dot. */
++enum mark { SLASH, BAR, CROSS, RING, DOT };
 +struct card {
 +	char name[IFNAMSIZ];
 +	int wifi, v4, v6;
@@ -388,6 +391,19 @@ index 0000000000000000000000000000000000000000..909af14cb87085825b528c31006861ae
 +static Atom selection, opcode, embed, closemsg;
 +static GC gc;
 +static unsigned long colors[5], fg, bg;
++
++static enum mark
++mark(enum state s)
++{
++	switch (s) {
++	case DOWN: return SLASH;
++	case UNKNOWN: return BAR;
++	case OFFLINE: return CROSS;
++	case WAITING: return RING;
++	case READY: return DOT;
++	}
++	abort();
++}
 +
 +static void
 +sample(struct card *c, struct ifaddrs *list, unsigned flags, unsigned status)
@@ -728,10 +744,23 @@ index 0000000000000000000000000000000000000000..909af14cb87085825b528c31006861ae
 +		XDrawLine(d, w, gc, x+4*u, y+5*u, x+4*u, y+7*u);
 +	}
 +	XSetForeground(d, gc, colors[c->state]);
-+	if (c->state == DOWN || c->state == OFFLINE)
++	switch (mark(c->state)) {
++	case CROSS:
++		XDrawLine(d, w, gc, x+u, y+u, x+7*u, y+7*u);
++		/* FALLTHROUGH */
++	case SLASH:
 +		XDrawLine(d, w, gc, x+u, y+7*u, x+7*u, y+u);
-+	else
++		break;
++	case BAR:
++		XFillRectangle(d, w, gc, x+5*u, y+6*u, 3*u, u);
++		break;
++	case RING:
++		XDrawArc(d, w, gc, x+5*u, y+5*u, 3*u-1, 3*u-1, 0, 360*64);
++		break;
++	case DOT:
 +		XFillArc(d, w, gc, x+5*u, y+5*u, 3*u, 3*u, 0, 360*64);
++		break;
++	}
 +}
 +
 +static Window
@@ -1313,10 +1342,10 @@ index 0000000000000000000000000000000000000000..d14b5e09118a0c9c1b961c3cfb58cb91
 +}
 diff --git a/bsd/gui5/test-network-tray.c b/bsd/gui5/test-network-tray.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..9cdc50dea2b1ffc90769511e76f0fb337aee4632
+index 0000000000000000000000000000000000000000..6a79a5ce5522e5b36c0f0b2114645eb4680cc265
 --- /dev/null
 +++ b/bsd/gui5/test-network-tray.c
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,72 @@
 +/* Compile on OpenBSD with the same X11 flags as qubes-network-tray.c. */
 +#include <assert.h>
 +#include <arpa/inet.h>
@@ -1370,16 +1399,32 @@ index 0000000000000000000000000000000000000000..9cdc50dea2b1ffc90769511e76f0fb33
 +	assert(inet_pton(AF_INET, "169.254.2.1", &v4.sin_addr) == 1);
 +	sample(&eth, &a, IFF_UP, up);
 +	assert(eth.state == WAITING && !eth.v4);
++	/* dom0 tints tray icons with the label colour: each state needs its own shape */
++	assert(mark(DOWN) == SLASH && mark(UNKNOWN) == BAR && mark(OFFLINE) == CROSS &&
++	    mark(WAITING) == RING && mark(READY) == DOT);
++	for (int s = DOWN; s <= READY; s++)
++		for (int t = s + 1; t <= READY; t++)
++			assert(mark(s) != mark(t));
++	/* the hardware case: associated Wi-Fi with an IPv4 lease is a dot, not a slash */
++	struct sockaddr_in lease = { .sin_family = AF_INET };
++	struct ifaddrs w4 = { .ifa_name = wifi.name, .ifa_addr = (struct sockaddr *)&lease };
++	assert(inet_pton(AF_INET, "192.0.2.7", &lease.sin_addr) == 1);
++	sample(&wifi, &w4, IFF_UP, up);
++	assert(wifi.state == READY && mark(wifi.state) == DOT);
++	sample(&wifi, &w4, 0, 0);
++	assert(mark(wifi.state) == SLASH);
++	sample(&wifi, &w4, IFF_UP, IFM_AVALID);
++	assert(mark(wifi.state) == CROSS);
 +	puts("PASS Ethernet and Wi-Fi independent link and address states");
 +	return 0;
 +}
 diff --git a/bsd/pkg/VERSION b/bsd/pkg/VERSION
-index 2445495b130f732e03079253d1774c1251290017..662262d1fa05487e5982d85eaf69409a8cd3022d 100644
+index 2445495b130f732e03079253d1774c1251290017..864ec20b924f446f24d2f57352aebe6d4d37574e 100644
 --- a/bsd/pkg/VERSION
 +++ b/bsd/pkg/VERSION
 @@ -1 +1 @@
 -0.1.0.14
-+0.1.0.19
++0.1.0.20
 diff --git a/bsd/pkg/build-pkg-openbsd.sh b/bsd/pkg/build-pkg-openbsd.sh
 index a0855578ed637469e3de48501f1f22a935409ef8..f31c3dfd53066f917e5d46f4786584e765ea4f6b 100755
 --- a/bsd/pkg/build-pkg-openbsd.sh

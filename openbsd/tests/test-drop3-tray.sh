@@ -13,7 +13,7 @@ done
 for f in bsd/qubes-run-xorg bsd/build-openbsd.sh bsd/pkg/build-pkg-openbsd.sh; do
     sh -n "$f"
 done
-test "$(cat bsd/pkg/VERSION)" = 0.1.0.19
+test "$(cat bsd/pkg/VERSION)" = 0.1.0.20
 sed -n '/Network controller only for a GUI network provider/,/^[[:space:]]*) <\/dev\/null/p' bsd/qubes-run-xorg |
     sed -e 's|/usr/local/bin/qubesdb-read|./read|' \
         -e 's|/usr/bin/timeout 3 ||' \

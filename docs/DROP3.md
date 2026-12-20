@@ -14,10 +14,14 @@ The published Drop 2.2 image does not include this change.
 3. Right-click either icon for link information and current IPv4 and IPv6
    addresses without starting a scan. Click the icon again, choose **Close**
    or press Escape to dismiss the window.
-4. A gray slash means disabled. A red slash means no carrier or no association.
-   Blue means unknown. Amber means link up without a non-local address. Green
-   means link up with an address. Check the link state after submitting a
-   request. The helper does not test Internet access or identify the default route.
+4. The mark on each icon shows the link state: a slash means disabled, a cross
+   means no carrier or no association, a short bar means unknown, a ring means
+   link up without a non-local address, and a filled dot means link up with an
+   address. Qubes tints tray icons with the qube's label colour, so read the
+   shape rather than the colour. A Wi-Fi join shows **Authenticating...** until
+   the link comes up, or reports that it could not join (wrong passphrase or no
+   answer) after about 20 seconds. The helper does not test Internet access or
+   identify the default route.
 
 The initial Wi-Fi client supports visible networks with printable ASCII names
 and either open access or a personal WPA passphrase. It does not save new
@@ -44,7 +48,7 @@ The guest needs the Wi-Fi-enabled core package for joining networks.
 
 Apply [GUI patches 0001 through 0006](../common/gui-agent-bsd/) in order before
 following the [GUI build instructions](TESTER-GUIDE.md). The GUI package version
-is 0.1.0.19. The core version is 0.1.6.23. Set `FW80` to the verified OpenBSD 8.0 firmware directory with both iwm and iwx archives and SHA256.sig for an offline Wi-Fi image. The Drop 2.2 recipe ends at 0003.
+is 0.1.0.20. The core version is 0.1.6.23. Set `FW80` to the verified OpenBSD 8.0 firmware directory with both iwm and iwx archives and SHA256.sig for an offline Wi-Fi image. The Drop 2.2 recipe ends at 0003.
 
 Run `sh openbsd/tests/test-drop3-tray.sh` from the repository root to check
 patch application and startup. In the patched GUI tree on OpenBSD, run these
