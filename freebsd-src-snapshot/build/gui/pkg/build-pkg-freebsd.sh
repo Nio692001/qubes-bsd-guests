@@ -130,7 +130,10 @@ while read -r f; do
 	if [ -L "$S$f" ]; then echo "$f"; else echo "@(root,wheel,$(stat -f %Lp "$S$f")) $f"; fi
 done < $W/files > $W/plist
 echo "@dir(root,wheel,0755) /usr/local/share/qubes-gui" >> $W/plist
-pkg create -M $W/+MANIFEST -p $W/plist -r $S -o "$OUT" || die "pkg create"
+# libqubesdb.so comes with qubes-vm-agent, whose package does not list it as
+# provided; without the ignore, pkg records a requirement nothing satisfies
+# and an offline install refuses the GUI package.
+SHLIB_REQUIRE_IGNORE_GLOB='libqubesdb.so*' pkg create -M $W/+MANIFEST -p $W/plist -r $S -o "$OUT" || die "pkg create"
 P=$OUT/$NAME-$VER.pkg; [ -f "$P" ] || die "no $P"
 [ "$(stat -f %z "$P")" -le $CAP ] || die "$P over the size cap"
 cp $W/+MANIFEST "$OUT/$NAME-$VER.MANIFEST"; cp $W/plist "$OUT/$NAME-$VER.plist"
