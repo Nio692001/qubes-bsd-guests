@@ -42,7 +42,7 @@ The guest needs the Wi-Fi-enabled core package for joining networks.
 
 ## Build and test
 
-Apply [GUI patches 0001 through 0005](../common/gui-agent-bsd/) in order before
+Apply [GUI patches 0001 through 0006](../common/gui-agent-bsd/) in order before
 following the [GUI build instructions](TESTER-GUIDE.md). The GUI package version
 is 0.1.0.19. The core version is 0.1.6.23. Set `FW80` to the verified OpenBSD 8.0 firmware directory with both iwm and iwx archives and SHA256.sig for an offline Wi-Fi image. The Drop 2.2 recipe ends at 0003.
 

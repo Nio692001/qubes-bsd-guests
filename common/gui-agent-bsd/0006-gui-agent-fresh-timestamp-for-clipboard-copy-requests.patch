@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qubes BSD guests contributors <qubes-bsd-guests@users.noreply.invalid>
+Date: Sat, 19 Dec 2026 20:30:00 -0800
+Subject: [PATCH 6/6] gui-agent: fresh timestamp for clipboard copy requests
+
+Without uinput (BSD) the agent's X timestamp only moves with the X events
+it happens to see, so a copy request (Ctrl+Shift+C) could carry a time
+older than the selection owner's ownership time. An ICCCM owner such as
+xterm refuses that request, and the agent then sent dom0 no reply at all.
+Take a fresh server time before XConvertSelection, and answer a refused
+conversion with empty clipboard data.
+---
+diff --git a/gui-agent/vmside.c b/gui-agent/vmside.c
+--- a/gui-agent/vmside.c
++++ b/gui-agent/vmside.c
+@@ -1317,7 +1317,15 @@
+     if (g->log_level > 0)
+         fprintf(stderr, "selection event, target=%s\n",
+                 XGetAtomName(g->display, ev->target));
+-    if (ev->requestor != g->stub_win || ev->property != g->qprop)
++    if (ev->requestor != g->stub_win)
++        return;
++    if (ev->property == None) {
++        /* The owner refused the conversion: answer dom0 with an empty
++         * clipboard instead of leaving its request without a reply. */
++        send_clipboard_data(g->vchan, g->stub_win, NULL, 0, g->protocol_version);
++        return;
++    }
++    if (ev->property != g->qprop)
+         return;
+     XGetWindowProperty(g->display, ev->requestor, g->qprop, 0, 0, 0,
+             AnyPropertyType, &type, &format, &len,
+@@ -2630,6 +2638,8 @@
+     }
+ }
+ 
++static Time fresh_server_time(Ghandles * g);
++
+ #define CLIPBOARD_4WAY
+ static void handle_clipboard_req(Ghandles * g, XID winid)
+ {
+@@ -2647,6 +2657,10 @@
+         send_clipboard_data(g->vchan, winid, NULL, 0, g->protocol_version);
+         return;
+     }
++    /* g->time only moves with the X events the agent sees. Without uinput
++     * (BSD) it can be older than the owner's selection time, and an ICCCM
++     * owner such as xterm refuses a request older than its ownership. */
++    g->time = fresh_server_time(g);
+     XConvertSelection(g->display, Clp, g->targets, g->qprop, g->stub_win, g->time);
+ }
+ 
+-- 
+2.47.0
+
