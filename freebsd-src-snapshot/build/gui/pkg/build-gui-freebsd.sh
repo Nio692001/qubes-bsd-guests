@@ -1,6 +1,6 @@
 #!/bin/sh
 # build-gui-freebsd.sh -- the Qubes GUI agent for FreeBSD 15.1, built on a FreeBSD 15.1 builder.
-# GUISRC: qubes-gui-agent-linux with common/gui-agent-bsd patches 0001 to 0005 applied in order.
+# GUISRC: qubes-gui-agent-linux with common/gui-agent-bsd patches 0001 to 0006 applied in order.
 # GUICOMMON: qubes-gui-common (for its include/ headers); default beside GUISRC.
 # XROOT: a staging root the X packages were installed into with pkg -r (xorg-server, libX11,
 #        libXdamage, libXcomposite, libXcursor, libXfixes, libXrandr, libXpm, png, libunistring,

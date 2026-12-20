@@ -31,7 +31,7 @@ contents, permissions and launcher behavior offline.
 
 `pkg/` holds the FreeBSD GUI package recipe (from Drop 3; release 1's
 package was prebuilt outside this tree). Apply `common/gui-agent-bsd`
-patches 0001 through 0005 to upstream `qubes-gui-agent-linux`, then:
+patches 0001 through 0006 to upstream `qubes-gui-agent-linux`, then:
 
 1. `pkg/build-gui-freebsd.sh` compiles the agent, the Xorg drivers and the
    helpers into `OUT` (inputs `GUISRC`, `GUICOMMON`, `XROOT`).
