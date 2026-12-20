@@ -15,6 +15,7 @@ case "$#:${1:-}" in
 	echo "Mount msdosfs ESP read-only, require /EFI/BOOT/BOOTX64.EFI for PVH via ovmfxen"
 	echo "Run ufs-trim.sh on unmounted UFS (trim: (-t) enabled), mount root"
 	echo "Offline pkg add from PKGDIR: $packages (audio required), LAB_REPO=$LAB_REPO"
+	echo "Restore package-owned /usr/share/skel files that differ from the package database (from STOCK_ROOT, default /)"
 	echo "quiet-login.sh, qubes-fbsd-kernel enable hvm (switch with qubes-fbsd-kernel enable pvh)"
 	echo "Clean caches, logs and temporary files, zero free space, detach and hash raw and gz"
 	echo "MKIMG-FBSD-REL DRY-RUN OK"
@@ -93,6 +94,26 @@ if [ -n "${TRAY_ROOT:-}" ]; then
         install -m "$mode" "$TRAY_ROOT$bindir/$f" "$M$bindir/$f"
     done
 fi
+# The stock login files are package-owned (FreeBSD-utilities). A base image
+# with edited copies is repaired from STOCK_ROOT (default: this FreeBSD 15.1
+# builder), and only with a copy whose SHA-256 matches the image's own
+# package database. Then pkg check -s stays clean for them.
+skelsums=$(mktemp)
+pkg -r "$M" query '%Fp %Fs' FreeBSD-utilities > "$skelsums" || die "cannot read FreeBSD-utilities"
+fixed=0
+while read -r f sum; do
+	case $f in /usr/share/skel/*) ;; *) continue ;; esac
+	want=${sum#1\$}
+	[ "$(sha256 -q "$M$f" 2>/dev/null)" = "$want" ] && continue
+	src=${STOCK_ROOT:-}$f
+	[ "$(sha256 -q "$src" 2>/dev/null)" = "$want" ] || { rm -f "$skelsums"; die "no stock copy of $f"; }
+	cat "$src" > "$M$f" || { rm -f "$skelsums"; die "cannot restore $f"; }
+	echo "restored stock $f"
+	fixed=$((fixed + 1))
+done < "$skelsums"
+rm -f "$skelsums"
+pkg -r "$M" check -s FreeBSD-utilities >/dev/null 2>&1 || die "FreeBSD-utilities files differ from the package database"
+echo "STOCK-SKEL OK restored $fixed"
 sh "$H/base/quiet-login.sh" "$M"
 QUBES_ROOT="$M" "$M/usr/local/sbin/qubes-fbsd-kernel" enable hvm
 grep -qx hvm "$M/var/db/qubes/fbsd-kernel.enabled" || die "HVM selection failed"
