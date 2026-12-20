@@ -19,10 +19,10 @@ index cb3282d149ee83a342707bc7c8a79415036d9c43..15a65ca63d4c7f504a34fdcfe601a158
  install -m 644 "$T/bsd/gui5/kshrc" "$O/usr/local/share/qubes-gui/kshrc"
 diff --git a/bsd/gui5/network-control.h b/bsd/gui5/network-control.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e80e4ebeb95628eec00c1770e9c974c82bb82c46
+index 0000000000000000000000000000000000000000..34870bca69d838e9371c96b4f77e24c300c9ea02
 --- /dev/null
 +++ b/bsd/gui5/network-control.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,59 @@
 +/* Private, inherited stream between the session tray and its controller. */
 +#include <sys/socket.h>
 +#include <net/if.h>
@@ -31,9 +31,8 @@ index 0000000000000000000000000000000000000000..e80e4ebeb95628eec00c1770e9c974c8
 +#include <unistd.h>
 +
 +#define NETWORKS 48
-+#ifdef __FreeBSD__
++/* A join whose link did not come up: wrong passphrase or no answer. */
 +#define AUTH_TIMEOUT (-1)
-+#endif
 +enum operation { DISCOVER = 1, JOIN, AUTO, DISCONNECT };
 +struct network {
 +	char ssid[33];
@@ -85,10 +84,10 @@ index 0000000000000000000000000000000000000000..e80e4ebeb95628eec00c1770e9c974c8
 +}
 diff --git a/bsd/gui5/qubes-network-control.c b/bsd/gui5/qubes-network-control.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..df6c097e2f189b165fe2a67827f5ee8583a7c155
+index 0000000000000000000000000000000000000000..5171a8cfe1303e2a536f733b88c8d4f4130ebeb1
 --- /dev/null
 +++ b/bsd/gui5/qubes-network-control.c
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,253 @@
 +/* Root session launcher. No display access, public socket or doas rule. */
 +#include <sys/types.h>
 +#include <sys/ioctl.h>
@@ -112,6 +111,7 @@ index 0000000000000000000000000000000000000000..df6c097e2f189b165fe2a67827f5ee85
 +#include <stdlib.h>
 +#include <stdio.h>
 +#include <fcntl.h>
++#include <ifaddrs.h>
 +#include "network-control.h"
 +
 +static int
@@ -209,6 +209,36 @@ index 0000000000000000000000000000000000000000..df6c097e2f189b165fe2a67827f5ee85
 +	return primed;
 +}
 +
++/* OpenBSD reports the link up only once the WPA handshake has completed. */
++static int
++link_up(const char *name)
++{
++	struct ifaddrs *list;
++	int up = 0;
++	if (getifaddrs(&list))
++		return 0;
++	for (struct ifaddrs *a = list; a; a = a->ifa_next)
++		if (a->ifa_addr && a->ifa_addr->sa_family == AF_LINK &&
++		    a->ifa_data && !strcmp(a->ifa_name, name))
++			up = LINK_STATE_IS_UP(((struct if_data *)a->ifa_data)->ifi_link_state);
++	freeifaddrs(list);
++	return up;
++}
++
++static int (*link_check)(const char *) = link_up;
++static int join_steps = 40;	/* half seconds: 20 s for association and keys */
++
++static int
++associated(const char *name)
++{
++	for (int i = 0; i < join_steps; i++) {
++		if (link_check(name))
++			return 1;
++		usleep(500000);
++	}
++	return link_check(name);
++}
++
 +#endif
 +
 +static int
@@ -257,6 +287,10 @@ index 0000000000000000000000000000000000000000..df6c097e2f189b165fe2a67827f5ee85
 +	/* OpenBSD accepts one address family per invocation. */
 +	if (!run((char *[]){"/sbin/ifconfig", name, "inet", "autoconf", "up", NULL}, NULL))
 +		return 0;
++	/* qubes-wifi-key only stores the key: a wrong passphrase shows up as a
++	 * link that never comes up, so report it instead of "requested". */
++	if (q->op == JOIN && !associated(name))
++		return AUTH_TIMEOUT;
 +	return run((char *[]){"/sbin/ifconfig", name, "inet6", "autoconf", NULL}, NULL);
 +#endif
 +}
@@ -309,10 +343,10 @@ index 0000000000000000000000000000000000000000..df6c097e2f189b165fe2a67827f5ee85
 +}
 diff --git a/bsd/gui5/qubes-network-tray.c b/bsd/gui5/qubes-network-tray.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..3fc01724d3d006e453ff96d933930c537d3b4e94
+index 0000000000000000000000000000000000000000..909af14cb87085825b528c31006861aed058287f
 --- /dev/null
 +++ b/bsd/gui5/qubes-network-tray.c
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,607 @@
 +/* OpenBSD sys-net link indicators. Network requests use an inherited channel. */
 +#include <sys/types.h>
 +#include <sys/socket.h>
@@ -392,10 +426,8 @@ index 0000000000000000000000000000000000000000..3fc01724d3d006e453ff96d933930c53
 +static const char *
 +label(const struct card *c)
 +{
-+#ifdef __FreeBSD__
 +	if (busy == c && waiting && request.op == JOIN)
 +		return "Authenticating...";
-+#endif
 +	switch (c->state) {
 +	case DOWN: return "Interface disabled";
 +	case UNKNOWN: return "Link status unknown";
@@ -484,10 +516,8 @@ index 0000000000000000000000000000000000000000..3fc01724d3d006e453ff96d933930c53
 +		connected = 0;
 +		finish("Controller unavailable");
 +	}
-+#ifdef __FreeBSD__
 +	else if (r.ok == AUTH_TIMEOUT)
-+		finish("Wi-Fi authentication timed out. Check sign-in and retry.");
-+#endif
++		finish("Could not join: wrong passphrase or no answer. Retry.");
 +	else if (!r.ok)
 +		finish("Request failed. Check the adapter and try again.");
 +	else if (request.op == DISCOVER) {
@@ -498,6 +528,7 @@ index 0000000000000000000000000000000000000000..3fc01724d3d006e453ff96d933930c53
 +		finish(r.count ? "Select a network" : "No visible networks. Try scanning again.");
 +	} else
 +		finish(request.op == DISCONNECT ? "Disconnect requested" :
++		    request.op == JOIN ? "Joined. Check the address above." :
 +		    "Connection requested. Check link status above.");
 +}
 +
@@ -925,15 +956,25 @@ index 0000000000000000000000000000000000000000..3fc01724d3d006e453ff96d933930c53
 +}
 diff --git a/bsd/gui5/test-network-control.c b/bsd/gui5/test-network-control.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..53c50075a417054c0c88606d7a4f41e6a6355c13
+index 0000000000000000000000000000000000000000..1a287d988b1969a1cc9406a26cf38934250f5bfc
 --- /dev/null
 +++ b/bsd/gui5/test-network-control.c
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,63 @@
 +/* No network calls. Test the same filters used by the session controller. */
 +#include <assert.h>
 +#define main controller_main
 +#include "qubes-network-control.c"
 +#undef main
++
++#ifndef __FreeBSD__
++static int checks, up_after;
++static int
++fake_link(const char *name)
++{
++	(void)name;
++	return ++checks > up_after;
++}
++#endif
 +
 +int
 +main(void)
@@ -969,6 +1010,16 @@ index 0000000000000000000000000000000000000000..53c50075a417054c0c88606d7a4f41e6
 +	n.nr_nwid[0] = '\n';
 +	add_network(&r, &n);
 +	assert(r.count == 2);
++#ifndef __FreeBSD__
++	/* a join is reported only once the link comes up */
++	link_check = fake_link;
++	join_steps = 6;
++	up_after = 3;
++	assert(associated("iwm0") && checks == 4);
++	checks = 0;
++	up_after = 100;
++	assert(!associated("iwm0") && checks == 7);
++#endif
 +	puts("PASS media, operation and scan list checks");
 +	return 0;
 +}
@@ -1262,10 +1313,10 @@ index 0000000000000000000000000000000000000000..d14b5e09118a0c9c1b961c3cfb58cb91
 +}
 diff --git a/bsd/gui5/test-network-tray.c b/bsd/gui5/test-network-tray.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..374c4b0ca0fd71af56cc03c2913b9bf0a617f851
+index 0000000000000000000000000000000000000000..9cdc50dea2b1ffc90769511e76f0fb337aee4632
 --- /dev/null
 +++ b/bsd/gui5/test-network-tray.c
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,56 @@
 +/* Compile on OpenBSD with the same X11 flags as qubes-network-tray.c. */
 +#include <assert.h>
 +#include <arpa/inet.h>
@@ -1299,7 +1350,6 @@ index 0000000000000000000000000000000000000000..374c4b0ca0fd71af56cc03c2913b9bf0
 +	assert(!strcmp(label(&wifi), "Not associated") && !wifi.v4 && !wifi.v6);
 +	sample(&wifi, &a, IFF_UP, up);
 +	assert(wifi.state == WAITING);
-+#ifdef __FreeBSD__
 +	busy = &wifi;
 +	waiting = 1;
 +	request.op = JOIN;
@@ -1308,7 +1358,6 @@ index 0000000000000000000000000000000000000000..374c4b0ca0fd71af56cc03c2913b9bf0
 +	waiting = 0;
 +	busy = NULL;
 +	assert(!strcmp(label(&wifi), "Link up, waiting for address"));
-+#endif
 +	assert(inet_pton(AF_INET6, "2001:db8::1", &v6.sin6_addr) == 1);
 +	sample(&wifi, &a, IFF_UP, up);
 +	sample(&eth, &a, IFF_UP, IFM_AVALID);
