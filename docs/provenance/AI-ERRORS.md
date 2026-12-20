@@ -82,3 +82,62 @@ records; the model is named only where those records name it.
 
 New entries are added as they are found. Each names the model from the commit's `AI-Model`
 trailer or the session record, and links the session record in [sessions/](sessions/).
+
+### 19 December: Drop 2.2 and 2.2b shipped a GUI agent built without part of published patch 0001 (OpenBSD)
+
+1. **Model:** not established. The builds came from a development tree on the build machine.
+2. **What was wrong:** the shipped `qubes-gui` was compiled from a source tree that lacked the
+   clipboard timestamp hunks of patch 0001, so the binary did not match the published patches.
+3. **How it was caught:** the first clean Drop 3 build from the published tree, by Claude Opus 5.5
+   (build session), compared the builder's source with the patch.
+4. **Fix:** Drop 3 builds only from the published patches, applied to pristine source.
+
+### 19 December: copying out of a BSD qube sent dom0 nothing (OpenBSD, FreeBSD)
+
+1. **Model:** not established for the original port; the 13 December clipboard fix (patch 0001)
+   covered only the paste-in direction.
+2. **What was wrong:** without a virtual input device the agent's X timestamp only moves with the
+   events it sees. A copy request (Ctrl+Shift+C) went out with an old time, the owning program
+   refused it, and the agent never answered dom0, so dom0 showed the wrong notice.
+3. **How it was caught:** the owner's hardware test of Drop 3, with a Linux qube on the same dom0
+   as a control. The cause was then shown red/green under a private X server by Claude Opus 5.5.
+4. **Fix:** patch 0006 takes a fresh server timestamp for copy requests.
+
+### 19 December: Drop 3 tray faults found on hardware (OpenBSD, FreeBSD)
+
+1. **Model:** Codex (the 17 December tray sessions); the model is not recorded in this tree.
+2. **What was wrong:**
+   2a. OpenBSD reported a join as successful as soon as the key was stored, so a wrong passphrase
+       gave no failure notice. FreeBSD waited at "Authenticating..." with no time limit.
+   2b. FreeBSD started an active scan when the Wi-Fi window opened while associated. The Intel
+       card leaves the network to scan, so the link dropped shortly after a join while the old
+       address stayed and the icon still looked connected (cause inferred from code and timing).
+   2c. The FreeBSD passphrase prompt never took keyboard focus, so Connect could do nothing.
+   2d. FreeBSD never sent an IPv6 router solicitation, so it had no IPv6 address.
+3. **How it was caught:** the owner at the test laptop, 19 December, working through the pending
+   hardware checks; readings from inside the test qubes by Claude Opus 5.5.
+4. **Fix:** bounded join with a clear failure message on both systems, no active scan while
+   associated, focus handling in the prompt, IPv6 autoconfiguration after DHCP (fix round
+   commits of 19 December). Still to be confirmed on hardware.
+
+### 19 December: release build faults in the Drop 3 FreeBSD recipes
+
+1. **Model:** Codex (17 December) for the image assembler; Claude Opus 5.5 (19 December build
+   session) for the GUI package recipe.
+2. **What was wrong:** the image assembler's tray step copied `qubes-run-xorg` into a directory
+   that does not exist and overwrote a packaged file; the first GUI package build declared a
+   library dependency that nothing provides; the Drop 3 notes named the test hardware.
+3. **How it was caught:** the clean release build (image install refused the package) and the
+   release test's hygiene check.
+4. **Fix:** commits `ee8d758`, the recipe's library setting, and a renamed heading.
+
+### 19 December: a test helper restarted a test qube after cleanup
+
+1. **Model:** Claude Opus 5.5 (directing session).
+2. **What was wrong:** to help with the clipboard check, the session opened a terminal in the test
+   network qube with `qvm-run` but without `--no-autostart`. When the test job's cleanup stopped
+   that qube, the waiting command started it again, and the owner's real network qube came back
+   without its Wi-Fi card.
+3. **How it was caught:** the session's own check of the test machine after the job ended.
+4. **Fix:** the helper was stopped and the three network qubes were restarted; the test job now
+   opens that terminal itself with `--no-autostart`. Only test machines were affected.
