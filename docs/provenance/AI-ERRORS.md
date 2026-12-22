@@ -204,3 +204,26 @@ were read directly on 20 December to check them.
    the public tree then had every 0.1.3.19 file with unchanged modes and passed the package test
    (49 of 49). The other differences from 0.1.3.19 are comments and docstrings that were removed
    for the public tree, and one hash pin that follows them.
+
+### 21 December: release preparation did not follow the previous release's steps
+
+1. **Model:** Claude Opus 5.5 (directing session).
+2. **What was wrong:**
+   2a. It wrote a new signing handoff from an older one instead of following the previous
+       release's steps as recorded, and told the owner to copy files by hand.
+   2b. It sent the packages to the signing qube as loose files instead of one uniquely named
+       folder, as earlier releases did; the copy stopped on a file left from the last release.
+   2c. It gave the owner a command with a placeholder path to fill in.
+   2d. It copied a command block whose first line, `set -eu`, closes an interactive terminal
+       at the first error, so the owner saw only a flash of output.
+   2e. It copied the returned signed packages instead of moving them and filled the release
+       lab's disk.
+   2f. Its first cut of the session record kept an internal ticket number and a truncated
+       machine name from two sub-session titles, and it committed that before reading the
+       release test's result, which its command chain had hidden.
+3. **How it was caught:** 2a to 2d by the owner while running the steps; 2e by the session's
+   own disk check after the copy; 2f by the release test's hygiene check, before any push.
+4. **Fix:** the steps were redone the earlier way (one named folder each way, real paths, the
+   block wrapped so an error does not close the terminal), the duplicate copies were removed
+   after a byte comparison, and the owner made "follow the previous release's process with only
+   the inputs changed" a standing rule. No released file was affected.
