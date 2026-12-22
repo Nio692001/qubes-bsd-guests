@@ -35,10 +35,10 @@ if bl_opn_stage_netvm "$S" "$H" "$W/og" > "$W/out" 2>&1; then
 	bad=
 	for x in 555:/opt/qubes/bin/qubes-netvm-setup-opnsense 444:/usr/local/etc/inc/plugins.inc.d/qubes.inc 555:/usr/local/etc/rc.syshook.d/newwanip/50-qubes-newwanip \
 	         555:/opt/qubes/bin/qubes-firewall-pf 444:/opt/qubes/lib/python/qubesdb.py 444:/opt/qubes/lib/python/qubesagent/firewall.py 444:/opt/qubes/lib/python/qubesagent/__init__.py \
-	         555:/opt/qubes/bin/qubes-updates-proxy 555:/etc/qubes-rpc/qubes.UpdatesProxy 444:/etc/qubes/rpc-config/qubes.UpdatesProxy 555:/opt/qubes/bin/qubes-sync-time 555:/etc/qubes-rpc/qubes.SetDateTime; do
+	         555:/opt/qubes/bin/qubes-updates-proxy 555:/etc/qubes-rpc/qubes.UpdatesProxy 444:/etc/qubes/rpc-config/qubes.UpdatesProxy 555:/opt/qubes/bin/qubes-sync-time 555:/etc/qubes-rpc/qubes.SetDateTime 444:/etc/qubes/rpc-config/qubes.SetDateTime; do
 		[ -f "$S${x#*:}" ] && [ "$(mode "$S${x#*:}")" = "${x%%:*}" ] || bad="$bad ${x#*:}"
 	done
-	[ -z "$bad" ] && ok "N1 net-qube runtime staged: 3 OG files + 8 pinned shared files + __init__.py, modes as set" || no "N1 missing/mode:$bad"
+	[ -z "$bad" ] && ok "N1 net-qube runtime staged: 3 OG files + 9 pinned shared files + __init__.py, modes as set" || no "N1 missing/mode:$bad"
 	cmp -s "$S/opt/qubes/bin/qubes-firewall-pf" "$H/flavor/freebsd/opt/qubes/bin/qubes-firewall-pf" && ok "N2 qubes-firewall-pf is the FreeBSD flavor's bytes" || no "N2"
 	[ ! -s "$S/opt/qubes/lib/python/qubesagent/__init__.py" ] && ok "N3 qubesagent/__init__.py empty" || no "N3"
 else no "N1 staging failed: $(tr '\n' '|' < "$W/out")"; fi

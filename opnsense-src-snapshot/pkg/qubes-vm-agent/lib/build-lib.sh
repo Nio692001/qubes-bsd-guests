@@ -51,7 +51,8 @@ a0b8c709cc12e28af3c5feeee9756f4a821c2513df7ab2ea3e96d9f0333286d2 555 /opt/qubes/
 7c07ef7f27c7322d5e97df7d648028f7dfb2615cf0972c607dd5443ba057ad1d 555 /etc/qubes-rpc/qubes.UpdatesProxy
 a7c87604a3f99e9b18cedfb4c7aa96f6b69d32f97e76f72b231ef2714833d57a 444 /etc/qubes/rpc-config/qubes.UpdatesProxy
 a383be1e3df79329a71ab8c2e6f18605b93d6c3a75417435acfd2cffeb039cc2 555 /opt/qubes/bin/qubes-sync-time
-aeddb04085e308f49399215c0bbae3a1b46561a2ab17e9d9ae43a567717906f1 555 /etc/qubes-rpc/qubes.SetDateTime'
+aeddb04085e308f49399215c0bbae3a1b46561a2ab17e9d9ae43a567717906f1 555 /etc/qubes-rpc/qubes.SetDateTime
+83a52a33fa1024898ae85d27b565b7dd2a14b41bfc18a59dfdc2f82a41d317d7 444 /etc/qubes/rpc-config/qubes.SetDateTime'
 
 # OPNsense net-qube runtime
 bl_opn_stage_netvm() {
