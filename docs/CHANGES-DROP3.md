@@ -1,10 +1,10 @@
 # Drop 3
 
-`qubes-template-openbsd-8` **TODO(version)** targets OpenBSD 8.0 with Xen
+`qubes-template-openbsd-8` **8.0.3-1** targets OpenBSD 8.0 with Xen
 kernel **8.0.35.12**, virtual machine (VM) agent **0.1.6.23** and graphical
 user interface (GUI) agent **0.1.0.20**.
 
-`qubes-template-freebsd-15` **TODO(version)** targets FreeBSD 15.1 with Xen
+`qubes-template-freebsd-15` **15.1.1-1** targets FreeBSD 15.1 with Xen
 kernel **15.1.0.4**, VM agent **0.1.4.18** and GUI agent **0.1.0.12**.
 
 The OPNsense agent package `qubes-vm-agent-opnsense` is **0.1.3.20**
