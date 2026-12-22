@@ -145,13 +145,60 @@ interface enabled. Choose **Scan networks** to refresh the list and retry.
    This reconnect reused the live session. It did not exercise another
    passphrase entry or verify the cause of the first timeout.
 
-## Pending on hardware
+## Hardware checks on 2026-12-19
 
-1. Check first-attempt reliability and the authentication label on the Intel 8265.
-2. Test Wi-Fi scanning, cancellation, joining, incorrect input and disconnection.
-   Confirm the helper reports the actual association and lease state.
-3. Test wired automatic configuration and cable removal with Wi-Fi still
-   associated. Check both adapters and downstream routing independently.
-4. Restart the graphical session and check for duplicates. Verify that a
-   downstream qube shows no unwanted icons. The published PVH passthrough
-   limitations still apply.
+Two rounds used test copies of both templates on the same Qubes OS 4.3
+laptop. The test network qube had direct access to the Intel 8265 Wi-Fi
+card. Both systems detected the ASIX AX88179 Universal Serial Bus (USB) 3
+Ethernet dock in the first round, as `axen0` on OpenBSD and `ue0` on FreeBSD.
+
+### First round
+
+1. Both systems showed one Wi-Fi icon and one Ethernet icon, still one
+   each after a restart, and **Cancel** worked.
+2. A wrong passphrase gave no clear notice on OpenBSD and left FreeBSD
+   showing **Authenticating...**. After a successful OpenBSD join, the
+   connected dot looked red, probably because the Qubes administrative
+   domain (dom0) tints tray icons with the qube's label colour. The tray
+   now draws each state as a shape as well.
+3. FreeBSD lost the link 13 seconds after joining. A foreground scan by
+   the tray while connected was the likely cause, but this was not
+   confirmed. FreeBSD also sent no router solicitation, so it got no
+   global Internet Protocol version 6 (IPv6) address. **Connect** failed
+   once because the passphrase prompt lacked keyboard focus.
+4. On both systems Ctrl+Shift+C showed the wrong notice, so copy and
+   paste looked reversed; a Linux qube on the same machine behaved
+   correctly. A test without the Qubes display showed the cause: the
+   graphical agent requested the selected text with a stale timestamp,
+   the application refused it, and the agent sent dom0 no reply.
+
+### Retest after the fixes
+
+The tester confirmed the following at the screen after the fixes in
+`15c98f6` through `cd3cf74`.
+
+1. Both systems showed one Wi-Fi icon and one Ethernet icon, including
+   after a restart. The disconnected icon showed a red slash.
+2. On both systems a wrong passphrase produced **Could not join: wrong
+   passphrase or no answer. Retry.** after about 20 seconds. The right
+   passphrase joined the network. **Disconnect** brought back the slash.
+3. On FreeBSD **Connect** worked and the link stayed up for more than
+   two minutes. Wi-Fi had both a link-local IPv6 address and a global
+   address configured from router advertisements.
+4. On both systems Ctrl+Shift+C reported **copied to global clipboard**.
+   Ctrl+Shift+V pasted the text into a Linux qube.
+
+To test in xterm with `XTerm*selectToClipboard` enabled, select text with
+the mouse to copy it, then press Ctrl+Shift+C. Ctrl+C stops the foreground program.
+
+## Not yet tested
+
+1. Unplugging the Ethernet cable while Wi-Fi stays connected. The only
+   cable on the test laptop carried its own test connection, so it stayed
+   in place.
+2. **Known display limitation.** The tray does not show the name of the
+   network you joined.
+3. **Passthrough limitation.** The published paravirtualized hardware
+   (PVH) restrictions still apply. Keep the network qube in hardware
+   virtual machine (HVM) mode for Peripheral Component Interconnect
+   (PCI) device passthrough.
