@@ -200,7 +200,7 @@ were read directly on 20 December to check them.
 3. **How it was caught:** by Claude Opus 5.5 while building OPNsense 0.1.3.20 from the public
    tree for Drop 3: the package build's file-list guard refused the result because files of
    0.1.3.19 were missing.
-4. **Fix:** commit `5dda442` adds the five files and the shared-list line. The 0.1.3.20 build from
+4. **Fix:** commit `4b9e482` adds the five files and the shared-list line. The 0.1.3.20 build from
    the public tree then had every 0.1.3.19 file with unchanged modes and passed the package test
    (49 of 49). The other differences from 0.1.3.19 are comments and docstrings that were removed
    for the public tree, and one hash pin that follows them.

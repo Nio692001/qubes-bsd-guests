@@ -175,7 +175,7 @@ Ethernet dock in the first round, as `axen0` on OpenBSD and `ue0` on FreeBSD.
 ### Retest after the fixes
 
 The tester confirmed the following at the screen after the fixes in
-`15c98f6` through `cd3cf74`.
+`9d10d93` through `1f16e99`.
 
 1. Both systems showed one Wi-Fi icon and one Ethernet icon, including
    after a restart. The disconnected icon showed a red slash.
