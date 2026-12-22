@@ -184,3 +184,23 @@ were read directly on 20 December to check them.
    development qube's firewall (both models had first relied on search tools: Codex's ran on
    its provider's servers, Claude's page fetch was blocked).
 6. **Fix:** corrected in the chat and in the project's notes. No code or release change.
+
+### 21 December: the published OPNsense source missed five root-only service settings
+
+1. **Model:** not recorded. The fix was made on 17 December by Antigravity in the development
+   repository; the public FreeBSD 15.1 release 1 commit `a9d04ce`, which predates the provenance
+   trailers, carried it into `freebsd-src-snapshot` but not into `opnsense-src-snapshot`.
+2. **What was wrong:** the released `qubes-vm-agent-opnsense` 0.1.3.19 package ships five
+   `rpc-config` files with `force-user='root'` (`qubes.InstallUpdatesGUI`, `qubes.PostInstall`,
+   `qubes.SetDateTime`, `qubes.USBAttach`, `qubes.USBDetach`), but the published OPNsense source
+   did not have them. A package built from the public source by following the OPNsense guide ran
+   those five services as the normal user, so they failed. The release checks built and tested
+   the package from the development repository, not from the published snapshot, so they did
+   not see the gap.
+3. **How it was caught:** by Claude Opus 5.5 while building OPNsense 0.1.3.20 from the public
+   tree for Drop 3: the package build's file-list guard refused the result because files of
+   0.1.3.19 were missing.
+4. **Fix:** commit `5dda442` adds the five files and the shared-list line. The 0.1.3.20 build from
+   the public tree then had every 0.1.3.19 file with unchanged modes and passed the package test
+   (49 of 49). The other differences from 0.1.3.19 are comments and docstrings that were removed
+   for the public tree, and one hash pin that follows them.
