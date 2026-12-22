@@ -191,14 +191,32 @@ The tester confirmed the following at the screen after the fixes in
 To test in xterm with `XTerm*selectToClipboard` enabled, select text with
 the mouse to copy it, then press Ctrl+Shift+C. Ctrl+C stops the foreground program.
 
+## Final checks on 2026-12-21
+
+1. The final OpenBSD and FreeBSD template images were each imported as a
+   new template with an app qube and no network, and booted in HVM and
+   PVH modes. In every case `qubes.PostInstall`, session readiness and a
+   user xterm worked, no tray ran in the plain qube, and the installed
+   packages were the Drop 3 versions. OpenBSD's agent process groups and
+   FreeBSD's audio and package checksums also passed.
+2. On a copy of an OPNsense test qube with no network, agent 0.1.3.20
+   installed with correct checksums and the five root-only service
+   settings. With the USB 3 dock attached, OPNsense listed the dock at
+   high speed and the `axge` driver attached, but it then reported
+   `attaching PHYs failed`, so no `ue` Ethernet interface appeared.
+   FreeBSD 15.1 created `ue0` for the same dock on 19 December. The cause
+   is not known yet.
+
 ## Not yet tested
 
 1. Unplugging the Ethernet cable while Wi-Fi stays connected. The only
    cable on the test laptop carried its own test connection, so it stayed
    in place.
-2. **Known display limitation.** The tray does not show the name of the
+2. **OPNsense USB Ethernet.** OPNsense detects the USB 3 dock but gives
+   no Ethernet interface for it (see the final checks above).
+3. **Known display limitation.** The tray does not show the name of the
    network you joined.
-3. **Passthrough limitation.** The published paravirtualized hardware
+4. **Passthrough limitation.** The published paravirtualized hardware
    (PVH) restrictions still apply. Keep the network qube in hardware
    virtual machine (HVM) mode for Peripheral Component Interconnect
    (PCI) device passthrough.

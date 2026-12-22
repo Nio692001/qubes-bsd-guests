@@ -63,7 +63,8 @@ The OPNsense agent package `qubes-vm-agent-opnsense` is **0.1.3.20**
     against the installed package's checksums.
 17. **OPNsense agent 0.1.3.20** Only two Drop 3 changes apply to
     OPNsense, which manages its own networking and has no tray. The USB 3
-    packet size fix (entry 13) is included. The source in
+    packet size fix (entry 13) is included: OPNsense now lists the dock,
+    but no Ethernet interface appears yet (see DROP3.md). The source in
     `opnsense-src-snapshot` now also has the five `force-user='root'`
     service settings (`qubes.PostInstall`, `qubes.SetDateTime`,
     `qubes.InstallUpdatesGUI`, `qubes.USBAttach`, `qubes.USBDetach`).
