@@ -25,6 +25,8 @@
 #              62-qubes-sync-time; private xl + xenstore-{read,write,list,rm,exists} from XL_TOOLS_ROOT (default /usr/local) with
 #              their libraries (OPN_PRIVATE_XL=0: none). 50-qubes: the pinned v5 (OG's copy when it is v5; OPN_START_HOOK=guest ships
 #              OG's copy unpinned). A missing OG net-qube file fails the build unless OPN_GUEST_PARTIAL=1.
+# 0.1.4.18 / OPNsense 0.1.3.20 (2026-12-21, Drop 3):
+#   usb        qvhci-import presents the high-speed control packet size for USB 3 devices (as FreeBSD 0.1.4.17)
 #   clean-room build knobs:
 #        FROM_SOURCE=1          agents root from build/build-agents-from-source.sh: libxenvchan verified against
 #                               BUILD-XENVCHAN.sha256, FreeBSD deps from the build host's pkg database when AGENTS_ROOT has none
@@ -37,7 +39,7 @@ set -u
 FL=${1:?usage: build-pkg.sh FLAVOR AGENTS_ROOT OUTDIR [OPN_GUEST]}; AR=${2:?agents root}; OUT=${3:?outdir}; OG=${4:-}
 H=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$H/../.." && pwd)
 case $FL in
-opnsense) VER=${PKGVER:-0.1.3.19} ;;
+opnsense) VER=${PKGVER:-0.1.3.20} ;;
 *) VER=${PKGVER:-$(cat "$H/VERSION")} ;;
 esac
 die() { echo "BUILD-PKG FAIL: $*"; exit 1; }
@@ -79,6 +81,7 @@ freebsd)
 		chmod $m $S$f || die "mode $f"
 	done <<'EOSHARE'
 3c53c9f2c12a823589d6b4f354cffa8c4d82fe375f8094da5e2632268d6358ae 555 /etc/qubes-rpc/qubes.SetDateTime
+83a52a33fa1024898ae85d27b565b7dd2a14b41bfc18a59dfdc2f82a41d317d7 444 /etc/qubes/rpc-config/qubes.SetDateTime
 0168161a3322ac7ea3ade21822731ac415da5c9787749918a9ce2f9a54c66eff 555 /opt/qubes/bin/qubes-sync-time
 5784c057a2b4841c871b77346c8dfc85f4baebcaa1e61710fb8d58f2c34faf19 555 /usr/local/etc/rc.d/qubes_sync_time
 977179f4bd8d2ed15effb9e073eff67532929e217a6aa170692ebce27db2b2a3 555 /opt/qubes/sbin/qubes-rw-setup

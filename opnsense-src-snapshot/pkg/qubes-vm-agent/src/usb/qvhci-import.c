@@ -45,7 +45,19 @@ struct usbip_hdr {		/* 48 bytes, big-endian */
 } __attribute__((packed));
 
 #define	NPEND 256
-static struct { uint32_t seq, id, dir; int used; } pend[NPEND];
+/* qvhci is a USB 2 high-speed bus. SuperSpeed encodes endpoint zero's
+ * packet size as an exponent. Present the high-speed control packet size
+ * on both the eight-byte probe and the full device descriptor read.
+ * The backend still manages packetization on the physical bus. */
+static void
+adapt_device_desc(uint8_t *data, size_t len)
+{
+	if (len >= 8 && data[0] == 18 && data[1] == 1 &&
+	    data[3] == 3 && data[7] == 9)
+		data[7] = 64;
+}
+
+static struct { uint32_t seq, id, dir; int used, device_desc; } pend[NPEND];
 static volatile sig_atomic_t stop;
 static int devfd = -1;
 
@@ -150,7 +162,7 @@ main(int argc, char **argv)
 	char line[128], spd[32];
 	unsigned long devid;
 	uint32_t seq = 0;
-	int speed, i, n;
+	int speed, i, n, superspeed = 0;
 	ssize_t r;
 	FILE *f;
 
@@ -165,6 +177,7 @@ main(int argc, char **argv)
 	else if (strcmp(spd, "12") == 0) speed = QVHCI_SPEED_FULL;
 	else if (strcmp(spd, "480") == 0 || strcmp(spd, "53.3-480") == 0) speed = QVHCI_SPEED_HIGH;
 	else if (strcmp(spd, "5000") == 0 || strcmp(spd, "10000") == 0 || strcmp(spd, "20000") == 0) {
+		superspeed = 1;
 		speed = QVHCI_SPEED_HIGH;	/* no USB 3 root hub yet: offered as high speed */
 		syslog(LOG_WARNING, "USB 3 device (%s) offered at high speed", spd);
 	} else
@@ -246,6 +259,9 @@ main(int argc, char **argv)
 					syslog(LOG_ERR, "too many requests in flight");
 					break;
 				}
+				pend[i].device_desc = superspeed && rq->dir && rq->ep == 0 &&
+				    rq->setup[0] == 0x80 && rq->setup[1] == 6 &&
+				    rq->setup[2] == 0 && rq->setup[3] == 1;
 				pend[i].used = 1; pend[i].seq = ++seq; pend[i].id = rq->id; pend[i].dir = rq->dir;
 				memset(&h, 0, sizeof(h));
 				h.command = htonl(USBIP_CMD_SUBMIT);
@@ -286,6 +302,8 @@ main(int argc, char **argv)
 				if (i < NPEND && pend[i].dir && act > 0) {
 					if (readn(0, ibuf + sizeof(*rs), act) != 1)
 						break;
+					if (pend[i].device_desc && rs->status == 0)
+						adapt_device_desc(ibuf + sizeof(*rs), act);
 					rs->actual = act;
 				} else if (i == NPEND && act > 0) {
 					/* unknown seqnum: cannot know the direction; give up rather than desync */

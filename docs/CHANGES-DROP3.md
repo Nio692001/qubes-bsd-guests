@@ -7,6 +7,9 @@ user interface (GUI) agent **0.1.0.20**.
 `qubes-template-freebsd-15` **TODO(version)** targets FreeBSD 15.1 with Xen
 kernel **15.1.0.4**, VM agent **0.1.4.18** and GUI agent **0.1.0.12**.
 
+The OPNsense agent package `qubes-vm-agent-opnsense` is **0.1.3.20**
+(source tree version 0.1.4.18), with OPNsense kernel **26.7.11_4** unchanged.
+
 1. **Network controls** Network qubes have separate Wi-Fi and Ethernet
    tray icons. Click the arcs to scan and join a visible network. Open
    networks require confirmation. The tray does not save new profiles.
@@ -58,6 +61,15 @@ kernel **15.1.0.4**, VM agent **0.1.4.18** and GUI agent **0.1.0.12**.
 16. **FreeBSD login files** The template build restores the standard
     `dot.login` and `dot.profile` files for new accounts and checks them
     against the installed package's checksums.
+17. **OPNsense agent 0.1.3.20** Only two Drop 3 changes apply to
+    OPNsense, which manages its own networking and has no tray. The USB 3
+    packet size fix (entry 13) is included. The source in
+    `opnsense-src-snapshot` now also has the five `force-user='root'`
+    service settings (`qubes.PostInstall`, `qubes.SetDateTime`,
+    `qubes.InstallUpdatesGUI`, `qubes.USBAttach`, `qubes.USBDetach`).
+    The released 0.1.3.19 package had them, but the published source
+    lacked them, so a package built from it ran those services as the
+    normal user.
 
 See the [tray guide and hardware results](DROP3.md) for the checks on
 17 and 19 December 2026 and the remaining limits.

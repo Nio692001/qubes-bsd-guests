@@ -175,11 +175,11 @@ sudo install -m 0644 vmlinuz initramfs /var/lib/qubes/vm-kernels/ovmfxen-202608/
 
 ## 5. Phase 3 — Install packages and configure OPNsense role and mode
 
-Transfer `/tmp/opn-out/qubes-vm-agent-opnsense-0.1.3.19.pkg`, `/tmp/opn-out/qubes-vm-kernel-opnsense-26.7.11_4.pkg`, and `/tmp/opn-out/SHA256SUMS` into `opnsense-gw` (for instance via a small `FAT32` disk image partitioned with `gpart` in the build qube and attached with `qvm-block attach`, then `mount -t msdosfs /dev/xbd1p1 /mnt`), verify `sha256`, and install the agent package before the kernel package:
+Transfer `/tmp/opn-out/qubes-vm-agent-opnsense-0.1.3.20.pkg`, `/tmp/opn-out/qubes-vm-kernel-opnsense-26.7.11_4.pkg`, and `/tmp/opn-out/SHA256SUMS` into `opnsense-gw` (for instance via a small `FAT32` disk image partitioned with `gpart` in the build qube and attached with `qvm-block attach`, then `mount -t msdosfs /dev/xbd1p1 /mnt`), verify `sha256`, and install the agent package before the kernel package:
 
 ```sh
-sha256 -r qubes-vm-agent-opnsense-0.1.3.19.pkg qubes-vm-kernel-opnsense-26.7.11_4.pkg
-pkg add qubes-vm-agent-opnsense-0.1.3.19.pkg
+sha256 -r qubes-vm-agent-opnsense-0.1.3.20.pkg qubes-vm-kernel-opnsense-26.7.11_4.pkg
+pkg add qubes-vm-agent-opnsense-0.1.3.20.pkg
 pkg add qubes-vm-kernel-opnsense-26.7.11_4.pkg
 pkg check -s qubes-vm-agent-opnsense qubes-vm-kernel-opnsense
 umount /mnt
