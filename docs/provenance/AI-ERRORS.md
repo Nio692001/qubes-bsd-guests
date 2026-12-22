@@ -141,3 +141,46 @@ trailer or the session record, and links the session record in [sessions/](sessi
 3. **How it was caught:** the session's own check of the test machine after the job ended.
 4. **Fix:** the helper was stopped and the three network qubes were restarted; the test job now
    opens that terminal itself with `--no-autostart`. Only test machines were affected.
+
+### 20 December: wrong reading of a forum debate on OpenBSD and Linux as HVM `sys-net` (analysis only)
+
+No released file was affected. These errors were made in a chat that analysed a public Qubes
+forum thread ("OpenBSD 8.0", posts 48 to 50) on whether an OpenBSD `sys-net` exposes more
+attack surface than a Linux one. The forum page and the Qubes 4.3 "Standalones and HVMs" page
+were read directly on 20 December to check them.
+
+1. **Model:** Codex `gpt-6-luna` (first three answers of the chat).
+2. **What was wrong:**
+   2a. Post 50 was presented as a correction by the OpenBSD template's author. It is the
+       other way round: post 50 is the reply of the poster who raised the QEMU concern. It
+       quotes that author on PV network drivers, accepts the point for networking, and keeps
+       the claim that an OpenBSD HVM needs much more QEMU than a Linux HVM (graphics).
+   2b. The Linux baseline was given as PVH ("Linux qubes are generally PVH; a Linux HVM is a
+       special case"). A qube with a PCI device defaults to HVM in Qubes (`_default_virt_mode`
+       in qubes-core-admin), so a stock Linux `sys-net` is also an HVM with a QEMU stubdomain.
+   2c. Better OpenBSD PVH support was offered as a way to remove QEMU from this comparison. Xen
+       gives PCI passthrough only to PV and HVM guests and Qubes refuses PCI devices in PVH mode,
+       so a `sys-net` with a real network card stays HVM whatever its OS. PVH was also called a
+       longer-term target, though this project already boots OpenBSD in PVH.
+   2d. `xnf` and `xbf` were described as coming from this project's kernel series. They are
+       stock OpenBSD drivers; the series only patches them. Only `xnb` (netback) is new.
+   2e. The lab `xnb` driver was used to dismiss the forum point that stock OpenBSD has no netback.
+       The forum is about stock OpenBSD, and `xnb` is new, unreviewed lab code, so it replaces
+       Linux's reviewed netback with unreviewed code rather than removing a netback.
+3. **Model:** Claude Opus 5.5 (Claude Code), reviewing the answers above in the same chat.
+4. **What was wrong:**
+   4a. It doubted that the poster Codex named existed, from a top-posters list, without cause.
+   4b. It repeated error 2a, naming the template author as the writer of post 50.
+   4c. It said a QEMU break-in "still has to break out of Xen", understating the risk. The Qubes
+       page says the stubdomain itself carries significant attack surface against the
+       hypervisor, with more hypercalls than a plain PV domain.
+   4d. It said OpenBSD has no Qubes GUI agent, so its display runs through QEMU's emulated VGA.
+       There is no *official* agent, but this project ships one (`qubes-vm-gui-agent`, in the
+       OpenBSD templates since Drop 2.1), which draws windows through the Qubes GUI protocol.
+       The emulated VGA is still configured unless `video-model` is `none`. Caught by the owner.
+5. **How it was caught:** 2b to 2e by Claude Opus 5.5, checking the answers against this
+   project's source, Qubes' source and earlier findings. 2a and 4a to 4c when the forum page and
+   the Qubes page were read directly, once the owner allowed those sites through the
+   development qube's firewall (both models had first relied on search tools: Codex's ran on
+   its provider's servers, Claude's page fetch was blocked).
+6. **Fix:** corrected in the chat and in the project's notes. No code or release change.
