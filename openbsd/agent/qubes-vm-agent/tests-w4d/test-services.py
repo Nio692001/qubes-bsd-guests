@@ -264,6 +264,290 @@ esac""")
             self.env["PATH"] = saved_path
         self.assertFalse((self.t/"qrexec-agent.pid").exists())
 
+    def test_supervise_master_tracking(self):
+        import shutil
+        import signal
+        import time
+        sup = OPEN / "files/usr/local/sbin/qubes-supervise"
+        shell = shutil.which("bash") or "/bin/bash"
+
+        def cleanup_launches():
+            lp = self.t / "launches"
+            if lp.exists():
+                for line in lp.read_text().splitlines():
+                    line = line.strip()
+                    if line.isdigit():
+                        try:
+                            os.kill(int(line), signal.SIGKILL)
+                        except OSError:
+                            pass
+
+        def reset_state():
+            cleanup_launches()
+            for name in ("qrexec-agent.pid", "tick", "launches", "snaps",
+                         "qubes-supervise.lock", "mode", "qa-exit"):
+                (self.t / name).unlink(missing_ok=True)
+            (self.t / "log").mkdir(exist_ok=True)
+
+        self.stub("qrexec-agent", r'''
+echo "$$" >> "$T/launches"
+if [ -f "$T/qa-exit" ]; then
+    n=$(wc -l < "$T/launches" | tr -d ' ')
+    [ "$n" -eq 1 ] && exit 0
+fi
+exec /bin/sleep 10
+''')
+        self.stub("sleep", r'''
+if [ "${1:-}" = 5 ]; then
+    t=$(cat "$T/tick" 2>/dev/null || echo 0)
+    if [ -f "$T/qrexec-agent.pid" ]; then
+        printf '%s:%s\n' "$t" "$(cat "$T/qrexec-agent.pid")" >> "$T/snaps"
+    else
+        printf '%s:MISSING\n' "$t" >> "$T/snaps"
+    fi
+    max=${MAX_TICKS:-2}
+    if [ "$t" -ge "$max" ]; then
+        kill -TERM "$PPID"
+    fi
+fi
+''')
+
+        # 1a. Spawned master survives concurrent newest-first forked child.
+        reset_state()
+        self.env["MAX_TICKS"] = "2"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+if [ "$t" -eq 1 ]; then
+    exit 1
+fi
+m=$(head -n 1 "$T/launches")
+printf '88888\n%s\n' "$m"
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+m=$(head -n 1 "$T/launches" 2>/dev/null || true)
+case "$opt:$p" in
+state=*) echo S ;;
+ppid=:88888) echo "${m:-1}" ;;
+ppid=:*) echo 1 ;;
+pgid=:88888) echo "${m:-88888}" ;;
+pgid=:*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            launches = (self.t / "launches").read_text().splitlines()
+            self.assertEqual(len(launches), 1, launches)
+            m = launches[0]
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), f"{m}\n")
+            snaps = (self.t / "snaps").read_text().splitlines()
+            self.assertEqual(snaps, [f"1:{m}", f"2:{m}"])
+        finally:
+            cleanup_launches()
+
+        # 1b-i. Crashed master restarts even while forked child remains in pgrep.
+        reset_state()
+        (self.t / "qa-exit").touch()
+        self.env["MAX_TICKS"] = "2"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+if [ "$t" -eq 1 ]; then
+    exit 1
+fi
+echo 777
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+m1=$(head -n 1 "$T/launches" 2>/dev/null || true)
+case "$opt:$p" in
+state=*) echo S ;;
+ppid=:777) echo "${m1:-1}" ;;
+ppid=:*) echo 1 ;;
+pgid=:777) echo "${m1:-777}" ;;
+pgid=:*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            launches = (self.t / "launches").read_text().splitlines()
+            self.assertEqual(len(launches), 2, launches)
+            m2 = launches[1]
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), f"{m2}\n")
+        finally:
+            cleanup_launches()
+
+        # 1b-ii. Zombie master still listed in pgrep restarts even while child remains.
+        reset_state()
+        (self.t / "qa-exit").touch()
+        self.env["MAX_TICKS"] = "2"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+if [ "$t" -eq 1 ]; then
+    exit 1
+fi
+m1=$(head -n 1 "$T/launches")
+printf '777\n%s\n' "$m1"
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+m1=$(head -n 1 "$T/launches" 2>/dev/null || true)
+case "$opt:$p" in
+state=:"$m1") echo Z ;;
+state=*) echo S ;;
+ppid=:777) echo "${m1:-1}" ;;
+ppid=:*) echo 1 ;;
+pgid=:777) echo "${m1:-777}" ;;
+pgid=:*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            launches = (self.t / "launches").read_text().splitlines()
+            self.assertEqual(len(launches), 2, launches)
+            m2 = launches[1]
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), f"{m2}\n")
+        finally:
+            cleanup_launches()
+
+        # 1c. Startup adoption picks master over newest-first child and restarts if adopted master dies.
+        reset_state()
+        self.env["MAX_TICKS"] = "3"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+case "$t" in
+1) printf '6601\n10393\n' ;;
+2) printf '7702\n6601\n10393\n' ;;
+3) printf '6601\n' ;;
+esac
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+case "$opt:$p" in
+state=*) echo S ;;
+ppid=:6601|ppid=:7702) echo 10393 ;;
+ppid=:10393) echo 1 ;;
+ppid=:*) echo 1 ;;
+pgid=:6601|pgid=:7702|pgid=:10393) echo 10393 ;;
+pgid=:*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            launches = (self.t / "launches").read_text().splitlines()
+            self.assertEqual(len(launches), 1, launches)
+            m_new = launches[0]
+            snaps = (self.t / "snaps").read_text().splitlines()
+            self.assertEqual(snaps, ["1:10393", "2:10393", f"3:{m_new}"])
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), f"{m_new}\n")
+        finally:
+            cleanup_launches()
+
+        # 1d. Startup adoption refuses orphaned child of dead master recorded in pidfile.
+        reset_state()
+        (self.t / "qrexec-agent.pid").write_text("10393\n")
+        self.env["MAX_TICKS"] = "1"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+printf '6601\n'
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+case "$opt:$p" in
+state=*) echo S ;;
+ppid=:6601) echo 1 ;;
+pgid=:6601) echo 10393 ;;
+ppid=:*) echo 1 ;;
+pgid=:*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            launches = (self.t / "launches").read_text().splitlines()
+            self.assertEqual(len(launches), 1, launches)
+            m_new = launches[0]
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), f"{m_new}\n")
+        finally:
+            cleanup_launches()
+
+        # 1e. Startup adoption refuses orphans of both the latest and an older dead master.
+        reset_state()
+        (self.t / "qrexec-agent.pid").write_text("74695\n")
+        self.env["MAX_TICKS"] = "1"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+printf '32086\n25143\n'
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+case "$opt:$p" in
+state=*) echo S ;;
+ppid=:32086|ppid=:25143) echo 1 ;;
+pgid=:32086) echo 74695 ;;
+pgid=:25143) echo 38358 ;;
+ppid=:*) echo 1 ;;
+pgid=:*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            launches = (self.t / "launches").read_text().splitlines()
+            self.assertEqual(len(launches), 1, launches)
+            m_new = launches[0]
+            self.assertNotIn(m_new, ("32086", "25143"))
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), f"{m_new}\n")
+        finally:
+            cleanup_launches()
+            self.env.pop("MAX_TICKS", None)
+            time.sleep(0.05)
+
     def test_preadopt(self):
         self.stub("pkg_add", "echo 'qubes-vm-agent-1->2'")
         self.stub("signify", 'exit "$VERIFY"')

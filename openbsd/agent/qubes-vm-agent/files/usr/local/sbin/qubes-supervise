@@ -49,53 +49,127 @@ lockfile=$R/qubes-supervise.lock
 	pidfile=$R/qrexec-agent.pid
 	publish() {
 		[ ! -L "$pidfile" ] && [ ! -d "$pidfile" ] || return 1
-		tmp=$(mktemp "$pidfile.XXXXXXXX") || return 1
-		echo "$qa" > "$tmp" && mv -f "$tmp" "$pidfile" || { rm -f "$tmp"; return 1; }
+		tmp=$(mktemp "$pidfile.XXXXXXXX" 9>&-) || return 1
+		echo "$qa" > "$tmp" && mv -f "$tmp" "$pidfile" 9>&- || { rm -f "$tmp" 9>&-; return 1; }
+	}
+	in_list() {
+		[ -n "$1" ] && [ -n "$2" ] || return 1
+		_il_nl='
+'
+		case "${_il_nl}${2}${_il_nl}" in
+		*"${_il_nl}${1}${_il_nl}"*) return 0 ;;
+		esac
+		return 1
+	}
+	pick_master() {
+		master=
+		_pm_saved=
+		if [ -f "$pidfile" ] && [ ! -L "$pidfile" ]; then
+			{ IFS= read -r _pm_saved < "$pidfile"; } 2>/dev/null || _pm_saved=
+			case "$_pm_saved" in ""|*[!0-9]*) _pm_saved= ;; esac
+		fi
+		_pm_nl='
+'
+		_pm_roots=
+		_pm_fallback=
+		case $- in *f*) _pm_noglob=1 ;; *) _pm_noglob=0; set -f ;; esac
+		_pm_ifs_set=0
+		if [ "${IFS+x}" = x ]; then _pm_ifs_set=1; _pm_oldifs=$IFS; fi
+		IFS=$_pm_nl
+		for _pm_p in $1; do
+			case "$_pm_p" in ""|*[!0-9]*) continue ;; esac
+			case $(ps -o state= -p "$_pm_p" 9>&- 2>/dev/null) in *Z*) continue ;; esac
+			_pm_pp=$(ps -o ppid= -p "$_pm_p" 9>&- 2>/dev/null)
+			_pm_pp=${_pm_pp#"${_pm_pp%%[! 	]*}"}
+			_pm_pp=${_pm_pp%"${_pm_pp##*[! 	]}"}
+			if [ -n "$_pm_pp" ] && in_list "$_pm_pp" "$1"; then
+				continue
+			fi
+			_pm_roots="${_pm_roots}${_pm_roots:+$_pm_nl}${_pm_p}"
+		done
+		if [ -n "$_pm_saved" ] && in_list "$_pm_saved" "$_pm_roots"; then
+			master=$_pm_saved
+		fi
+		if [ -z "$master" ]; then
+			for _pm_p in $_pm_roots; do
+				_pm_pg=$(ps -o pgid= -p "$_pm_p" 9>&- 2>/dev/null)
+				_pm_pg=${_pm_pg#"${_pm_pg%%[! 	]*}"}
+				_pm_pg=${_pm_pg%"${_pm_pg##*[! 	]}"}
+				if [ "$_pm_pg" = "$_pm_p" ]; then
+					master=$_pm_p
+					break
+				fi
+				if [ -n "$_pm_pg" ]; then
+					continue
+				fi
+				_pm_fallback=$_pm_p
+			done
+		fi
+		if [ -z "$master" ]; then
+			master=$_pm_fallback
+		fi
+		if [ "$_pm_ifs_set" = 1 ]; then IFS=$_pm_oldifs; else unset IFS; fi
+		[ "$_pm_noglob" = 1 ] || set +f
 	}
 	[ ! -L "$pidfile" ] || exit 1
-	child= dbchild=
+	child= dbchild= adopt_done=0
 	while :; do
 		if [ -n "$dbchild" ]; then
-			case $(ps -o state= -p "$dbchild" 2>/dev/null) in
+			case $(ps -o state= -p "$dbchild" 9>&- 2>/dev/null) in
 			""|*Z*) wait "$dbchild" 2>/dev/null; dbchild= ;;
 			esac
 		fi
-		if pgrep -U 0 -xq qubesdb-daemon; then
+		if pgrep -U 0 -xq qubesdb-daemon 9>&-; then
 			nq=0
 		else
 			nq=$((nq + 1))
 			if [ $nq -le 3 ] || [ $((nq % 12)) -eq 0 ]; then
-				echo "$(date): starting qubesdb-daemon (try $nq)"
+				echo "$(date 9>&-): starting qubesdb-daemon (try $nq)"
 				$S/qubesdb-daemon 0 >> $L/qubesdb.log 2>&1 < /dev/null 9>&- &
 				dbchild=$!
 				sleep 2 9>&-
 			fi
 		fi
-		live=$(pgrep -U 0 -x qrexec-agent 2>/dev/null); rc=$?
+		live=$(pgrep -U 0 -x qrexec-agent 9>&- 2>/dev/null); rc=$?
 		[ "$rc" -le 1 ] || exit 1
-		if [ -n "$child" ] && ps -o state= -p "$child" 9>&- 2>/dev/null | grep -q Z 9>&-; then
-			wait "$child" 2>/dev/null
-			live=$(printf '%s\n' "$live" 9>&- | grep -vx "$child" 9>&-)
-			child=
+		master=
+		if [ -n "$child" ]; then
+			case $(ps -o state= -p "$child" 9>&- 2>/dev/null) in
+			*Z*) wait "$child" 2>/dev/null; child= ;;
+			*)
+				if in_list "$child" "$live"; then
+					master=$child
+				else
+					wait "$child" 2>/dev/null; child=
+				fi
+				;;
+			esac
+		elif [ "$adopt_done" -eq 0 ]; then
+			if [ -n "$live" ]; then
+				pick_master "$live"
+			fi
+		elif [ -n "$qa" ]; then
+			if in_list "$qa" "$live"; then
+				case $(ps -o state= -p "$qa" 9>&- 2>/dev/null) in
+				*Z*) ;;
+				*) master=$qa ;;
+				esac
+			fi
 		fi
-		if [ -n "$child" ] && ! printf '%s\n' "$live" 9>&- | grep -qx "$child" 9>&-; then
-			wait "$child" 2>/dev/null
-			child=
-		fi
-		if [ -n "$live" ]; then
-			first=$(printf '%s\n' "$live" 9>&- | head -1 9>&-)
-			if [ "$qa" != "$first" ]; then qa=$first; publish || exit 1; fi
+		adopt_done=1
+		if [ -n "$master" ]; then
+			if [ "$qa" != "$master" ]; then qa=$master; publish || exit 1; fi
 		else
-			now=$(date +%s)
+			now=$(date +%s 9>&-)
 			if [ -n "$qa" ] && [ "$seen" != "$qa" ]; then
 				# once per exit: count it as quick if it ran under 60 s; after 3 quick exits in a row, wait 60 s
 				seen=$qa
 				if [ $((now - ta)) -lt 60 ]; then na=$((na + 1)); else na=0; fi
 				if [ $na -gt 3 ]; then nt=$((now + 60)); else nt=$now; fi
-				echo "$(date): qrexec-agent $qa gone (quick exits in a row: $na), next start in $((nt - now)) s"
+				echo "$(date 9>&-): qrexec-agent $qa gone (quick exits in a row: $na), next start in $((nt - now)) s"
 			fi
 			if [ $now -ge $nt ]; then
-				rm -f "$R"/qrexec-server.*.sock || exit 1
+				rm -f "$R"/qrexec-server.*.sock 9>&- || exit 1
 				$X/qrexec-agent --no-fork-server >> $L/qrexec-agent.log 2>&1 < /dev/null 9>&- &
 				qa=$!; child=$qa; ta=$now
 				publish || exit 1
