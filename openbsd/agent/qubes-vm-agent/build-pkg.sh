@@ -160,7 +160,7 @@ if [ -n "${AUDIO:-}" ]; then
 	# next version (r18 L6): rc.d qubes_audio is ours (files/etc/rc.d, staged above): audio-agent's v3 cab3e68c with
 	# the sndiod check limited to _sndio/root (pgrep -U _sndio,0); the AUDIO copy is still checked as its source
 	chmod 555 $S/etc/rc.d/qubes_audio || die "audio rc mode"
-	[ "$(sha256 -q $S/etc/rc.d/qubes_audio)" = 190e5ad34f946b77b6141f817c86d72b6493e85b02561021b0c55b778945b0e2 ] || die "audio rc (files/) hash"
+	[ "$(sha256 -q $S/etc/rc.d/qubes_audio)" = 728e5549cccb270a46d48c3e5888af6caa23c64104b10f89e90b5db14dd94e3f ] || die "audio rc (files/) hash"
 fi
 [ -x $S/usr/local/libexec/qubes/qubes-audio-agent ] && [ -x $S/etc/rc.d/qubes_audio ] || die "audio agent or rc.d qubes_audio missing from the package"
 # 0.1.6.6: r06 F3/V1 user tools from the user-level qrexec thread (brain guest-bsd-r06-f3-build, 0d876b0): the staged

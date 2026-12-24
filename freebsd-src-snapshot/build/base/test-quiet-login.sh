@@ -670,6 +670,74 @@ printf 'A="line1\nline2" "${f}${u}"\n' > "$W/neg-input"
 reject_unsupported "multiline env prefix double-quoted indirect command name" "$R/root/.profile"
 printf '"line1\nline2"${u}\n' > "$W/neg-input"
 reject_unsupported "multiline quoted command prefix with suffix expansion" "$R/root/.profile"
+cat > "$W/neg-input" <<'NEG'
+case 'x' in
+  x) "${f}${u}" ;;
+esac
+NEG
+reject_unsupported "single-quoted case header arm indirect command" "$R/root/.profile"
+cat > "$W/neg-input" <<'NEG'
+case "${TERM:-x}" in
+  x) "${f}${u}" ;;
+esac
+NEG
+reject_unsupported "brace-expanded case header arm indirect command" "$R/root/.profile"
+cat > "$W/neg-input" <<'NEG'
+case x
+in
+  x) "${f}${u}" ;;
+esac
+NEG
+reject_unsupported "split case/in header arm indirect command" "$R/root/.profile"
+printf '%s\n' 'case in in in) "${f}${u}" ;; esac' > "$W/neg-input"
+reject_unsupported "case in in in arm indirect command" "$R/root/.profile"
+cat > "$W/neg-input" <<'NEG'
+case x in
+  x) echo a;;
+  y) "${f}${u}" ;;
+esac
+NEG
+reject_unsupported "multiline case second arm after single-line arm" "$R/root/.profile"
+printf '%s\n' 'set -- fort une; $1$2' > "$W/neg-input"
+reject_unsupported "positional parameter indirect command" "$R/root/.profile"
+printf '%s\n' 'set -- fortune; "$1"' > "$W/neg-input"
+reject_unsupported "quoted positional parameter indirect command" "$R/root/.profile"
+printf '%s\n' 'set -- fortune; "$@"' > "$W/neg-input"
+reject_unsupported "quoted special $@ indirect command" "$R/root/.profile"
+printf '%s\n' 'echo `${f}${u}`' > "$W/neg-input"
+reject_unsupported "backtick indirect command" "$R/root/.profile"
+printf '%s\n' 'echo "`${f}${u}`"' > "$W/neg-input"
+reject_unsupported "double-quoted backtick indirect command" "$R/root/.profile"
+printf '%s\n' 'echo "`\${f}\${u}`"' > "$W/neg-input"
+reject_unsupported "escaped dollar in backtick indirect command" "$R/root/.profile"
+printf '%s\n' 'echo "${x:-`${f}${u}`}"' > "$W/neg-input"
+reject_unsupported "backtick indirect command inside brace default" "$R/root/.profile"
+cat > "$W/neg-input" <<'NEG'
+cat <<EOF >/dev/null
+hello
+EOF
+f=fort; u=une; "${f}${u}"
+NEG
+reject_unsupported "indirect command after heredoc" "$R/root/.profile"
+cat > "$W/neg-input" <<'NEG'
+x=$(case a in a) echo hi;; esac)
+f=fort; u=une; "${f}${u}"
+NEG
+reject_unsupported "indirect command after subshell case" "$R/root/.profile"
+printf '%s\n' 'command command "${f}${u}"' > "$W/neg-input"
+reject_unsupported "chained command command indirect command" "$R/root/.profile"
+printf '%s\n' 'command exec "${f}${u}"' > "$W/neg-input"
+reject_unsupported "chained command exec indirect command" "$R/root/.profile"
+printf '%s\n' 'builtin command "${f}${u}"' > "$W/neg-input"
+reject_unsupported "chained builtin command indirect command" "$R/root/.profile"
+printf '%s\n' 'eval "${f}${u}"' > "$W/neg-input"
+reject_unsupported "eval indirect command" "$R/root/.profile"
+printf '%s\n' 'foo() { "${f}${u}"; }; foo' > "$W/neg-input"
+reject_unsupported "single-line function brace indirect command" "$R/root/.profile"
+printf '%s\n' 'foo () { "${f}${u}"; }; foo' > "$W/neg-input"
+reject_unsupported "spaced single-line function brace indirect command" "$R/root/.profile"
+printf '%s\n' 'foo() if "${f}${u}"; then :; fi; foo' > "$W/neg-input"
+reject_unsupported "single-line function if indirect command" "$R/root/.profile"
 cp -p "$W/clean-profile" "$R/root/.profile"
 cat > "$R/root/.profile" <<'OKDQ'
 echo "${f}${u}"
@@ -678,6 +746,18 @@ PATH="$HOME/bin:$PATH"
 export FOO="$BAR"
 command -v "$foo"
 case "$TERM" in xterm) echo "$HOME";; esac
+case "$TERM" in xterm|"$OTHER") echo ok ;; esac
+case "$TERM" in (xterm|"$OTHER") echo ok ;; esac
+case "$TERM" in
+  xterm|"$OTHER")
+    echo ok
+    ;;
+  xterm|$OTHER)
+    echo ok2
+    ;;
+esac
+foo() { echo "$HOME"; }
+echo `uname -s`
 >/dev/null echo "$HOME"
 A="1\"2" echo "$HOME"
 exec -a "$arg0" echo "$HOME"
@@ -689,6 +769,12 @@ run >/dev/null
 grep -qx 'echo "${f}${u}"' "$R/root/.profile" && grep -qx 'X="${f}${u}"' "$R/root/.profile" &&
     grep -qx 'PATH="$HOME/bin:$PATH"' "$R/root/.profile" && grep -qx 'export FOO="$BAR"' "$R/root/.profile" &&
     grep -qx 'command -v "$foo"' "$R/root/.profile" && grep -qx 'case "$TERM" in xterm) echo "$HOME";; esac' "$R/root/.profile" &&
+    grep -qx 'case "$TERM" in xterm|"$OTHER") echo ok ;; esac' "$R/root/.profile" &&
+    grep -qx 'case "$TERM" in (xterm|"$OTHER") echo ok ;; esac' "$R/root/.profile" &&
+    grep -qx '  xterm|"$OTHER")' "$R/root/.profile" &&
+    grep -qx '  xterm|$OTHER)' "$R/root/.profile" &&
+    grep -qx 'foo() { echo "$HOME"; }' "$R/root/.profile" &&
+    grep -qx 'echo `uname -s`' "$R/root/.profile" &&
     grep -qx '>/dev/null echo "$HOME"' "$R/root/.profile" && grep -qx 'A="1\\"2" echo "$HOME"' "$R/root/.profile" &&
     grep -qx 'exec -a "$arg0" echo "$HOME"' "$R/root/.profile" && grep -qx 'exec 3>"$logfile"' "$R/root/.profile" &&
     grep -qx 'line2" "$HOME"' "$R/root/.profile" || exit 1

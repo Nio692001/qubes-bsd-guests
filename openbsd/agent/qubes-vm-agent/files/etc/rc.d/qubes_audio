@@ -53,7 +53,7 @@ rc_start() {
 		}
 		trap stop_loop TERM INT HUP
 		while :; do
-			if [ -L "$l" ]; then
+			if [ -L "$l" ] || [ -L "$p" ]; then
 				[ -L "$p" ] || rm -f "$p"
 				exit 1
 			fi

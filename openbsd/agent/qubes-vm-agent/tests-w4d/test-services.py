@@ -399,6 +399,32 @@ esac''')
                                            env=self.env, capture_output=True, timeout=4).returncode, 0)
         self.assertFalse(log_target.exists())
         self.assertFalse((self.t/"qubes-audio-sup.pid").exists())
+        # Runtime PID symlink safety: swapping sup_pid to a symlink while running must stop the supervisor loop.
+        log_link.unlink()
+        audio_runs = self.t/"audio.runs"
+        if audio_runs.exists():
+            audio_runs.unlink()
+        pid_file = self.t/"qubes-audio-sup.pid"
+        pid_target = self.t/"pid-target"
+        pid_target.write_text("keep")
+        self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "start"],
+                                        env=self.env, capture_output=True, timeout=4).returncode, 0)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if audio_runs.exists() and len(audio_runs.read_text().splitlines()) >= 1:
+                break
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(audio_runs.read_text().splitlines()), 1)
+        pid_file.unlink()
+        pid_file.symlink_to(pid_target)
+        self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "stop"],
+                                        env=self.env, capture_output=True, timeout=4).returncode, 0)
+        self.assertTrue(pid_file.is_symlink())
+        self.assertEqual(pid_target.read_text(), "keep")
+        runs_at_stop = len(audio_runs.read_text().splitlines())
+        time.sleep(0.35)
+        runs_after = len(audio_runs.read_text().splitlines())
+        self.assertEqual(runs_after, runs_at_stop, "supervisor kept restarting audio after sup_pid became a symlink")
 
 
 if __name__ == "__main__":
