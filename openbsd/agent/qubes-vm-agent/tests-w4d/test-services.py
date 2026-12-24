@@ -243,6 +243,23 @@ esac""")
                 os.kill(bg_pid, 15)
             except OSError:
                 pass
+        # Missing perl must fail closed without rewriting qrexec-agent.pid.
+        (self.t/"qrexec-agent.pid").unlink()
+        noperl = self.t/"noperl"
+        noperl.mkdir()
+        for tool in ("mkdir", "chown", "chmod", "date", "mktemp", "mv", "rm"):
+            found = subprocess.run(["sh", "-c", f"command -v {tool}"], capture_output=True, text=True).stdout.strip()
+            if found:
+                (noperl/tool).symlink_to(found)
+        saved_path = self.env["PATH"]
+        self.env["PATH"] = str(noperl)
+        try:
+            import shutil
+            self.assertNotEqual(self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise",
+                                            shell=shutil.which("bash") or "/bin/bash"), 0)
+        finally:
+            self.env["PATH"] = saved_path
+        self.assertFalse((self.t/"qrexec-agent.pid").exists())
 
     def test_preadopt(self):
         self.stub("pkg_add", "echo 'qubes-vm-agent-1->2'")
@@ -341,6 +358,31 @@ esac""")
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             for p in pids:
+                try:
+                    os.kill(p, 15)
+                except OSError:
+                    pass
+        # Remaining grep pipelines (lines 93, 107, 120, 128) must not retain lock fd 9.
+        grep_pids_file = self.t/"grep-bg.pids"
+        self.stub("grep", '(/bin/sleep 5 >/dev/null 2>&1 & echo $! >> "$T/grep-bg.pids"); exec /usr/bin/grep "$@"')
+        self.stub("syspatch", '[ "${1:-}" = -l ] && exit 0; echo "Relinking to create unique kernel... failed!"; exit 1')
+        self.stub("pkg_add", "exit 0")
+        self.stub("qubes-preadopt", 'case "$1" in move) mkdir -p "$T/pa"; touch "$T/pa/MANIFEST"; echo "$T/pa" ;; restore) : ;; esac')
+        (self.t/"qubes-update-env").write_text("""QUBES_PKG_REPO=url; QUBES_PKG_PATH=url
+qubes_theirs() { echo pkg-a; }
+qubes_ours() { echo qubes-vm-agent; }
+qubes_repo_names() { echo qubes-vm-agent; }
+qubes_dep_miss_only() { return 1; }
+""")
+        rc = self.invoke(LIB/"qubes-update-run", changes=[("/usr/local/bin/qubesdb-read", "qubesdb-read")])
+        self.assertEqual(rc, 100)
+        gpids = [int(x) for x in grep_pids_file.read_text().splitlines() if x.strip()]
+        self.assertGreaterEqual(len(gpids), 5)
+        try:
+            with (self.t/"qubes-update.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            for p in gpids:
                 try:
                     os.kill(p, 15)
                 except OSError:

@@ -45,11 +45,7 @@ mkdir -p "$R" "$L" && chown root:wheel "$R" && chmod 0755 "$R" || exit 1
 lockfile=$R/qubes-supervise.lock
 [ ! -L "$lockfile" ] && [ ! -d "$lockfile" ] || exit 1
 {
-	if command -v perl >/dev/null 2>&1; then
-		perl -MFcntl=:flock -e 'open my $fh, ">&=9" or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || exit 1
-	else
-		echo "$(date): qubes-supervise: warning: perl unavailable; skipping singleton lock" >&2
-	fi
+	perl -MFcntl=:flock -e 'open my $fh, ">&=9" or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || exit 1
 	pidfile=$R/qrexec-agent.pid
 	publish() {
 		[ ! -L "$pidfile" ] && [ ! -d "$pidfile" ] || return 1
@@ -77,17 +73,17 @@ lockfile=$R/qubes-supervise.lock
 		fi
 		live=$(pgrep -U 0 -x qrexec-agent 2>/dev/null); rc=$?
 		[ "$rc" -le 1 ] || exit 1
-		if [ -n "$child" ] && ps -o state= -p "$child" 2>/dev/null | grep -q Z; then
+		if [ -n "$child" ] && ps -o state= -p "$child" 9>&- 2>/dev/null | grep -q Z 9>&-; then
 			wait "$child" 2>/dev/null
-			live=$(printf '%s\n' "$live" | grep -vx "$child")
+			live=$(printf '%s\n' "$live" 9>&- | grep -vx "$child" 9>&-)
 			child=
 		fi
-		if [ -n "$child" ] && ! printf '%s\n' "$live" | grep -qx "$child"; then
+		if [ -n "$child" ] && ! printf '%s\n' "$live" 9>&- | grep -qx "$child" 9>&-; then
 			wait "$child" 2>/dev/null
 			child=
 		fi
 		if [ -n "$live" ]; then
-			first=$(printf '%s\n' "$live" | head -1)
+			first=$(printf '%s\n' "$live" 9>&- | head -1 9>&-)
 			if [ "$qa" != "$first" ]; then qa=$first; publish || exit 1; fi
 		else
 			now=$(date +%s)
@@ -107,4 +103,4 @@ lockfile=$R/qubes-supervise.lock
 		fi
 		sleep 5 9>&-
 	done
-} 9>>"$lockfile"
+} 9>>"$lockfile" || exit 1

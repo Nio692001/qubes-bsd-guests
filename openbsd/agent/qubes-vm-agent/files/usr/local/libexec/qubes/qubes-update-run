@@ -89,8 +89,8 @@ run syspatch; sr=$?
 if [ $sr = 2 ]; then
 	log "syspatch: no patch to install"
 elif [ $sr != 0 ]; then
-	so=$(sed "1,${s0}d" $LOG)
-	if [ $sr = 1 ] && echo "$so" | grep -q 'Relinking to create unique kernel\.\.\. failed!' && ! echo "$so" | grep -q '^syspatch: '; then
+	so=$(sed "1,${s0}d" $LOG 9>&-)
+	if [ $sr = 1 ] && echo "$so" 9>&- | grep -q 'Relinking to create unique kernel\.\.\. failed!' 9>&- && ! echo "$so" 9>&- | grep -q '^syspatch: ' 9>&-; then
 		log "syspatch: patches installed; the /bsd relink (KARL) failed: not fatal here, this qube boots /bsd.xen, not /bsd"
 	else
 		log "syspatch failed (rc $sr)"
@@ -104,7 +104,7 @@ if [ -n "$th" ]; then
 	m0=$(wc -l < $LOG)
 	run pkg_add -u -I $th || { log "pkg_add -u failed"; exit 24; }
 	# 0.1.6.9 (r18 L3): pkg_add skips a mirror package that fails its signature and still exits 0: a failure, not "no updates"
-	if sed "1,${m0}d" $LOG | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt'; then
+	if sed "1,${m0}d" $LOG 9>&- | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt' 9>&-; then
 		log "a package from the mirror failed its signature check: refused"; exit 24
 	fi
 fi
@@ -114,10 +114,10 @@ if [ -n "$QUBES_PKG_REPO" ]; then
 	# different checksum alike, as qubes-adopt does; pkg_add refuses to install over them ("Collision"). Put back if
 	# the repository pass fails. (Until 0.1.6.8: only an identical /usr/local/sbin/qubes-rw-setup.)
 	if ! pa=$($P/qubes-preadopt move 9>&- 2>>$LOG); then log "pre-adopt failed (files put back)"; exit 24; fi
-	[ -n "$pa" ] && log "pre-adopt: moved to $pa: $(tr '\n' ' ' < $pa/MANIFEST)"
+	[ -n "$pa" ] && log "pre-adopt: moved to $pa: $(tr '\n' ' ' < $pa/MANIFEST 9>&-)"
 	n0=$(wc -l < $LOG)
 	# every qubes-vm-* must be in our repository: a miss for any of them is exit 24
-	rn=$(qubes_repo_names 9>&-); miss=; for p in $(qubes_ours 9>&-); do echo "$rn" | grep -qx "$p" || miss="$miss $p"; done
+	rn=$(qubes_repo_names 9>&-); miss=; for p in $(qubes_ours 9>&-); do echo "$rn" 9>&- | grep -qx "$p" 9>&- || miss="$miss $p"; done
 	[ -z "$miss" ] || { log "not in our repository:$miss"; exit 24; }
 	if ! run env PKG_PATH=$QUBES_PKG_PATH pkg_add -u -I $(qubes_ours 9>&-); then
 		# 0.1.6.4: our repository alone cannot answer for the dependencies (the mirror pass does)
@@ -125,7 +125,7 @@ if [ -n "$QUBES_PKG_REPO" ]; then
 		else log "pkg_add -u from our repository failed"; exit 24; fi
 	fi
 	# pkg_add skips a candidate that fails its signature (unsigned, unknown key, mismatch) and still exits 0
-	if sed "1,${n0}d" $LOG | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt'; then
+	if sed "1,${n0}d" $LOG 9>&- | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt' 9>&-; then
 		log "a package from our repository failed its signature check: refused"; exit 24
 	fi
 fi
