@@ -41,6 +41,10 @@ SH
 cat > "$B/sha256" <<'SH'
 #!/bin/sh
 if [ "${1:-}" = "-q" ]; then
+    if [ -f "${2:-}" ] && grep -qx '# HISTORICAL-KNOWN-V1' "$2"; then
+        echo 694240d0ae92890bef019f582a3719d5ba656f1f8ae0b61058837aa21166ed1a
+        exit 0
+    fi
     sha256sum "$2" | awk '{print $1}'
     exit $?
 fi
@@ -93,62 +97,93 @@ check() {
     fi
 }
 run_setup() {
+    run_rc=0
     env PATH="$B:/usr/bin:/bin" \
         MOCK_NETVM="${1:-0}" MOCK_TYPE="${2:-AppVM}" MOCK_GUI="${3:-True}" MOCK_SVC="${4:-absent}" \
-        sh "$T/qubes-user-calls-setup" >/dev/null 2>&1
+        sh "$T/qubes-user-calls-setup" >/dev/null 2>&1 || run_rc=$?
+    return "$run_rc"
+}
+run_expect() {
+    want_rc=$1; shift
+    got_rc=0
+    run_setup "$@" || got_rc=$?
+    test "$got_rc" -eq "$want_rc"
 }
 DC="$T/etc/doas.conf"
 REF="$T/share/doas.conf.qubes"
 
+test_install_on() {
+    rm -f "$DC"
+    run_expect 0 0 "$1" True absent && test -f "$DC" && test ! -L "$DC" && cmp -s "$DC" "$REF" && test "$(/usr/bin/stat -c %a "$DC")" = 600
+}
+test_off_removes() {
+    rm -f "$DC"
+    cp "$REF" "$DC"
+    run_expect 0 "$1" "$2" "$3" "$4" && test ! -e "$DC" && test ! -L "$DC"
+}
+test_hand_edited() {
+    rm -f "$DC"
+    { cat "$REF"; echo "# local edit"; } > "$DC"
+    cp "$DC" "$T/hand.orig"
+    run_expect "$1" 0 AppVM True "$2" && test -f "$DC" && test ! -L "$DC" && cmp -s "$DC" "$T/hand.orig"
+}
+test_hist_on() {
+    rm -f "$DC"
+    printf '%s\n' '# HISTORICAL-KNOWN-V1' > "$DC"
+    chmod 644 "$DC"
+    run_expect 0 0 AppVM True absent && test -f "$DC" && test ! -L "$DC" && cmp -s "$DC" "$REF" && test "$(/usr/bin/stat -c %a "$DC")" = 600
+}
+test_hist_off() {
+    rm -f "$DC"
+    printf '%s\n' '# HISTORICAL-KNOWN-V1' > "$DC"
+    chmod 644 "$DC"
+    run_expect 0 0 AppVM True 0 && test ! -e "$DC" && test ! -L "$DC"
+}
+test_symlink_managed() {
+    rm -f "$DC" "$T/managed-target.conf"
+    cp "$REF" "$T/managed-target.conf"
+    chmod 600 "$T/managed-target.conf"
+    ln -s "$T/managed-target.conf" "$DC"
+    run_expect "$1" 0 AppVM True "$2" && test -L "$DC" && test "$(readlink "$DC")" = "$T/managed-target.conf" && cmp -s "$T/managed-target.conf" "$REF"
+}
+test_symlink_dangling() {
+    rm -f "$DC" "$T/dangling-target.conf"
+    ln -s "$T/dangling-target.conf" "$DC"
+    run_expect "$1" 0 AppVM True "$2" && test -L "$DC" && test "$(readlink "$DC")" = "$T/dangling-target.conf" && test ! -e "$T/dangling-target.conf"
+}
+
 # (a) Absent service in graphical AppVM installs 0600 doas.conf matching REF
-rm -f "$DC"
-check 'absent service in graphical AppVM installs 0600 doas.conf' \
-    sh -c 'run_rc=0; env PATH="$1:/usr/bin:/bin" MOCK_NETVM=0 MOCK_TYPE=AppVM MOCK_GUI=True MOCK_SVC=absent sh "$2" >/dev/null 2>&1 || run_rc=$?; test "$run_rc" -eq 0 && test -f "$3" && test ! -L "$3" && cmp -s "$3" "$4" && test "$(/usr/bin/stat -c %a "$3")" = 600' \
-    _ "$B" "$T/qubes-user-calls-setup" "$DC" "$REF"
+check 'absent service in graphical AppVM installs 0600 doas.conf' test_install_on AppVM
 
 # (b) Absent service in graphical DispVM installs 0600 doas.conf matching REF
-rm -f "$DC"
-check 'absent service in graphical DispVM installs 0600 doas.conf' \
-    sh -c 'run_rc=0; env PATH="$1:/usr/bin:/bin" MOCK_NETVM=0 MOCK_TYPE=DispVM MOCK_GUI=True MOCK_SVC=absent sh "$2" >/dev/null 2>&1 || run_rc=$?; test "$run_rc" -eq 0 && test -f "$3" && test ! -L "$3" && cmp -s "$3" "$4" && test "$(/usr/bin/stat -c %a "$3")" = 600' \
-    _ "$B" "$T/qubes-user-calls-setup" "$DC" "$REF"
+check 'absent service in graphical DispVM installs 0600 doas.conf' test_install_on DispVM
 
 # (c) Explicit 0 removes managed doas.conf
-cp "$REF" "$DC"
-check 'explicit 0 removes managed doas.conf' \
-    sh -c 'run_rc=0; env PATH="$1:/usr/bin:/bin" MOCK_NETVM=0 MOCK_TYPE=AppVM MOCK_GUI=True MOCK_SVC=0 sh "$2" >/dev/null 2>&1 || run_rc=$?; test "$run_rc" -eq 0 && test ! -e "$3"' \
-    _ "$B" "$T/qubes-user-calls-setup" "$DC"
+check 'explicit 0 removes managed doas.conf' test_off_removes 0 AppVM True 0
 
 # (d) TemplateVM, NetVM, headless, and unreadable service stay off and remove managed doas.conf
 for tc in "0:TemplateVM:True:absent" "1:AppVM:True:absent" "0:AppVM:False:absent" "0:AppVM:True:error"; do
     IFS=: read -r nm ty gu sv <<EOF
 $tc
 EOF
-    cp "$REF" "$DC"
-    check "stays off for netvm=$nm type=$ty gui=$gu svc=$sv" \
-        sh -c 'run_rc=0; env PATH="$1:/usr/bin:/bin" MOCK_NETVM="$2" MOCK_TYPE="$3" MOCK_GUI="$4" MOCK_SVC="$5" sh "$6" >/dev/null 2>&1 || run_rc=$?; test "$run_rc" -eq 0 && test ! -e "$7"' \
-        _ "$B" "$nm" "$ty" "$gu" "$sv" "$T/qubes-user-calls-setup" "$DC"
+    check "stays off for netvm=$nm type=$ty gui=$gu svc=$sv" test_off_removes "$nm" "$ty" "$gu" "$sv"
 done
 
 # (e) Hand-edited doas.conf (even matching line-1 MARK) is untouched (exit 1 when on, 0 when off)
-{ cat "$REF"; echo "# local edit"; } > "$DC"
-cp "$DC" "$T/hand.orig"
-check 'hand-edited doas.conf with MARK preserved when on (exit 1)' \
-    sh -c 'run_rc=0; env PATH="$1:/usr/bin:/bin" MOCK_NETVM=0 MOCK_TYPE=AppVM MOCK_GUI=True MOCK_SVC=absent sh "$2" >/dev/null 2>&1 || run_rc=$?; test "$run_rc" -eq 1 && cmp -s "$3" "$4"' \
-    _ "$B" "$T/qubes-user-calls-setup" "$DC" "$T/hand.orig"
-check 'hand-edited doas.conf with MARK preserved when off (exit 0)' \
-    sh -c 'run_rc=0; env PATH="$1:/usr/bin:/bin" MOCK_NETVM=0 MOCK_TYPE=AppVM MOCK_GUI=True MOCK_SVC=0 sh "$2" >/dev/null 2>&1 || run_rc=$?; test "$run_rc" -eq 0 && cmp -s "$3" "$4"' \
-    _ "$B" "$T/qubes-user-calls-setup" "$DC" "$T/hand.orig"
+check 'hand-edited doas.conf with MARK preserved when on (exit 1)' test_hand_edited 1 absent
+check 'hand-edited doas.conf with MARK preserved when off (exit 0)' test_hand_edited 0 0
 
-# (f) Symlinked doas.conf is untouched
-rm -f "$DC"
-echo "target" > "$T/target.conf"
-ln -s "$T/target.conf" "$DC"
-check 'symlinked doas.conf preserved when on (exit 1)' \
-    sh -c 'run_rc=0; env PATH="$1:/usr/bin:/bin" MOCK_NETVM=0 MOCK_TYPE=AppVM MOCK_GUI=True MOCK_SVC=absent sh "$2" >/dev/null 2>&1 || run_rc=$?; test "$run_rc" -eq 1 && test -L "$3" && test "$(cat "$4")" = target' \
-    _ "$B" "$T/qubes-user-calls-setup" "$DC" "$T/target.conf"
-check 'symlinked doas.conf preserved when off (exit 0)' \
-    sh -c 'run_rc=0; env PATH="$1:/usr/bin:/bin" MOCK_NETVM=0 MOCK_TYPE=AppVM MOCK_GUI=True MOCK_SVC=0 sh "$2" >/dev/null 2>&1 || run_rc=$?; test "$run_rc" -eq 0 && test -L "$3" && test "$(cat "$4")" = target' \
-    _ "$B" "$T/qubes-user-calls-setup" "$DC" "$T/target.conf"
+# (f) Historical KNOWN digest copy is treated as ours (replaced with REF when on, removed when off)
+check 'historical KNOWN doas.conf replaced when on (exit 0)' test_hist_on
+check 'historical KNOWN doas.conf removed when off (exit 0)' test_hist_off
+
+# (g) Symlink to a managed copy is untouched (exit 1 when on, 0 when off)
+check 'symlink to managed doas.conf preserved when on (exit 1)' test_symlink_managed 1 absent
+check 'symlink to managed doas.conf preserved when off (exit 0)' test_symlink_managed 0 0
+
+# (h) Dangling symlink is untouched (exit 1 when on, 0 when off)
+check 'dangling symlink doas.conf preserved when on (exit 1)' test_symlink_dangling 1 absent
+check 'dangling symlink doas.conf preserved when off (exit 0)' test_symlink_dangling 0 0
 
 echo "TEST-USER-CALLS-DEFAULT: $pass pass, $fail fail"
 [ "$fail" -eq 0 ]
