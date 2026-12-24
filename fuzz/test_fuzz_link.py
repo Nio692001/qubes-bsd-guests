@@ -22,10 +22,24 @@ EXPECTED_TARGETS = [
     "fuzz_qvhci_proto",
     "fuzz_sio_qubes_audio",
     "fuzz_qrexec_errno_gnttab",
+    "fuzz_fstrim_obsd",
+    "fuzz_gui_helpers",
+    "fuzz_network_tray_control",
+    "fuzz_net_arp_wifi_meminfo",
 ]
 EXPECTED_TSAN_TARGETS = [
     "fuzz_xnb_ring_obsd",
     "fuzz_qvhci_proto",
+]
+EXPECTED_OPENBSD_REPLAY_TARGETS = [
+    "fuzz_fstrim_obsd",
+    "fuzz_net_arp_wifi_meminfo",
+    "fuzz_usbpolicy_import",
+    "fuzz_xnb_ring_obsd",
+    "fuzz_qvhci_proto",
+    "fuzz_sio_qubes_audio",
+    "fuzz_qrexec_errno_gnttab",
+    "fuzz_network_tray_control",
 ]
 
 CHECKED_PREFIXES = (
@@ -43,6 +57,15 @@ CHECKED_PREFIXES = (
     "osdep_gnt",
     "errno_to_linux",
     "errno_from_linux",
+    "fstrim_",
+    "tray_",
+    "nettray_",
+    "prompt_",
+    "gwarp_",
+    "proxyarp_",
+    "wifikey_",
+    "meminfo_",
+    "na_",
     "extracted_",
     "fuzz_",
 )
@@ -54,7 +77,8 @@ MACRO_FN_RE = re.compile(
 )
 INCLUDE_LOCAL_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]+"([^"]+)"', re.M)
 INCLUDE_ANGLE_MOCK_RE = re.compile(
-    r'^[ \t]*#[ \t]*include[ \t]+<(libvchan\.h|qubesdb-client\.h)>', re.M
+    r'^[ \t]*#[ \t]*include[ \t]+<(libvchan\.h|qubesdb-client\.h|png\.h|gui-fatal\.h|openssl/evp\.h|X11/[A-Za-z0-9_./]+\.h)>',
+    re.M,
 )
 CONTROL = {"if", "for", "while", "switch", "return", "sizeof", "_Static_assert"}
 
@@ -216,6 +240,20 @@ class FuzzLinkSanityTests(unittest.TestCase):
             "__sanitizer_cov_trace_pc_guard",
         ):
             self.assertIn(sym, defined, f"tsan_runner.c missing {sym}")
+
+    def test_openbsd_replay_runner_and_script(self):
+        runner = FUZZ / "common/replay_main.c"
+        script = FUZZ / "replay-openbsd.sh"
+        self.assertTrue(runner.is_file(), "missing common/replay_main.c")
+        self.assertTrue(script.is_file(), "missing replay-openbsd.sh")
+        defined, _ = scan_c(runner.read_text(encoding="utf-8"))
+        self.assertIn("main", defined, "replay_main.c missing main")
+        self.assertIn("LLVMFuzzerTestOneInput", runner.read_text(encoding="utf-8"))
+        stext = script.read_text(encoding="utf-8")
+        self.assertIn("MALLOC_OPTIONS=CFGUJ", stext)
+        self.assertIn("-fstack-protector-strong", stext)
+        for target in EXPECTED_OPENBSD_REPLAY_TARGETS:
+            self.assertIn(f"run_target {target}", stext, f"replay-openbsd.sh missing {target}")
 
     def test_every_driver_resolves_includes_and_defines_called_symbols(self):
         targets, tsan_targets, info = parse_makefile()

@@ -42,6 +42,12 @@ copy_tree() {
 	(cd "$root" && tar -cf - --exclude=fuzz/build \
 		fuzz \
 		freebsd-src-snapshot/pkg/qubes-vm-agent/src \
+		freebsd-src-snapshot/build/gui \
+		freebsd-src-snapshot/guest/meminfo \
+		openbsd/agent/qubes-vm-agent/src/fstrim \
+		openbsd/agent/qubes-vm-agent/src/net \
+		openbsd/agent/qubes-vm-agent/src/wifi \
+		openbsd/user-qrexec \
 		common/audio-sndio/libsndio) | tar -xf - -C "$dst"
 }
 
@@ -173,7 +179,35 @@ mutant errno-nametoolong fuzz_qrexec_errno_gnttab \
 	'case OBSD_ENAMETOOLONG: return 37;' \
 	'FUZZ_BUG\[errno_clean_roundtrip_broken\]'
 
-# 7. ubsan-save: signed integer overflow caught ONLY by UBSan; proves UBSan
+# 7. fuzz_fstrim_obsd: disable read-write mount refusal in real qubes-fstrim.c
+mutant fstrim-rw-mount fuzz_fstrim_obsd \
+	openbsd/agent/qubes-vm-agent/src/fstrim/qubes-fstrim.c \
+	'if (strcmp(mt[i].f_mntfromname, path) == 0 && !(mt[i].f_flags & MNT_RDONLY))' \
+	'if (0 && strcmp(mt[i].f_mntfromname, path) == 0 && !(mt[i].f_flags & MNT_RDONLY))' \
+	'FUZZ_BUG\[fstrim_rw_mount_trimmed\]'
+
+# 8. fuzz_gui_helpers: drop monitor X offset in bounding-box width calculation
+mutant gui-monlayout-bbox fuzz_gui_helpers \
+	fuzz/fuzz_gui_helpers.c \
+	'if (m[i].x + m[i].w > sw) sw = m[i].x + m[i].w;' \
+	'if (m[i].x + m[i].w > sw) sw = m[i].w;' \
+	'FUZZ_BUG\[monlayout_bbox_wrong\]'
+
+# 9. fuzz_network_tray_control: break WPA_COMPLETED handling in real network-freebsd.h
+mutant nettray-auth-done fuzz_network_tray_control \
+	freebsd-src-snapshot/build/gui/network-freebsd.h \
+	'if (state == WPA_COMPLETED) return AUTH_DONE;' \
+	'if (state == WPA_COMPLETED) return AUTH_WAIT;' \
+	'FUZZ_BUG\[netfbsd_auth_step_missed_done\]'
+
+# 10. fuzz_net_arp_wifi_meminfo: drop passphrase wipe in real qubes-wifi-key.c
+mutant wifikey-skip-wipe fuzz_net_arp_wifi_meminfo \
+	openbsd/agent/qubes-vm-agent/src/wifi/qubes-wifi-key.c \
+	'static void wipe(void) { explicit_bzero(name, sizeof(name)); explicit_bzero(pass, sizeof(pass)); }' \
+	'static void wipe(void) { explicit_bzero(name, sizeof(name)); }' \
+	'FUZZ_BUG\[wifikey_pass_not_wiped\]'
+
+# 11. ubsan-save: signed integer overflow caught ONLY by UBSan; proves UBSan
 # stops save a replayable reproducer artifact via libFuzzer death callback.
 mutant ubsan-save fuzz_vmexec \
 	freebsd-src-snapshot/pkg/qubes-vm-agent/src/qubes-vmexec.c \
