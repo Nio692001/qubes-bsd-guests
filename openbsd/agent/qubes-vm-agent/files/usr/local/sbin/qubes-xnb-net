@@ -109,19 +109,23 @@ find_py() {
 		printf '%s\n' "$QUBES_PY"
 		return
 	fi
-	_p=$(command -v python3 2>/dev/null)
-	if [ -n "$_p" ] && [ -x "$_p" ]; then
-		printf '%s\n' "$_p"
-		return
-	fi
 	_dir=${QUBES_PY_DIR:-/usr/local/bin}
 	if [ -d "$_dir" ]; then
-		for _cand in $(ls -1 "$_dir" 2>/dev/null | grep -E '^python3\.[0-9]+$' | sort -r); do
-			if [ -x "$_dir/$_cand" ]; then
+		if [ -x "$_dir/python3" ] && [ ! -d "$_dir/python3" ]; then
+			printf '%s\n' "$_dir/python3"
+			return
+		fi
+		for _cand in $(ls -1 "$_dir" 2>/dev/null | grep -E '^python3\.[0-9]+$' | sort -t. -k2,2nr); do
+			if [ -x "$_dir/$_cand" ] && [ ! -d "$_dir/$_cand" ]; then
 				printf '%s\n' "$_dir/$_cand"
 				return
 			fi
 		done
+	fi
+	_p=$(command -v python3 2>/dev/null)
+	if [ -n "$_p" ] && [ -x "$_p" ] && [ ! -d "$_p" ]; then
+		printf '%s\n' "$_p"
+		return
 	fi
 }
 PY=$(find_py)

@@ -188,6 +188,57 @@ env -u QUBES_PY PATH="$B:$NOPYBIN" \
 check 'M6/T-095 OpenBSD finds versioned python3.12 without QUBES_PY under set -f' \
     sh -c 'grep -q "anchor \"qubes-firewall/\*\"" "$1" && grep -q "pgrep -U 0 -f \^$2/python3.12 " "$3"' _ "$T/run-m6/qubes-pf.conf" "$PYBIN" "$T/proc.log"
 
+# ---- 1b2. p5e regression: prefer QUBES_PY_DIR/python3 over earlier PATH python3 wrapper, and sort python3.N numerically ----
+PYWRAP="$T/pywrap"
+PYPREF="$T/pypref"
+PYNUM="$T/pynum"
+WRAPB="$T/wrapbin"
+mkdir -p "$PYWRAP" "$PYPREF" "$PYNUM" "$WRAPB" "$T/run-p5e-a" "$T/vif-p5e-a" "$T/map-p5e-a" "$T/paf-p5e-a" "$T/log-p5e-a" \
+    "$T/run-p5e-b" "$T/vif-p5e-b" "$T/map-p5e-b" "$T/paf-p5e-b" "$T/log-p5e-b"
+cp "$B"/* "$WRAPB/"
+cat > "$WRAPB/qubesdb-read" <<'SH'
+#!/bin/sh
+case "$1" in
+/qubes-netvm-gateway) echo 10.137.0.1 ;;
+/qubes-netvm-gateway6) echo fd09::1 ;;
+/qubes-netvm-primary-dns) echo 10.139.1.1 ;;
+/qubes-netvm-secondary-dns) echo 10.139.1.2 ;;
+/qubes-service/qubes-firewall) echo 1 ;;
+/qubes-service/qubes-updates-proxy) echo 1 ;;
+*) exit 2 ;;
+esac
+SH
+chmod +x "$WRAPB/qubesdb-read"
+printf '#!/bin/sh\nexit 0\n' > "$PYWRAP/python3"
+printf '#!/bin/sh\nexit 0\n' > "$PYPREF/python3"
+printf '#!/bin/sh\nexit 0\n' > "$PYNUM/python3.9"
+printf '#!/bin/sh\nexit 0\n' > "$PYNUM/python3.14"
+printf '#!/bin/sh\nexit 0\n' > "$T/fake-upx"
+chmod +x "$PYWRAP/python3" "$PYPREF/python3" "$PYNUM/python3.9" "$PYNUM/python3.14" "$T/fake-upx"
+sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/sbin|PATH=$PYWRAP:$WRAPB:$NOPYBIN|" "$SBIN/qubes-xnb-net" > "$T/qubes-xnb-net-p5e.sh"
+chmod +x "$T/qubes-xnb-net-p5e.sh"
+: > "$T/proc.log"
+env -u QUBES_PY PATH="$PYWRAP:$WRAPB:$NOPYBIN" \
+    QDB="$WRAPB/qubesdb-read" QLS="$WRAPB/qubesdb-list" QWR="$WRAPB/qubesdb-write" \
+    QUBES_RUN="$T/run-p5e-a" QUBES_VIF_DIR="$T/vif-p5e-a" QUBES_VIF_MAP="$T/map-p5e-a" QUBES_PAF_DIR="$T/paf-p5e-a" \
+    QUBES_RESOLV="$T/etc/resolv.conf" QUBES_PF_CONF="$T/run-p5e-a/qubes-pf.conf" QUBES_LOG_DIR="$T/log-p5e-a" \
+    QUBES_FWD="$T/fwd" QUBES_UPX="$T/fake-upx" QUBES_PY_DIR="$PYPREF" QUBES_PA=/nonexistent QUBES_XNB_ONCE=1 \
+    sh "$T/qubes-xnb-net-p5e.sh"
+check 'p5e OpenBSD prefers QUBES_PY_DIR/python3 over earlier PATH wrapper for FW_PAT and UPX_PAT' \
+    sh -c 'grep -Fq "pgrep -U 0 -f ^$2/python3 $3/qubes-firewall-pf(" "$1" && grep -Fq "pgrep -U 0 -f ^$2/python3 $4(" "$1"' \
+    _ "$T/proc.log" "$PYPREF" "$T/fwd" "$T/fake-upx"
+
+: > "$T/proc.log"
+env -u QUBES_PY PATH="$B:$NOPYBIN" \
+    QDB="$B/qubesdb-read" QLS="$B/qubesdb-list" QWR="$B/qubesdb-write" \
+    QUBES_RUN="$T/run-p5e-b" QUBES_VIF_DIR="$T/vif-p5e-b" QUBES_VIF_MAP="$T/map-p5e-b" QUBES_PAF_DIR="$T/paf-p5e-b" \
+    QUBES_RESOLV="$T/etc/resolv.conf" QUBES_PF_CONF="$T/run-p5e-b/qubes-pf.conf" QUBES_LOG_DIR="$T/log-p5e-b" \
+    QUBES_FWD="$T/fwd" QUBES_PY_DIR="$PYNUM" QUBES_PA=/nonexistent QUBES_XNB_ONCE=1 \
+    sh "$T/qubes-xnb-net-m6.sh"
+check 'p5e OpenBSD picks python3.14 over python3.9 via numeric version sort' \
+    sh -c 'grep -Fq "pgrep -U 0 -f ^$2/python3.14 $3/qubes-firewall-pf(" "$1"' \
+    _ "$T/proc.log" "$PYNUM" "$T/fwd"
+
 # ---- 1c. M5: two-client XenStore discovery (reversed order, prefix safety, ambiguity refusal) ----
 M5B="$T/m5bin"
 mkdir -p "$M5B" "$T/m5-run" "$T/m5-vif" "$T/m5-map" "$T/m5-paf" "$T/m5-log"

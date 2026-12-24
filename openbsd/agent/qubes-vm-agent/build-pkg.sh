@@ -114,7 +114,7 @@ strip $S/usr/local/sbin/xnb-proxyarp; chmod 555 $S/usr/local/sbin/xnb-proxyarp |
 # 0.1.6.16 (c965b36): qubes-xnb-net v6.11 (8abc935f there: the gateway on vether127 when this qube has no netvm of its own,
 # not lo1: proxy ARP never reached a loopback-held gateway) + our firewall.py guard: b2febfa9
 # 0.1.6.17: the same code, two revised comments: 229470ac
-[ "$(sha256 -q $S/usr/local/sbin/qubes-xnb-net)" = f80d3b385fb3ab85be9606312fd16ff7f53b0475ea0284386f09e8afd938d268 ] || die "qubes-xnb-net pin mismatch (want f80d3b38)"
+[ "$(sha256 -q $S/usr/local/sbin/qubes-xnb-net)" = 036a5c122480954f825232d3bc3f0a1b4f1df02dfb7d87c7710501398c3f6954 ] || die "qubes-xnb-net pin mismatch (want 036a5c12)"
 strip $S/usr/local/sbin/qubes-gw-arp; chmod 555 $S/usr/local/sbin/qubes-gw-arp || die "qubes-gw-arp mode"
 [ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-mac)" = 9e9195aab112cea0f3ec6094539b08d9f2a7977441c65cbda49975af12806247 ] || die "qubes-wifi-mac is not v3 9e9195aa"
 # 0.1.6.15 (2026-12-14, networking a92573f): qubes-uplink v2: a Wi-Fi card's hostname.<card> is read with ksh builtins and
