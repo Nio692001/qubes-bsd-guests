@@ -198,6 +198,7 @@ esac""")
                          [self.env["M"]+"/home", self.env["H"]])
 
     def test_supervise(self):
+        import fcntl
         target = self.t/"canary"
         target.write_text("safe")
         (self.t/"qrexec-agent.pid").symlink_to(target)
@@ -206,8 +207,37 @@ esac""")
         self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash")
         self.assertEqual(target.read_text(), "safe")
         (self.t/"qrexec-agent.pid").unlink()
-        self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash")
+        # Symlinked lockfile must be refused without touching its target.
+        lock_target = self.t/"lock-canary"
+        lock_target.write_text("intact")
+        lock_path = self.t/"qubes-supervise.lock"
+        lock_path.unlink(missing_ok=True)
+        lock_path.symlink_to(lock_target)
+        self.assertNotEqual(self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash"), 0)
+        self.assertEqual(lock_target.read_text(), "intact")
+        self.assertFalse((self.t/"qrexec-agent.pid").exists())
+        lock_path.unlink()
+        # Lock contention must fail without rewriting qrexec-agent.pid.
+        with lock_path.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertNotEqual(self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash"), 0)
+        self.assertFalse((self.t/"qrexec-agent.pid").exists())
+        # Normal launch writes PID and releases the lock immediately on SIGTERM even with a bg child.
+        self.stub("pgrep", 'case "$*" in *qubesdb-daemon*) exit 1 ;; *) echo 99 ;; esac')
+        self.stub("sleep", '[ "${1:-}" = 5 ] && kill -TERM $PPID || :')
+        self.stub("qubesdb-daemon", '(/bin/sleep 5 >/dev/null 2>&1 & echo $! > "$T/sup-bg.pid")')
+        self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash",
+                    changes=[("$S/qubesdb-daemon", f"{self.t}/qubesdb-daemon")])
         self.assertEqual((self.t/"qrexec-agent.pid").read_text(), "99\n")
+        bg_pid = int((self.t/"sup-bg.pid").read_text().strip())
+        try:
+            with lock_path.open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            try:
+                os.kill(bg_pid, 15)
+            except OSError:
+                pass
 
     def test_preadopt(self):
         self.stub("pkg_add", "echo 'qubes-vm-agent-1->2'")
@@ -251,6 +281,12 @@ esac""")
         import fcntl
         self.stub("qubesdb-read", "exit 0")
         changes = [("/usr/local/bin/qubesdb-read", "qubesdb-read")]
+        lock_target = self.t/"update-lock-canary"
+        lock_target.write_text("intact")
+        (self.t/"qubes-update.lock").symlink_to(lock_target)
+        self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 24)
+        self.assertEqual(lock_target.read_text(), "intact")
+        (self.t/"qubes-update.lock").unlink()
         with (self.t/"qubes-update.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 24)

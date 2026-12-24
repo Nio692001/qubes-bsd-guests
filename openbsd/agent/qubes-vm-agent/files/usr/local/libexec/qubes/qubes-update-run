@@ -26,8 +26,10 @@ while [ $# -gt 0 ]; do
 	shift
 done
 mkdir -p /var/run/qubes "$LOGDIR" || exit 24
-exec 9>/var/run/qubes/qubes-update.lock || exit 24
-perl -MFcntl=:flock -e 'open my $fh, ">&=9" or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || exit 24
+lockfile=/var/run/qubes/qubes-update.lock
+[ ! -L "$lockfile" ] && [ ! -d "$lockfile" ] || exit 24
+{
+	perl -MFcntl=:flock -e 'open my $fh, ">&=9" or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || exit 24
 : > "$LOG" || exit 24
 pa= rcfile=
 unadopt() {
@@ -146,3 +148,4 @@ $P/upgrades-status-notify skip-refresh 9>&- >> $LOG 2>&1
 if [ "$before" = "$after" ]; then log "no updates"; exit 100; fi
 log "updated"
 exit 0
+} 9>>"$lockfile"
