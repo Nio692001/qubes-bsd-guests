@@ -30,8 +30,20 @@ if [ -d "$KD/root/boot/kernel.pvh" ]; then
 	full=1
 	[ "$(sha256 -q "$KD/root/boot/kernel.pvh/kernel")" = "$ks" ] || die "KDIR/root/boot/kernel.pvh/kernel is not the kernel BUILD.txt names"
 	for m in "$KD"/root/boot/kernel.pvh/*.ko; do
-		[ -s "$m" ] && [ -f "$m" ] && [ ! -L "$m" ] || die "no modules in $KD/root/boot/kernel.pvh"
-		install -m 555 "$m" "$S/boot/kernel.pvh/" || die "module $m"
+		if [ -L "$m" ]; then
+			tgt=$(readlink "$m") || die "readlink $m"
+			case "$tgt" in
+			''|*/*|.*|*[!A-Za-z0-9._+-]*) die "unsafe module symlink $m -> $tgt" ;;
+			*.ko) ;;
+			*) die "unsafe module symlink $m -> $tgt" ;;
+			esac
+			[ -f "$KD/root/boot/kernel.pvh/$tgt" ] && [ ! -L "$KD/root/boot/kernel.pvh/$tgt" ] &&
+				[ -s "$KD/root/boot/kernel.pvh/$tgt" ] || die "bad module symlink target $m -> $tgt"
+			ln -s "$tgt" "$S/boot/kernel.pvh/${m##*/}" || die "module symlink $m"
+		else
+			[ -s "$m" ] && [ -f "$m" ] || die "no modules in $KD/root/boot/kernel.pvh"
+			install -m 555 "$m" "$S/boot/kernel.pvh/" || die "module $m"
+		fi
 	done
 	[ -s "$KD/root/boot/kernel.pvh/linker.hints" ] && [ ! -L "$KD/root/boot/kernel.pvh/linker.hints" ] || die "missing linker.hints"
 	install -m 444 "$KD/root/boot/kernel.pvh/linker.hints" "$S/boot/kernel.pvh/" || die "linker.hints"
@@ -145,9 +157,12 @@ cat >> "$W/+MANIFEST" <<'EOM'
 EOS
 }
 EOM
-( cd $S && find . -type f | sed 's|^\.||' | sort ) | while read -r f; do echo "@(root,wheel,$(stat -f %Lp $S$f)) $f"; done > $W/plist
-echo "@dir(root,wheel,0755) /boot/kernel.pvh" >> $W/plist
-bad=$(find $S \( -perm -002 -o -perm -020 \) | sed "s|^$S||"); [ -z "$bad" ] || die "group/world writable: $bad"
+( cd "$S" && find . \( -type f -o -type l \) | sed 's|^\.||' | sort ) | while read -r f; do
+	if [ -L "$S$f" ]; then echo "$f"
+	else echo "@(root,wheel,$(stat -f %Lp "$S$f")) $f"; fi
+done > "$W/plist"
+echo "@dir(root,wheel,0755) /boot/kernel.pvh" >> "$W/plist"
+bad=$(find "$S" \( -type f -o -type d \) \( -perm -002 -o -perm -020 \) | sed "s|^$S||"); [ -z "$bad" ] || die "group/world writable: $bad"
 mkdir -p $OUT && pkg create -M $W/+MANIFEST -p $W/plist -r $S -o $OUT || die "pkg create"
 P=$OUT/qubes-vm-kernel-opnsense-$VER.pkg; [ -f $P ] || die "no $P"
 if [ "${LEGACY:-1}" = 1 ]; then lo=$(sh $H/../../qubes-vm-agent/repo/legacy-manifest.sh $P) || { echo "$lo"; die legacy-manifest; }; echo "$lo" | tail -1; fi

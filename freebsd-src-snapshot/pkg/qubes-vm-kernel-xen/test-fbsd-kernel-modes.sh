@@ -89,10 +89,21 @@ for f in pf.ko linker.hints; do echo module > "$T/in/root/boot/kernel.qubes/$f";
 ! sh "$H/build-kern-pkg.sh" "$T/in" "$T/out-bad" > "$T/build-bad" 2>&1 &&
 	grep -q 'module tree kernel missing' "$T/build-bad" && ok "missing module kernel refused" || no "missing module kernel"
 cp "$T/in/kernel" "$T/in/root/boot/kernel.qubes/kernel"
+ln -s if_em.ko "$T/in/root/boot/kernel.qubes/if_igb.ko"
+echo em-mod > "$T/in/root/boot/kernel.qubes/if_em.ko"
 sh "$H/build-kern-pkg.sh" "$T/in" "$T/out" > "$T/build" || exit 1
-P=$T/out/qubes-vm-kernel-xen-15.1.0.4
+P=$T/out/qubes-vm-kernel-xen-15.1.0.5
 pkg query -F "$P.pkg" '%Fp' > "$T/list" && grep -Fxq /boot/kernel.qubes/pf.ko "$T/list" &&
+	grep -Fxq /boot/kernel.qubes/if_igb.ko "$T/list" &&
 	grep -Fxq /boot/kernel.qubes/linker.hints "$T/list" && grep -Fxq /usr/local/sbin/qubes-fbsd-kernel "$T/list" && ok modules || no modules
+rm -rf "$T/sym-ok" && mkdir "$T/sym-ok" && tar xf "$P.pkg" -C "$T/sym-ok" 2>/dev/null || true
+[ "$(readlink "$T/sym-ok/boot/kernel.qubes/if_igb.ko" 2>/dev/null)" = "if_em.ko" ] && ok "valid ko symlink preserved" || no "valid ko symlink"
+for bad_name_tgt in "bad1.ko:../evil.ko" "bad2.ko:/boot/kernel/if_em.ko" "bad3.ko:README" "bad4.ko:if_igb.ko"; do
+	bn=${bad_name_tgt%%:*}; bt=${bad_name_tgt#*:}
+	ln -s "$bt" "$T/in/root/boot/kernel.qubes/$bn"
+	! sh "$H/build-kern-pkg.sh" "$T/in" "$T/out-bad" > "$T/build-bad" 2>&1 && ok "reject $bn -> $bt" || no "reject $bn -> $bt"
+	rm -f "$T/in/root/boot/kernel.qubes/$bn"
+done
 hook() {
 	awk -v h="$1:" '$1==h && $2=="<<EOS" {body=1; next} body && /^EOS$/ {exit} body' "$P.MANIFEST" > "$T/hook"
 	[ -s "$T/hook" ] && PKG_ROOTDIR="$R" sh "$T/hook" > "$T/log" 2>&1

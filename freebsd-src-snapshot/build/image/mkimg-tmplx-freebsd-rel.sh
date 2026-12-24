@@ -8,7 +8,7 @@ die() { echo "MKIMG-FBSD-REL FAIL: $*" >&2; exit 1; }
 H=$(cd "$(dirname "$0")/.." && pwd)
 LAB_REPO=${LAB_REPO:-0}
 case "$LAB_REPO" in 0|1) ;; *) die "LAB_REPO must be 0 or 1" ;; esac
-packages='qubes-vm-kernel-xen:15.1.0.4 qubes-vm-agent:0.1.4.18 qubes-vm-gui-agent:0.1.0.12'
+packages='qubes-vm-kernel-xen:15.1.0.5 qubes-vm-agent:0.1.4.19 qubes-vm-gui-agent:0.1.0.13'
 case "$#:${1:-}" in
 1:--dry-run)
 	echo "Copy BASE_IMG to OUTDIR, check GPT freebsd-boot efi freebsd-swap freebsd-ufs"

@@ -8,7 +8,7 @@ H=$(cd "$(dirname "$0")" && pwd)
 helper=$H/files/usr/local/sbin/qubes-fbsd-kernel
 K=$(realpath "${1:?usage: build-kern-pkg.sh KERNDIR OUTDIR [VERSION]}")
 OUT=${2:?outdir}
-VER=${3:-15.1.0.4}
+VER=${3:-15.1.0.5}
 die() { echo "BUILD-KERN-PKG FAIL $*"; exit 1; }
 for f in kernel SERIES BUILD.txt; do [ -s "$K/$f" ] || die "no $K/$f"; done
 mkdir -p "$OUT"
@@ -31,9 +31,23 @@ if [ -d "$D" ]; then
 	[ -s "$1" ] && [ -s "$D/linker.hints" ] || die "incomplete module set in $D"
 	[ -f "$D/kernel" ] && [ ! -L "$D/kernel" ] && cmp -s "$D/kernel" "$K/kernel" || die "module tree kernel missing or differs"
 	for f in "$@" "$D/linker.hints"; do
-		[ -s "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || die "invalid module file $f"
-		case "$f" in *.ko) mode=555 ;; *) mode=444 ;; esac
-		stage "$mode" "$f" "/boot/kernel.qubes/${f##*/}"
+		if [ -L "$f" ]; then
+			case "$f" in *.ko) ;; *) die "invalid module file $f" ;; esac
+			tgt=$(readlink "$f") || die "readlink $f"
+			case "$tgt" in
+			''|*/*|.*|*[!A-Za-z0-9._+-]*) die "unsafe module symlink $f -> $tgt" ;;
+			*.ko) ;;
+			*) die "unsafe module symlink $f -> $tgt" ;;
+			esac
+			[ -f "$D/$tgt" ] && [ ! -L "$D/$tgt" ] && [ -s "$D/$tgt" ] ||
+				die "bad module symlink target $f -> $tgt"
+			ln -s "$tgt" "$S/boot/kernel.qubes/${f##*/}" || die "module symlink $f"
+			echo "/boot/kernel.qubes/${f##*/}" >> "$W/plist"
+		else
+			[ -s "$f" ] && [ -f "$f" ] || die "invalid module file $f"
+			case "$f" in *.ko) mode=555 ;; *) mode=444 ;; esac
+			stage "$mode" "$f" "/boot/kernel.qubes/${f##*/}"
+		fi
 	done
 fi
 KS=$(sha256 -q "$K/kernel")

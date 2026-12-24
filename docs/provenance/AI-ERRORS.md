@@ -298,3 +298,10 @@ were read directly on 20 December to check them.
 3. **How it was caught:** Wave 4 three-model reviews (`2026-12-23-w4-{astra,neon,fable}.md`) and Phase 2 Batch 1 and Batch 2 shell fuzzing (`fuzz_shell_parsers.py`).
 4. **Effect:** unsigned-package base-file removal (`T-100`), potential private-disk formatting on I/O error (`T-101`), updates-proxy DoS and local-interface reachability (`T-102`), local port-8082 interception (`T-103`), and shared per-instance secrets in template images (`T-110`).
 5. **Fix:** planned in Phase 4 on branch `t3/bsd-review-fuzz-20261223` (see [2026-12-23-triage.md](../reviews/2026-12-23-triage.md)).
+
+### 24 December: Phase 4 over-strict symlink rejection blocked full-module OPNsense kernel packaging
+
+1. **Model:** Codex `gpt-6.3-astra` (Phase 4 Wave `4A-2`, commit `92d814a`) and Phase 4 cross-model re-reviews (did not test against a full `make install` module tree containing alias symlinks).
+2. **What was wrong:** `opnsense-src-snapshot/pkg/opn-kernel/pkg/build-kernel-pkg.sh` (line 33) and `freebsd-src-snapshot/pkg/qubes-vm-kernel-xen/build-kern-pkg.sh` (line 34) checked `[ ! -L "$m" ]` on every `*.ko` entry. Real FreeBSD/OPNsense `make install` creates two legitimate relative same-directory module symlinks (`if_igb.ko -> if_em.ko` and `if_ixlv.ko -> if_iavf.ko`), causing `BUILD-KPKG FAIL: no modules in .../root/boot/kernel.pvh`.
+3. **How it was caught:** Phase 5A-1 native OPNsense `26.7.11_5` full-module kernel build (859 modules) on the FreeBSD 15.1 build host.
+4. **Fix:** both kernel packagers now allow only single-component relative same-directory `*.ko` alias symlinks whose target is an existing non-empty regular non-symlink `*.ko` file, recreate the symlink cleanly in the stage, list symlinks properly in the package plist, and exclude symlinks from mode checks. Regression tests cover valid alias preservation and rejection of escaping, absolute, non-`.ko`, and chained symlinks.

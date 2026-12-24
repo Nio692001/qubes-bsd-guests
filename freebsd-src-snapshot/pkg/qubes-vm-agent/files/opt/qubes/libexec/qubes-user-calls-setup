@@ -19,7 +19,7 @@ DC=/usr/local/etc/doas.conf
 REF=/usr/local/share/qubes/doas.conf.qubes
 DOAS_DEFAULT=0  # Existing OS policy, pending owner confirmation.
 # SHA-256 of earlier shipped doas.conf.qubes references (v1/v2 694240d0; current v3 b6439518 = REF). Identical copies are ours too
-KNOWN="694240d0ae92890bef019f582a3719d5ba656f1f8ae0b61058837aa21166ed1a"
+KNOWN="694240d0ae92890bef019f582a3719d5ba656f1f8ae0b61058837aa21166ed1a b643951813de026839f6ecb7a122382383cece08ca89f4c58fac2419139fdd05"
 say() { echo "qubes-user-calls: $*"; logger -t qubes-user-calls "$*" 2>/dev/null; }
 ours() {
 	[ -f "$1" ] && [ ! -L "$1" ] || return 1

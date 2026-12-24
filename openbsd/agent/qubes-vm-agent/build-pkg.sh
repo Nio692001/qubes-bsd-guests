@@ -153,8 +153,7 @@ install -m 444 $VP $S/usr/local/libexec/qubes/vmexec.py || die vmexec.py
 AUDIO=${AUDIO:-/build/audio}
 [ -f $AUDIO/v34/out/obsd-qubes-audio-agent-v34 ] || die "AUDIO $AUDIO has no v34/out/obsd-qubes-audio-agent-v34"
 if [ -n "${AUDIO:-}" ]; then
-	# Note: obsd-qubes-audio-agent-v34 is rebuilt and re-pinned in Phase 5 from updated common/audio-sndio/libsndio/sio_qubes.c.
-	[ "$(sha256 -q $AUDIO/v34/out/obsd-qubes-audio-agent-v34)" = e6d5ad81bc17ed6140aefc6a4111871361a1770d35c9594d033d664beedeaf1e ] || die "audio agent hash"
+	[ "$(sha256 -q $AUDIO/v34/out/obsd-qubes-audio-agent-v34)" = 892eb52607c09f8b6e6bf590d59d03d68f3d45d818671d36560878cc3f685559 ] || die "audio agent hash"
 	[ "$(sha256 -q $AUDIO/v3/rc/openbsd/qubes_audio)" = cab3e68cb9f622d1b9cf3216958c572674051c4b19907e688ca40186c96b76a0 ] || die "audio rc hash"
 	install -m 755 $AUDIO/v34/out/obsd-qubes-audio-agent-v34 $S/usr/local/libexec/qubes/qubes-audio-agent || die "audio agent"
 	# next version (r18 L6): rc.d qubes_audio is ours (files/etc/rc.d, staged above): audio-agent's v3 cab3e68c with
@@ -172,7 +171,7 @@ F3TAR=${F3TAR:-/build/r06-f3/o/r06-f3-openbsd.tar}
 if [ "$F3TAR" != none ]; then
 	# tree v3 (2026-12-13, write-ahead, no VERSION bump): adds the fixed wrapper qubes-user-iconupdater (dom0
 	# qubes.WindowIconUpdater, no arguments) and its doas.conf.qubes line, for the BSD GUI keeper's window icons
-	[ "$(sha256 -q $F3TAR)" = 93b2ea75ac0b510f53aec352d2a7efdfa64708a9509cb3f13431e4347ff3544c ] || die "r06-f3 tree pin (93b2ea75: v3, inputs c362dc7d, iconupdater)"
+	[ "$(sha256 -q $F3TAR)" = 18ec458e260f289d9787c5145a1cf882d1b94941ab806ab8c5c50cf626d09f70 ] || die "r06-f3 tree pin (18ec458e: Phase 5 rebuild)"
 	tar -xpf $F3TAR -C $S ./usr/local || die "r06-f3 tree"
 	for f in bin/qvm-copy bin/qvm-move bin/qvm-open-in-vm bin/qvm-open-in-dvm libexec/qubes/qfile-agent libexec/qubes/qopen-in-vm \
 	    libexec/qubes/qubes-fs-tree-check libexec/qubes/qubes-user-filecopy libexec/qubes/qubes-user-openinvm libexec/qubes/qubes-user-openurl libexec/qubes/qubes-user-iconupdater; do
@@ -188,7 +187,7 @@ if [ "$F3TAR" != none ]; then
 	done
 	# 0.1.6.13: doas.conf.qubes ships as the tree's v3, unchanged (412579d0): qubes-user-calls-setup installs it as the
 	# whole /etc/doas.conf, and the wrappers and the self-check compare against it (0.1.6.9-0.1.6.12 appended an L5 note)
-	[ "$(sha256 -q $S/usr/local/share/qubes/doas.conf.qubes)" = 412579d0c67c00a4ae70ef2aca7ce24f8780dbebf9ee56d7a64d61716aed9dc1 ] || die "doas.conf.qubes is not v3 412579d0"
+	[ "$(sha256 -q $S/usr/local/share/qubes/doas.conf.qubes)" = 1d3afef2e7f286f19f1b9dd7aae4cb941419088ea541346049a1486ddd45d362 ] || die "doas.conf.qubes is not 1d3afef2"
 	[ "$(stat -f %i $S/usr/local/bin/qvm-copy)" = "$(stat -f %i $S/usr/local/bin/qvm-move)" ] && [ "$(stat -f %i $S/usr/local/bin/qvm-open-in-vm)" = "$(stat -f %i $S/usr/local/bin/qvm-open-in-dvm)" ] || die "r06-f3 hard links"
 	[ ! -e $S/etc/doas.conf ] && [ ! -e $S/usr/local/etc/doas.conf ] || die "a doas.conf in the package"
 fi

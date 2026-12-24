@@ -8,7 +8,7 @@
 #   bl_qvhci_sysdir                   kernel sys tree for qvhci.ko: QVHCI_SYSDIR; QVHCI=0 -> "none"
 #   bl_lab_repo_files                 extra repo files omitted when LAB_REPO=0
 #   bl_lab_repo_on                    returns 0 when extra repo files should stay staged
-XENVCHAN_PIN=75418f834bbc7a949e75036b9aa4f84caa0f08673560a6850a147cfd8a1616bf
+XENVCHAN_PIN=1c8c2527d7c2090c03c92c96ea22acac5b8b3b2620cefaece611a0569aba0960
 
 bl_sha() (
 	if command -v sha256 >/dev/null; then sha256 -q "$1"
@@ -73,7 +73,7 @@ bl_xenvchan_check() {
 	case "$2" in
 	pinned|lab)
 		[ "$h" = $XENVCHAN_PIN ] || { echo "XENVCHAN hash $(echo "$h" | cut -c1-8) (expected pinned hash $(echo "$XENVCHAN_PIN" | cut -c1-8); use BUILD-XENVCHAN.sha256 from build-agents-from-source.sh or ALLOW_UNPINNED_XENVCHAN=1)" >&2; return 1; }
-		echo "libxenvchan: 75418f83 (pinned)"
+		echo "libxenvchan: 1c8c2527 (pinned)"
 		;;
 	source:*)
 		want=${2#source:}

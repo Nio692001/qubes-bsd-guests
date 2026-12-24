@@ -11,7 +11,7 @@
 #   bl_xenvchan_check FILE MODE       verify pinned/source libxenvchan or report unpinned override
 #   bl_qvhci_sysdir                   kernel sys tree for qvhci.ko: QVHCI_SYSDIR; QVHCI=0 -> "none"
 #   bl_lab_repo_files                 extra repo files omitted when LAB_REPO=0
-XENVCHAN_PIN=75418f834bbc7a949e75036b9aa4f84caa0f08673560a6850a147cfd8a1616bf
+XENVCHAN_PIN=1c8c2527d7c2090c03c92c96ea22acac5b8b3b2620cefaece611a0569aba0960
 OPN_HOOK50_PIN=de97554302412a67be4174684f63d53f51afd53681f03c603d7ca989c516a736
 
 bl_sha() (
@@ -151,7 +151,7 @@ bl_xenvchan_check() {
 	case "$2" in
 	pinned|lab)
 		[ "$h" = $XENVCHAN_PIN ] || { echo "XENVCHAN hash $(echo "$h" | cut -c1-8) (expected pinned hash $(echo "$XENVCHAN_PIN" | cut -c1-8); use BUILD-XENVCHAN.sha256 from build-agents-from-source.sh or ALLOW_UNPINNED_XENVCHAN=1)" >&2; return 1; }
-		echo "libxenvchan: 75418f83 (pinned)"
+		echo "libxenvchan: 1c8c2527 (pinned)"
 		;;
 	source:*)
 		want=${2#source:}
