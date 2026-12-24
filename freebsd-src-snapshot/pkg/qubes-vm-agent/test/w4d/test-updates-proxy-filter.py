@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """No network access. Exercise all shipped proxy copies."""
+import array
 import asyncio
+import os
 import runpy
 import socket
 import unittest
@@ -63,6 +65,63 @@ class Filters(unittest.IsolatedAsyncioTestCase):
             reader.readexactly.side_effect = lambda n: bytes(n)
             await proxy["stream_body"](reader, writer, 131073)
             self.assertEqual([c.args[0] for c in reader.readexactly.await_args_list], [65536, 65536, 1])
+
+    def test_copies_identical(self):
+        contents = [p.read_bytes() for p in PROXIES]
+        self.assertEqual(len(contents), 3)
+        for data in contents[1:]:
+            self.assertEqual(data, contents[0])
+
+    def test_recv_fd_cmsg_space_and_errors(self):
+        for path in PROXIES:
+            proxy = runpy.run_path(str(path))
+            self.assertIn("recv_fd", proxy)
+            recv_fd = proxy["recv_fd"]
+
+            parent, worker = socket.socketpair()
+            try:
+                for k in range(5):
+                    r, w = os.pipe()
+                    try:
+                        os.write(w, f"m{k}".encode())
+                    finally:
+                        os.close(w)
+                    try:
+                        socket.send_fds(parent, [b"."], [r])
+                    finally:
+                        os.close(r)
+                for k in range(5):
+                    fd = recv_fd(worker)
+                    self.assertIsNotNone(fd)
+                    try:
+                        self.assertFalse(os.get_inheritable(fd))
+                        self.assertEqual(os.read(fd, 16), f"m{k}".encode())
+                    finally:
+                        os.close(fd)
+                parent.close()
+                self.assertIsNone(recv_fd(worker))
+            finally:
+                parent.close()
+                worker.close()
+
+            class FakeChannel:
+                def __init__(self, result):
+                    self.result = result
+
+                def recvmsg(self, *_args):
+                    return self.result
+
+            with self.assertRaises(OSError):
+                recv_fd(FakeChannel((b".", [], 0, None)))
+
+            r, w = os.pipe()
+            os.close(w)
+            ctrunc = getattr(socket, "MSG_CTRUNC", 0) or 1
+            anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [r]).tobytes())]
+            with self.assertRaises(OSError):
+                recv_fd(FakeChannel((b".", anc, ctrunc, None)))
+            with self.assertRaises(OSError):
+                os.fstat(r)
 
 
 if __name__ == "__main__":

@@ -76,7 +76,7 @@ c06ce0b15694ab2bb9898edb0566e150768943709f7f724cc0734db8553207c8 555 /opt/qubes/
 c0f34645b5dd3d551089b26eb3768bdabd49204c1e0289f2b62ec75865420aea 555 /opt/qubes/bin/qubes-dns-watch
 72397e5ed9eeb52d704542813018a66ebb258bd58dbcf5961d606d6767671cfb 555 /opt/qubes/bin/qubes-ipv6-privacy
 fc031b5be3dd4dc2af4d96d9b26a8cfc05d1138f5b3a958123093d17335bb45a 555 /opt/qubes/bin/qubes-wifi-mac
-6010df77ffa2ed8da83fe5e14406eb975649128a2616b58fe2dee17b57482ca6 555 /opt/qubes/bin/qubes-updates-proxy
+60f024b65884a0a677844d5269a93ea8b24f827952eb3e857e7ed6e5d5f5887e 555 /opt/qubes/bin/qubes-updates-proxy
 5f31ef4b670752d8546883408cb78879059d61e1873200f425915c5d2164ac88 555 /etc/qubes-rpc/qubes.UpdatesProxy
 a7c87604a3f99e9b18cedfb4c7aa96f6b69d32f97e76f72b231ef2714833d57a 444 /etc/qubes/rpc-config/qubes.UpdatesProxy
 72190c25949c3d618c5619c0bfdecdbc3ee7fb5e6a31b31e201bc286f36f0c8a 444 /opt/qubes/etc/dhclient-exit-hooks.qubes

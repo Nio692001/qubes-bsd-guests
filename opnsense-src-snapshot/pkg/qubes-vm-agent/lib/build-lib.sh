@@ -46,7 +46,7 @@ bl_opn_start_hook() {
 BL_NETVM_SHARED='17aaeffde14a7f07644d887ff9df734c7882a40cff9365ac3d4f14824c794723 555 /opt/qubes/bin/qubes-firewall-pf
 a9140134302b0ef08b965dcb2831d71f25721ee6da7d2cfc8c3ff62c1f16fea9 444 /opt/qubes/lib/python/qubesdb.py
 873ba8018d5ec6bc39d5468094b65c59c05d353716711e779ab7a2eff0e32cf2 444 /opt/qubes/lib/python/qubesagent/firewall.py
-6010df77ffa2ed8da83fe5e14406eb975649128a2616b58fe2dee17b57482ca6 555 /opt/qubes/bin/qubes-updates-proxy
+60f024b65884a0a677844d5269a93ea8b24f827952eb3e857e7ed6e5d5f5887e 555 /opt/qubes/bin/qubes-updates-proxy
 5f31ef4b670752d8546883408cb78879059d61e1873200f425915c5d2164ac88 555 /etc/qubes-rpc/qubes.UpdatesProxy
 a7c87604a3f99e9b18cedfb4c7aa96f6b69d32f97e76f72b231ef2714833d57a 444 /etc/qubes/rpc-config/qubes.UpdatesProxy
 f52b39b243454d0e6713496072d3623cf38c5a92f100ac1ed1a8e1cdea585b68 555 /opt/qubes/bin/qubes-sync-time

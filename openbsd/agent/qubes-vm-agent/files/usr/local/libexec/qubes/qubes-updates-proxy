@@ -14,6 +14,7 @@ Plain HTTP: absolute-URI GET/HEAD/POST/... forwarded as HTTP/1.0 with Connection
 CONNECT host:443|873: a byte tunnel. Logs one line per request to stderr (the starter sends it to a log file).
 Usage: qubes-updates-proxy [--port 8082] [--listen 127.0.0.1]
 """
+import array
 import asyncio
 import ipaddress
 import os
@@ -212,17 +213,58 @@ async def handle(cr, cw):
         slots.release()
 
 
+def recv_fd(channel):
+    """Receive one socket fd with CMSG_SPACE (64-bit BSD drops fds if given CMSG_LEN)."""
+    fds = array.array('i')
+    cmsg_flags = getattr(socket, 'MSG_CMSG_CLOEXEC', 0)
+    data, ancdata, flags, _ = channel.recvmsg(1, socket.CMSG_SPACE(fds.itemsize), cmsg_flags)
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+            fds.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+    if not data and not fds:
+        return None
+    if not data or (flags & getattr(socket, 'MSG_CTRUNC', 0)) or len(fds) != 1:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise OSError('descriptor handoff failed (fds={} flags={:#x})'.format(len(fds), flags))
+    fd = fds[0]
+    if not cmsg_flags:
+        try:
+            os.set_inheritable(fd, False)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    return fd
+
+
 async def serve(channel):
     # Only the root acceptor holds the listening socket. The unprivileged
     # worker receives connected sockets, never a copy of the listener.
     active = set()
     while True:
-        data, fds, _, _ = await asyncio.to_thread(socket.recv_fds, channel, 1, 1)
-        if not data:
+        fd = await asyncio.to_thread(recv_fd, channel)
+        if fd is None:
             return
-        client = socket.socket(fileno=fds[0])
-        client.setblocking(False)
-        reader, writer = await asyncio.open_connection(sock=client, limit=65536)
+        client = None
+        try:
+            client = socket.socket(fileno=fd)
+            client.setblocking(False)
+            reader, writer = await asyncio.open_connection(sock=client, limit=65536)
+        except Exception:
+            if client is not None:
+                client.close()
+            else:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
         task = asyncio.create_task(handle(reader, writer))
         active.add(task)
         task.add_done_callback(active.discard)
