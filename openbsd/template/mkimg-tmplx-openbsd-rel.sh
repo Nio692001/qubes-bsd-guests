@@ -14,7 +14,7 @@ B=${BASE:?set BASE}; BSUM=${BSUM:?set BSUM}
 TAG=${TAG:-img-tmplx-obsd-rel1}; W=${WORK:?set WORK}; I=$W/${IMGNAME:-obsd-img-tmplx-rel1}.raw; M=$W/mnt; IN=${XSETS:?set XSETS}; V=vnd3
 REPO=${REPO:?set REPO}
 ESP=$W/esp
-VND_ATTACHED=0 MNT_ATTACHED=0 ESP_MOUNTED=0
+VND_ATTACHED=0 MNT_ATTACHED=0 ESP_MOUNTED=0 TEMP_REPO_KEY=
 mkdir -p "$W/log" "$M" || exit 1
 exec > "$W/log/mk$TAG.log" 2>&1
 set -x
@@ -39,6 +39,7 @@ fail() {
 	echo "MKIMG-TMPLX: FAIL $1"
 	if [ "$ESP_MOUNTED" = 1 ]; then umount "$ESP" && ESP_MOUNTED=0; fi
 	if [ "$MNT_ATTACHED" = 1 ]; then
+		[ -z "${TEMP_REPO_KEY:-}" ] || rm -f "$TEMP_REPO_KEY"
 		[ -z "${zero:-}" ] || rm -f "$zero"
 		stop_readvertise
 	fi
@@ -57,6 +58,15 @@ echo "start $(date)"
 vnconfig -l | grep -q "^$V: not in use" || fail "$V-busy"
 [ "$(sha256 -q $B)" = "$BSUM" ] || fail pin-base
 (cd $IN && signify -C -p /etc/signify/openbsd-80-base.pub -x $IN/SHA256.sig xbase80.tgz xfont80.tgz xserv80.tgz xshare80.tgz) || fail signify-x
+validate_repo_key() {
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	name=${1##*/}
+	case "$name" in
+	*[!A-Za-z0-9._-]*|openbsd-*) return 1 ;;
+	*-pkg.pub) [ "$name" != "-pkg.pub" ] || return 1 ;;
+	*) return 1 ;;
+	esac
+}
 select_package() {
 	# Release versions are dotted decimal. Reject ambiguous suffixes.
 	perl -e '
@@ -74,6 +84,8 @@ G=$(select_package qubes-vm-gui-agent) || fail gui-package
 [ -n "$A" ] && [ -n "$G" ] && [ -f $REPO/SHA256 ] || fail "no-catalogue-$REPO"
 (cd "$REPO" && sha256 -C SHA256 *.tgz) || fail catalogue-sums
 if [ -n "${REPO_KEY:-}" ]; then
+	case "$REPO_KEY" in /*) ;; *) REPO_KEY=$PWD/$REPO_KEY ;; esac
+	validate_repo_key "$REPO_KEY" || fail repo-key
 	(cd "$REPO" && signify -C -p "$REPO_KEY" -x SHA256.sig *.tgz) || fail catalogue-signature
 else
 	[ -n "${REPO_SHA256:-}" ] && [ "$(sha256 -q "$REPO/SHA256")" = "$REPO_SHA256" ] || fail catalogue-pin
@@ -135,6 +147,11 @@ mkdir -p "$M/tmp/qrepo" "$M/tmp/qadopt" || fail repo-dir
 cp "$REPO"/*.tgz "$REPO"/SHA256* "$M/tmp/qrepo/" || fail repo-copy
 if [ -n "${REPO_KEY:-}" ]; then
 	(cd "$M/tmp/qrepo" && signify -C -p "$REPO_KEY" -x SHA256.sig *.tgz) || fail staged-signature
+	[ -d "$M/etc/signify" ] && [ ! -L "$M/etc/signify" ] || fail signify-dir
+	rk_dest=$M/etc/signify/${REPO_KEY##*/}
+	[ ! -L "$rk_dest" ] && [ ! -d "$rk_dest" ] || fail repo-key-dest
+	rm -f "$rk_dest" && install -m 0444 "$REPO_KEY" "$rk_dest" || fail repo-key-install
+	TEMP_REPO_KEY=$rk_dest
 else
 	[ "$(sha256 -q "$M/tmp/qrepo/SHA256")" = "$REPO_SHA256" ] &&
 	    (cd "$M/tmp/qrepo" && sha256 -C SHA256 *.tgz) || fail staged-digest
@@ -143,6 +160,10 @@ tar xzf "$M/tmp/qrepo/${A##*/}" -C "$M/tmp/qadopt" sbin/qubes-adopt || fail adop
 chroot "$M" /usr/bin/env PKG_PATH=file:///tmp/qrepo/ /bin/ksh /tmp/qadopt/sbin/qubes-adopt "/tmp/qrepo/${A##*/}" || fail adopt-agent
 chroot "$M" /usr/bin/env PKG_PATH=file:///tmp/qrepo/ /bin/ksh /usr/local/sbin/qubes-adopt "/tmp/qrepo/${G##*/}" || fail adopt-gui
 rm -rf $M/tmp/qrepo $M/tmp/qadopt
+if [ -n "${TEMP_REPO_KEY:-}" ]; then
+	rm -f "$TEMP_REPO_KEY" && [ ! -e "$TEMP_REPO_KEY" ] && [ ! -L "$TEMP_REPO_KEY" ] || fail signing-key-cleanup
+	TEMP_REPO_KEY=
+fi
 chroot $M /usr/sbin/pkg_info -q | grep -q "^${G##*/}" || chroot $M /usr/sbin/pkg_info -q | grep -q "^$(basename ${G%.tgz})" || fail gui-not-registered
 echo $TAG > $M/etc/qubes-tmplx-tag
 # release 2 (tester drop 2): the kernel the package installed (KSHA, the sha256 of the release bsd.xen)
