@@ -222,12 +222,24 @@ clean_instance() {
 	for dir in etc etc/ssh var var/db var/db/entropy boot usr usr/home rw rw/home home.tmpl root; do
 		[ ! -L "$M/$dir" ] || return 1
 	done
-	for file in "$M"/etc/ssh/ssh_host_* "$M/etc/hostid" "$M/etc/soii.key" "$M/etc/random.seed" \
-	    "$M/var/db/host.random" "$M/var/db/random.seed" "$M/boot/entropy" "$M/entropy" "$M"/var/db/entropy/*; do
+	if [ -d "$M/etc/ssh" ]; then
+		for file in "$M"/etc/ssh/ssh_host_*; do
+			rm -f "$file" && [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
+		done
+	fi
+	for file in "$M/etc/hostid" "$M/etc/soii.key" "$M/etc/random.seed" \
+	    "$M/var/db/host.random" "$M/var/db/random.seed" "$M/entropy"; do
 		rm -f "$file" && [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
 	done
-	if [ ! -d "$M/var/db/entropy" ]; then
-		rm -f "$M/var/db/entropy" && [ ! -e "$M/var/db/entropy" ] || return 1
+	if [ -d "$M/boot" ]; then
+		rm -f "$M/boot/entropy" && [ ! -e "$M/boot/entropy" ] && [ ! -L "$M/boot/entropy" ] || return 1
+	fi
+	if [ -d "$M/var/db/entropy" ]; then
+		for file in "$M"/var/db/entropy/*; do
+			rm -f "$file" && [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
+		done
+	else
+		rm -f "$M/var/db/entropy" && [ ! -e "$M/var/db/entropy" ] && [ ! -L "$M/var/db/entropy" ] || return 1
 	fi
 	for parent in "$M" "$M/home" "$M/home.tmpl" "$M/usr/home" "$M/rw/home"; do
 		[ ! -L "$parent" ] || continue
