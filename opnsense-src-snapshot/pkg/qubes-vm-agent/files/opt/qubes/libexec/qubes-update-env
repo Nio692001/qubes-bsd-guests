@@ -10,12 +10,13 @@ QUBES_UPDATES_PROXY=
 _qubes_proxy_root_only() {
 	local _qpo
 	_qpo=$(sockstat -46 -l -P tcp -p 8082 2>/dev/null) || return 1
-	printf '%s\n' "$_qpo" | awk 'NR > 1 {
-		if ($6 == "127.0.0.1:8082") { if ($1 == "root") v4++; else bad++ }
-		else if ($6 == "::1:8082" || $6 == "[::1]:8082") { if ($1 != "root") bad++ }
+	printf '%s\n' "$_qpo" | awk 'NF >= 3 {
+		if ($(NF-1) == "127.0.0.1:8082") { if ($1 == "root") v4++; else bad++ }
+		else if ($(NF-1) == "::1:8082" || $(NF-1) == "[::1]:8082" || $(NF-1) == "*:8082") { if ($1 != "root") bad++ }
 	} END { exit !(v4 > 0 && bad == 0) }'
 }
-_qpw=${QUBES_UPDATES_PROXY_WAIT:-10}
+_qpw=10
+[ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && _qpw=${QUBES_UPDATES_PROXY_WAIT:-10}
 case "$_qpw" in ''|*[!0-9]*|????*) _qpw=10 ;; esac
 if [ "$_qpw" -gt 300 ]; then _qpw=300; fi
 _qpi=0
@@ -86,3 +87,30 @@ pkg info -e FreeBSD-runtime 2>/dev/null && qubes_pkgbase=1
 # They are updated ONLY from the 'qubes' repository (if configured): the general pass runs
 # with them locked (pkg lock), so no other repository can replace them; then a pass of their own, pkg upgrade -r qubes.
 qubes_ours() { pkg query '%n' 2>/dev/null | grep -E '^qubes-vm-' ; }
+
+# Only the update runner and checker call these while holding qubes-update.lock.
+qubes_unlock() {
+	[ -f "$journal" ] || return 0
+	while IFS= read -r package; do
+		case $package in qubes-vm-*) ;; *) return 1 ;; esac
+		status=$(pkg query '%k' "$package") || return 1
+		[ "$status" = 0 ] || pkg unlock -y "$package" >/dev/null 2>&1 || return 1
+	done < "$journal"
+	rm -f "$journal"
+}
+qubes_recover_locks() {
+	rcfile=
+	journal=/var/db/qubes/update-locked
+	mkdir -p /var/db/qubes || return 1
+	qubes_unlock || return 1
+	trap 'code=$?; [ -z "${rcfile:-}" ] || rm -f "$rcfile"; qubes_unlock || code=1; exit "$code"' EXIT
+	trap 'exit 1' HUP INT TERM
+}
+qubes_lock_ours() {
+	for package in "$@"; do
+		status=$(pkg query '%k' "$package") || return 1
+		case $status in 1) continue ;; 0) ;; *) return 1 ;; esac
+		printf '%s\n' "$package" >> "$journal" || return 1
+		pkg lock -y "$package" >/dev/null 2>&1 || return 1
+	done
+}

@@ -102,3 +102,14 @@ bl_qvhci_sysdir() {
 
 bl_lab_repo_files() { echo /usr/local/etc/pkg/keys/qubes-extra-repo.pub /usr/local/etc/pkg/repos/qubes.conf; }
 bl_lab_repo_on() { [ "${LAB_REPO:-0}" != 0 ] && [ "${INCLUDE_LAB_REPO:-1}" != 0 ]; }
+
+# Check regular payload files only. Never print the matching contents.
+bl_release_guard() (
+	find "$1" -type f -exec sh -c '
+		for file do
+			case "$file" in *.sec) exit 1 ;; esac
+			grep -aE "/build/|-----BEGIN [A-Z ]*PRIVATE KEY-----|signify secret key" "$file" >/dev/null
+			[ "$?" = 1 ] || exit 1
+		done
+	' sh {} +
+)

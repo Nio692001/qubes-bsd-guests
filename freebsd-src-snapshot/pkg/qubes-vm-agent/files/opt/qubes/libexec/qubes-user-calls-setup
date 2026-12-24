@@ -9,8 +9,7 @@
 #   off); doas is installed. Then the reference REF becomes the WHOLE doas.conf, root:wheel 0600: written to a temp file
 #   in the same directory, checked with doas -C, then moved over; never appended or merged.
 #   Otherwise OFF: removes the doas.conf only if it is ours; a foreign doas.conf is reported and left alone.
-# "Ours": byte-identical to REF, or to a reference an earlier package shipped (KNOWN), or its first line is our marker (an older reference generation:
-#   matching MARK below). Anything else is foreign: never merged, overwritten or removed.
+# Managed copies must match a known SHA-256 digest or the shipped reference.
 # Last line: "qubes-user-calls: on|off|left (reason)". Exit 0, or 1 when the switch could not be applied.
 set -u
 PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin; export PATH
@@ -18,11 +17,17 @@ QDB=/opt/qubes/bin/qubesdb-read
 DOAS=/usr/local/bin/doas
 DC=/usr/local/etc/doas.conf
 REF=/usr/local/share/qubes/doas.conf.qubes
-MARK='# Qubes model A (bd-23,'
+DOAS_DEFAULT=0  # Existing OS policy, pending owner confirmation.
 # SHA-256 of earlier shipped doas.conf.qubes references (v1/v2 694240d0; current v3 b6439518 = REF). Identical copies are ours too
 KNOWN="694240d0ae92890bef019f582a3719d5ba656f1f8ae0b61058837aa21166ed1a"
 say() { echo "qubes-user-calls: $*"; logger -t qubes-user-calls "$*" 2>/dev/null; }
-ours() { [ -f "$1" ] && { cmp -s "$1" "$REF" || case " $KNOWN " in *" $(sha256 -q "$1" 2>/dev/null) "*) true ;; *) false ;; esac || [ "$(head -1 "$1" 2>/dev/null | cut -c1-${#MARK})" = "$MARK" ]; }; }
+ours() {
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	sum=$(sha256 -q "$1") || return 1
+	[ -n "$sum" ] || return 1
+	case " $KNOWN " in *" $sum "*) return 0 ;; esac
+	[ "$sum" = "$(sha256 -q "$REF")" ]
+}
 
 off() {   # take our copy away, leave anything else
 	if [ -e "$DC" ] || [ -L "$DC" ]; then
@@ -45,8 +50,9 @@ t0=$(/usr/bin/timeout 3 "$QDB" /qubes-vm-type 2>/dev/null)
 case $t0 in AppVM|DispVM) ;; *) off "vm type ${t0:-unknown} (only AppVM/DispVM)";; esac
 g=$(/usr/bin/timeout 3 "$QDB" /qubes-gui-enabled 2>/dev/null)
 [ "$g" = True ] || off "gui not on (/qubes-gui-enabled ${g:-unreadable})"
-v=$(/usr/bin/timeout 3 "$QDB" /qubes-service/qubes-user-doas 2>/dev/null)
-[ "$v" = 1 ] || off "service qubes-user-doas not on"
+v=$(/usr/bin/timeout 3 "$QDB" /qubes-service/qubes-user-doas 2>/dev/null); r=$?
+case $r in 0) ;; 2) v=$DOAS_DEFAULT ;; *) off "service unreadable (exit $r)" ;; esac
+[ "$v" = 1 ] || off "service qubes-user-doas off"
 [ -x "$DOAS" ] || off "service on but $DOAS is not installed"
 if [ -L "$DC" ] || { [ -e "$DC" ] && ! ours "$DC"; }; then
 	say "left (service on, but $DC exists and is not ours: not merged)"; exit 1

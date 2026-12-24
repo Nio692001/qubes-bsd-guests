@@ -5,16 +5,17 @@
 # UP and carries qubesdb's /qubes-ip (qubes-setup-network sets both).
 P=/opt/qubes/bin
 q() { timeout 3 $P/qubesdb-read "$@" 2>/dev/null; }
-mac=$(q /qubes-mac) || exit 0
-ip=$(q /qubes-ip) || exit 0
+mac=$(q /qubes-mac) || exit 3
+ip=$(q /qubes-ip) || exit 3
+[ -n "$mac" ] && [ -n "$ip" ] || exit 3
 iface=
 for i in $(ifconfig -l); do
-	ifconfig "$i" ether 2>/dev/null | grep -qi "ether $mac" && { iface=$i; break; }
+	ifconfig "$i" ether 2>/dev/null | grep -Fqi "ether $mac" && { iface=$i; break; }
 done
-[ -n "$iface" ] || exit 0
+[ -n "$iface" ] || exit 3
 n=0
 while [ $n -le 10 ]; do
-	if ifconfig "$iface" | grep -q '<UP' && ifconfig "$iface" inet | grep -q "inet $ip "; then
+	if ifconfig "$iface" | grep -q '<UP' && ifconfig "$iface" inet | grep -Fq "inet $ip " && route -n get default >/dev/null 2>&1; then
 		echo "$iface: UP $ip"
 		exit 0
 	fi

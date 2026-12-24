@@ -39,19 +39,50 @@ S=/usr/local/sbin; X=/usr/local/libexec/qubes
 L=/var/log/qubes
 R=/var/run/qubes
 qa=; seen=; ta=0; nt=0; na=0; nq=0
-mkdir -p $R $L; chown root:wheel $R; chmod 0755 $R; rm -f $R/qrexec-server.*.sock
+mkdir -p "$R" "$L" && chown root:wheel "$R" && chmod 0755 "$R" || exit 1
+# Keep the advisory lock on fd 9 only in this supervisor.
+exec 9>"$R/qubes-supervise.lock" || exit 1
+perl -MFcntl=:flock -e 'open my $fh, ">&=9" or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || exit 1
+pidfile=$R/qrexec-agent.pid
+publish() {
+	[ ! -L "$pidfile" ] && [ ! -d "$pidfile" ] || return 1
+	tmp=$(mktemp "$pidfile.XXXXXXXX") || return 1
+	echo "$qa" > "$tmp" && mv -f "$tmp" "$pidfile" || { rm -f "$tmp"; return 1; }
+}
+[ ! -L "$pidfile" ] || exit 1
+child= dbchild=
 while :; do
+	if [ -n "$dbchild" ]; then
+		case $(ps -o state= -p "$dbchild" 2>/dev/null) in
+		""|*Z*) wait "$dbchild" 2>/dev/null; dbchild= ;;
+		esac
+	fi
 	if pgrep -U 0 -xq qubesdb-daemon; then
 		nq=0
 	else
 		nq=$((nq + 1))
 		if [ $nq -le 3 ] || [ $((nq % 12)) -eq 0 ]; then
 			echo "$(date): starting qubesdb-daemon (try $nq)"
-			$S/qubesdb-daemon 0 >> $L/qubesdb.log 2>&1 < /dev/null &
+			$S/qubesdb-daemon 0 >> $L/qubesdb.log 2>&1 < /dev/null 9>&- &
+			dbchild=$!
 			sleep 2
 		fi
 	fi
-	if [ -z "$qa" ] || ! kill -0 "$qa" 2>/dev/null; then
+	live=$(pgrep -U 0 -x qrexec-agent 2>/dev/null); rc=$?
+	[ "$rc" -le 1 ] || exit 1
+	if [ -n "$child" ] && ps -o state= -p "$child" 2>/dev/null | grep -q Z; then
+		wait "$child" 2>/dev/null
+		live=$(printf '%s\n' "$live" | grep -vx "$child")
+		child=
+	fi
+	if [ -n "$child" ] && ! printf '%s\n' "$live" | grep -qx "$child"; then
+		wait "$child" 2>/dev/null
+		child=
+	fi
+	if [ -n "$live" ]; then
+		first=$(printf '%s\n' "$live" | head -1)
+		if [ "$qa" != "$first" ]; then qa=$first; publish || exit 1; fi
+	else
 		now=$(date +%s)
 		if [ -n "$qa" ] && [ "$seen" != "$qa" ]; then
 			# once per exit: count it as quick if it ran under 60 s; after 3 quick exits in a row, wait 60 s
@@ -61,9 +92,10 @@ while :; do
 			echo "$(date): qrexec-agent $qa gone (quick exits in a row: $na), next start in $((nt - now)) s"
 		fi
 		if [ $now -ge $nt ]; then
-			$X/qrexec-agent --no-fork-server >> $L/qrexec-agent.log 2>&1 < /dev/null &
-			qa=$!; ta=$now
-			echo $qa > $R/qrexec-agent.pid
+			rm -f "$R"/qrexec-server.*.sock || exit 1
+			$X/qrexec-agent --no-fork-server >> $L/qrexec-agent.log 2>&1 < /dev/null 9>&- &
+			qa=$!; child=$qa; ta=$now
+			publish || exit 1
 		fi
 	fi
 	sleep 5

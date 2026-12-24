@@ -8,7 +8,11 @@ QUBES_UPDATES_PROXY=
 # ownership every time, so an early GUI update click doesn't fall back to a direct (refused) connection.
 _qubes_proxy_root_only() {
 	_f=$(fstat 2>/dev/null) || { unset _f; return 1; }
-	printf '%s\n' "$_f" | awk '$5 == "internet" && $6 == "stream" && $7 == "tcp" && $NF == "127.0.0.1:8082" && $(NF-1) != "-->" {n++; if ($1 != "root") u++} END {exit !(n > 0 && u == 0)}'
+	printf '%s\n' "$_f" | awk '
+	    NF >= 8 && $(NF-1) != "-->" && /[[:space:]]internet6?[[:space:]]+stream[[:space:]]+tcp[[:space:]]/ {
+	        if ($NF == "127.0.0.1:8082" && $1 == "root") v4++
+	        if ($NF ~ /^(127\.0\.0\.1|::1|\[::1\]|\*):8082$/ && $1 != "root") bad++
+	    } END {exit !(v4 && !bad)}'
 	_rc=$?; unset _f; return $_rc
 }
 _qpe=0

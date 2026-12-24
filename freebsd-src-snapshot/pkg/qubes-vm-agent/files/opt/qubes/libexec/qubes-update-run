@@ -21,9 +21,15 @@
 # 0.1.4.9 : one lock for the update run and the update check (both lock and unlock our packages around
 # their general pass, so a check during a run could unlock what the run locked): taken here with lockf(1) on
 # /var/run/qubes/qubes-update.lock; a nested call (the run's own upgrades-status-notify) already holds it
-if [ -z "${QUBES_UPDATE_LOCK:-}" ]; then
+held_lock=no
+if [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && [ "${QUBES_UPDATE_LOCK:-}" = 1 ]; then
+	held_lock=yes
+elif [ "${QUBES_UPDATE_LOCK:-}" = "$$" ]; then
+	held_lock=yes
+fi
+if [ "$held_lock" = no ]; then
 	mkdir -p /var/run/qubes
-	QUBES_UPDATE_LOCK=1 lockf -k -t 900 /var/run/qubes/qubes-update.lock "$0" "$@"; r=$?
+	lockf -k -t 900 /var/run/qubes/qubes-update.lock /bin/sh -c 'export QUBES_UPDATE_LOCK=$$; exec "$@"' sh "$0" "$@"; r=$?
 	[ $r = 75 ] && { echo "qubes-update-run: another update run or check holds /var/run/qubes/qubes-update.lock (waited 900 s)" >&2; exit 24; }
 	exit $r
 fi
@@ -32,7 +38,7 @@ LOGDIR=/var/log/qubes/qubes-update; LOG=$LOGDIR/update-agent.log
 refresh=1; force=0; cleanup=1; obsolete=1; show=0; quiet=0
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--log) shift ;;
+	--log) [ "$#" -ge 2 ] || exit 64; shift ;;
 	--log=*) ;;
 	--no-refresh) refresh=0 ;;
 	--force-upgrade|-f) force=1 ;;
@@ -47,6 +53,8 @@ while [ $# -gt 0 ]; do
 done
 mkdir -p $LOGDIR && : > $LOG
 log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >> $LOG; [ $quiet = 1 ] || echo "$*"; }
+. $P/libexec/qubes-update-env
+qubes_recover_locks || exit 24
 # Hold (2026-12-12): dom0's updater (qubes-vm-update / Qubes Update, through vmupdate-python3 or
 # qubes.InstallUpdatesGUI) never updates a qube that is serving as a network qube, or one with a hold file: on
 # an OPNsense qube this would run opnsense-update -bp in the live firewall, and Qubes Update may restart it after,
@@ -74,15 +82,18 @@ fi
 # run CMD...: output to the log, and to stdout with --show-output
 run() {
 	log "run: $*"
-	if [ $show = 1 ] && [ $quiet = 0 ]; then
-		{ "$@" 2>&1; echo "rc=$?" > $LOGDIR/.rc; } | tee -a $LOG
+	rcfile=$(mktemp "$LOGDIR/.rc.XXXXXXXX") || return 1
+	if [ "$show" = 1 ] && [ "$quiet" = 0 ]; then
+		{ "$@" 2>&1; echo "$?" > "$rcfile"; } | tee -a "$LOG" || { rm -f "$rcfile"; rcfile=; return 1; }
 	else
-		{ "$@" >> $LOG 2>&1; echo "rc=$?" > $LOGDIR/.rc; }
+		{ "$@" >> "$LOG" 2>&1; echo "$?" > "$rcfile"; }
 	fi
-	r=$(sed 's/rc=//' $LOGDIR/.rc); rm -f $LOGDIR/.rc
-	return $r
+	r=$(cat "$rcfile") || r=1
+	rm -f "$rcfile"; rcfile=
+	case $r in ''|*[!0-9]*|????*) return 1 ;; esac
+	[ "$r" -le 255 ] || return 1
+	return "$r"
 }
-. $P/libexec/qubes-update-env
 export ASSUME_ALWAYS_YES=yes PAGER=cat
 # Upgrades through the updates proxy may stall on slow links; pkg reads
 # FETCH_TIMEOUT (default 30 s; with libcurl, OPNsense's pkg 2.3.1, a transfer that stalls that long is dropped) and FETCH_RETRY
@@ -134,11 +145,8 @@ ov() { pkg query '%n-%v' 2>/dev/null | grep '^qubes-vm-' | sort | sha256; }
 ovb=$(ov)
 # 0.1.4.5: our packages (qubes-vm-*) come only from the 'qubes' repository: locked during the general pass (only the
 # ones not already locked by the owner, and unlocked again however the pass ends), then upgraded with -r qubes.
-ours=$(qubes_ours); locked=
-for p in $ours; do [ "$(pkg query '%k' $p 2>/dev/null)" = 0 ] && pkg lock -y $p >/dev/null 2>&1 && locked="$locked $p"; done
-unlock() { for p in $locked; do pkg unlock -y $p >/dev/null 2>&1; done; locked=; }
-trap unlock EXIT
-[ -n "$locked" ] && log "locked for the general pass:$locked"
+ours=$(qubes_ours)
+qubes_lock_ours $ours || exit 1
 if [ $remote_failed = 1 ]; then
 	log "general pass skipped (the other repositories did not refresh)"
 else
@@ -172,7 +180,7 @@ opnsense)
 	upgrade_once_more pkg-upgrade pkg upgrade -y || { log "upgrade failed"; exit 24; } ;;
 esac
 fi
-unlock
+qubes_unlock || exit 24
 # the pass for ours: every qubes-vm-* must be in the 'qubes' repository; a miss or a failure for any of them is
 # exit 24. With the repository off (no local or extra repository configured) there is no source for them: not updated.
 if [ -n "$ours" ] && qubes_repo_on; then

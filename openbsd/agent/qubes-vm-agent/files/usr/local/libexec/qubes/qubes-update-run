@@ -15,7 +15,7 @@ LOGDIR=/var/log/qubes/qubes-update; LOG=$LOGDIR/update-agent.log
 force=0; obsolete=1; show=0; quiet=0
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--log) shift ;;
+	--log) [ "$#" -ge 2 ] || exit 64; shift ;;
 	--log=*|--no-refresh|--no-cleanup|--no-progress|--just-print-progress) ;;
 	--force-upgrade|-f) force=1 ;;
 	--leave-obsolete) obsolete=0 ;;
@@ -25,17 +25,52 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
-mkdir -p $LOGDIR && : > $LOG
+mkdir -p /var/run/qubes "$LOGDIR" || exit 24
+exec 9>/var/run/qubes/qubes-update.lock || exit 24
+perl -MFcntl=:flock -e 'open my $fh, ">&=9" or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || exit 24
+: > "$LOG" || exit 24
+pa= rcfile=
+unadopt() {
+	[ -z "$pa" ] || "$P/qubes-preadopt" restore "$pa" >> "$LOG" 2>&1 || return 1
+	pa=
+	for pending in /var/backups/qubes-adopt/*/PENDING; do
+		[ -f "$pending" ] || continue
+		"$P/qubes-preadopt" restore "${pending%/*}" >> "$LOG" 2>&1 && rm -f "$pending" || return 1
+	done
+}
+finish() {
+	code=$?
+	trap - EXIT
+	trap '' HUP INT TERM
+	[ -z "$rcfile" ] || rm -f "$rcfile"
+	case $code in
+	0|100) [ -z "$pa" ] || rm -f "$pa/PENDING" || code=24 ;;
+	*) unadopt || code=24 ;;
+	esac
+	exit "$code"
+}
+trap finish EXIT
+trap 'exit 24' HUP INT TERM
+unadopt || exit 24
+[ ! -e /etc/qubes/update-hold ] || exit 100
+if [ ! -e /etc/qubes/allow-netvm-update ]; then
+	timeout 3 /usr/local/bin/qubesdb-read /qubes-netvm-gateway >/dev/null 2>&1
+	[ "$?" = 2 ] || { echo "update held: network role active or unknown" >> "$LOG"; exit 100; }
+fi
 log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >> $LOG; [ $quiet = 1 ] || echo "$*"; }
 run() {
 	log "run: $*"
-	if [ $show = 1 ] && [ $quiet = 0 ]; then
-		{ "$@" 2>&1; echo "$?" > $LOGDIR/.rc; } | tee -a $LOG
+	rcfile=$(mktemp "$LOGDIR/.rc.XXXXXXXX") || return 1
+	if [ "$show" = 1 ] && [ "$quiet" = 0 ]; then
+		{ "$@" 2>&1; echo "$?" > "$rcfile"; } | tee -a "$LOG" || { rm -f "$rcfile"; rcfile=; return 1; }
 	else
-		{ "$@" >> $LOG 2>&1; echo "$?" > $LOGDIR/.rc; }
+		{ "$@" >> "$LOG" 2>&1; echo "$?" > "$rcfile"; }
 	fi
-	r=$(cat $LOGDIR/.rc); rm -f $LOGDIR/.rc
-	return $r
+	r=$(cat "$rcfile") || r=1
+	rm -f "$rcfile"; rcfile=
+	case $r in ''|*[!0-9]*|????*) return 1 ;; esac
+	[ "$r" -le 255 ] || return 1
+	return "$r"
 }
 . $P/qubes-update-env
 log "qubes-update-run: OpenBSD $(uname -r), proxy ${QUBES_UPDATES_PROXY:-none}"
@@ -78,15 +113,14 @@ if [ -n "$QUBES_PKG_REPO" ]; then
 	# the repository pass fails. (Until 0.1.6.8: only an identical /usr/local/sbin/qubes-rw-setup.)
 	if ! pa=$($P/qubes-preadopt move 2>>$LOG); then log "pre-adopt failed (files put back)"; exit 24; fi
 	[ -n "$pa" ] && log "pre-adopt: moved to $pa: $(tr '\n' ' ' < $pa/MANIFEST)"
-	unadopt() { [ -n "$pa" ] && $P/qubes-preadopt restore $pa >> $LOG 2>&1 && log "pre-adopt: files put back from $pa"; }
 	n0=$(wc -l < $LOG)
 	# every qubes-vm-* must be in our repository: a miss for any of them is exit 24
 	rn=$(qubes_repo_names); miss=; for p in $(qubes_ours); do echo "$rn" | grep -qx "$p" || miss="$miss $p"; done
-	[ -z "$miss" ] || { log "not in our repository:$miss"; unadopt; exit 24; }
+	[ -z "$miss" ] || { log "not in our repository:$miss"; exit 24; }
 	if ! run env PKG_PATH=$QUBES_PKG_PATH pkg_add -u -I $(qubes_ours); then
 		# 0.1.6.4: our repository alone cannot answer for the dependencies (the mirror pass does)
 		if sed "1,${n0}d" $LOG | qubes_dep_miss_only; then log "our packages updated; their dependencies are the mirror pass's"
-		else log "pkg_add -u from our repository failed"; unadopt; exit 24; fi
+		else log "pkg_add -u from our repository failed"; exit 24; fi
 	fi
 	# pkg_add skips a candidate that fails its signature (unsigned, unknown key, mismatch) and still exits 0
 	if sed "1,${n0}d" $LOG | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt'; then

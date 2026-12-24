@@ -8,13 +8,31 @@
 # 0.1.4.9 : one lock for the update run and the update check (both lock and unlock our packages around
 # their general pass, so a check during a run could unlock what the run locked): taken here with lockf(1) on
 # /var/run/qubes/qubes-update.lock; a nested call (the run's own upgrades-status-notify) already holds it
-if [ -z "${QUBES_UPDATE_LOCK:-}" ]; then
+held_lock=no
+if [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && [ "${QUBES_UPDATE_LOCK:-}" = 1 ]; then
+	held_lock=yes
+elif [ "${QUBES_UPDATE_LOCK:-}" = "$$" ]; then
+	held_lock=yes
+elif [ "${1:-}" = skip-refresh ]; then
+	# The runner invokes upgrades-status-notify, which invokes this checker.
+	parent=$PPID
+	while [ "$parent" -gt 1 ] 2>/dev/null; do
+		if [ "$parent" = "${QUBES_UPDATE_LOCK:-}" ] &&
+		    pgrep -U 0 -f '/opt/qubes/libexec/qubes-update-run([[:space:]]|$)' | grep -qx "$parent"; then
+			held_lock=yes
+			break
+		fi
+		parent=$(ps -o ppid= -p "$parent" | tr -d ' ')
+	done
+fi
+if [ "$held_lock" = no ]; then
 	mkdir -p /var/run/qubes
-	QUBES_UPDATE_LOCK=1 lockf -k -t 120 /var/run/qubes/qubes-update.lock "$0" "$@"; r=$?
+	lockf -k -t 120 /var/run/qubes/qubes-update.lock /bin/sh -c 'export QUBES_UPDATE_LOCK=$$; exec "$@"' sh "$0" "$@"; r=$?
 	[ $r = 75 ] && { echo "upgrades-installed-check: another update run or check holds /var/run/qubes/qubes-update.lock (waited 120 s)" >&2; exit 75; }
 	exit $r
 fi
 . /opt/qubes/libexec/qubes-update-env
+qubes_recover_locks || exit 1
 if [ "${1:-}" != skip-refresh ]; then
 	u=$(pkg update 2>&1); urc=$?; echo "$u" >&2
 	[ $urc = 0 ] || exit $urc
@@ -23,10 +41,11 @@ if [ "${1:-}" != skip-refresh ]; then
 fi
 # 0.1.4.5: our packages (qubes-vm-*) count only from the 'qubes' repository: the general check runs with them
 # locked when possible (as qubes-update-run's pass), then a check of their own against -r qubes
-ours=$(qubes_ours); locked=
-for p in $ours; do [ "$(pkg query '%k' $p 2>/dev/null)" = 0 ] && pkg lock -y $p >/dev/null 2>&1 && locked="$locked $p"; done
+ours=$(qubes_ours)
+qubes_lock_ours $ours || exit 1
 out=$(LC_ALL=C pkg upgrade -n 2>&1); rc=$?
-for p in $locked; do pkg unlock -y $p >/dev/null 2>&1; done
+qubes_unlock || exit 1
+[ "$rc" = 0 ] || { echo "$out" >&2; exit "$rc"; }
 if [ -n "$ours" ] && pkg -vv 2>/dev/null | awk '/^[[:space:]]*"?qubes"?[[:space:]]*:[[:space:]]*\{/ { f = 1; next }
 		f && /^[[:space:]]*\}/ { exit } f && tolower($0) ~ /enabled/ { print; exit }' | grep -qiE 'yes|true'; then
 	oq=$(LC_ALL=C pkg upgrade -n -r qubes $ours 2>&1); orc=$?

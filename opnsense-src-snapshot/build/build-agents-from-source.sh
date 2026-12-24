@@ -78,8 +78,12 @@ fi
 if [ "$mode" = --fetch-only ]; then echo "AGENTS-FROM-SOURCE FETCH OK $W"; exit 0; fi
 
 A=${AGENTS_ROOT:-$W/agents-root}
-mkdir -p "$A"
-[ -z "$(ls -A "$A")" ] || die "AGENTS_ROOT must be empty"
+while [ "$A" != / ]; do
+	case "$A" in */|*/.) A=${A%/*} ;; *) break ;; esac
+done
+[ -n "$A" ] && [ ! -L "$A" ] && mkdir -p "$A" && [ -d "$A" ] || die "invalid AGENTS_ROOT"
+contents=$(ls -A "$A") || die "cannot list AGENTS_ROOT"
+[ -z "$contents" ] || die "AGENTS_ROOT must be empty"
 A=$(cd "$A" && pwd)
 P=$A/opt/qubes
 B=$W/prefix

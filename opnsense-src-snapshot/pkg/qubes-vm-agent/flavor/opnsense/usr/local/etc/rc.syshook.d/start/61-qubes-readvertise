@@ -2,5 +2,8 @@
 # OPNsense start hook (after 50-qubes has started the qrexec agent; 2026-12, 2026-12-12; 0.1.3.10): once per boot, in the
 # background, qubes-readvertise (qubes.PostInstall: the services and features this qube offers, committed to dom0),
 # so a missed run after an install or upgrade fixes itself.
-daemon -f /opt/qubes/libexec/qubes-readvertise 180
+mkdir -p /var/run/qubes || exit 1
+pidfile=/var/run/qubes/qubes-readvertise.pid
+pgrep -U 0 -F "$pidfile" >/dev/null 2>&1 && exit 0
+daemon -f -P "$pidfile" /opt/qubes/libexec/qubes-readvertise 180 || exit 1
 exit 0

@@ -5,19 +5,33 @@
 # With the service off, the copy this hook started is stopped. FreeBSD's qubes-netvm-setup does the same in a FreeBSD net qube.
 P=/opt/qubes; R=/var/run/qubes; PY=/usr/local/bin/python3; L=/var/log/qubes/updates-proxy-hook.log
 mkdir -p $R /var/log/qubes
+stop_root() {
+	pkill -U 0 "$@" 2>/dev/null || [ "$?" = 1 ] || return 1
+	count=0
+	while pgrep -U 0 "$@" >/dev/null 2>&1; do
+		[ "$count" -lt 10 ] || return 1
+		sleep 1; count=$((count+1))
+	done
+}
 q() { timeout 3 $P/bin/qubesdb-read "$@" 2>/dev/null; }
 echo "start $(date '+%F %T')" > $L
 if [ "$(q /qubes-service/qubes-updates-proxy)" = 1 ]; then
+	listeners=$(sockstat -46 -l -P tcp -p 8082 2>/dev/null) || exit 1
+	o=$(printf '%s\n' "$listeners" | awk 'NF >= 3 && $(NF-1) ~ /^(127\.0\.0\.1|::1|\[::1\]|\*):8082$/ {print $1}' | sort -u)
+	case "$o" in ''|root) ;; *) echo "untrusted listener on 8082" >> "$L"; exit 1 ;; esac
 	if [ ! -x $PY ] || [ ! -x $P/bin/qubes-updates-proxy ]; then
-		echo "qubes-updates-proxy wanted, but no $PY or $P/bin/qubes-updates-proxy" >> $L
-	elif pgrep -U 0 -f "^$PY $P/bin/qubes-updates-proxy([[:space:]]|$)" > /dev/null; then
+		echo "qubes-updates-proxy wanted, but no $PY or $P/bin/qubes-updates-proxy" >> $L; exit 1
+	elif pgrep -U 0 -F "$R/qubes-updates-proxy.pid" >/dev/null 2>&1 || pgrep -U 0 -f "^$PY $P/bin/qubes-updates-proxy([[:space:]]|$)" > /dev/null; then
 		echo "qubes-updates-proxy already running" >> $L
 	else
-		/usr/sbin/daemon -f -r -R 5 -P $R/qubes-updates-proxy.pid -o /var/log/qubes/qubes-updates-proxy.log $PY $P/bin/qubes-updates-proxy &&
+		/usr/sbin/daemon -f -r -R 5 -P $R/qubes-updates-proxy.pid -o /var/log/qubes/qubes-updates-proxy.log $PY $P/bin/qubes-updates-proxy || exit 1
 			echo "qubes-updates-proxy started on 127.0.0.1:8082" >> $L
 	fi
 else
 	echo "Qubes service qubes-updates-proxy off" >> $L
-	[ -f $R/qubes-updates-proxy.pid ] && pkill -U 0 -F $R/qubes-updates-proxy.pid && rm -f $R/qubes-updates-proxy.pid && echo "stopped our qubes-updates-proxy" >> $L
+	if [ -f "$R/qubes-updates-proxy.pid" ]; then
+		stop_root -F "$R/qubes-updates-proxy.pid" || exit 1
+		rm -f "$R/qubes-updates-proxy.pid"
+	fi
 fi
 exit 0

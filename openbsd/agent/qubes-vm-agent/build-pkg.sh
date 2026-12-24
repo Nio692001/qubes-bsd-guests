@@ -12,10 +12,15 @@ CG=${2:-/build/code/openbsd@a70d341/guest}; VP=${3:-/build/k5/in/vmexec.py}
 H=$(cd "$(dirname "$0")" && pwd); VER=$(cat $H/VERSION); NAME=qubes-vm-agent-$VER
 die() { echo "BUILD-PKG FAIL: $*"; exit 1; }
 [ "$(sha256 -q $VP)" = de491f0173b977ff63d612c5035e352de01c06e2a96b39336f71f39f0a5ee544 ] || die "vmexec.py pin"
-(cd $CG/svc && while read h f; do [ -f $f ] || continue; [ "$(sha256 -q $f)" = "$h" ] || exit 1; done < SHA256SUMS) || die "svc SHA256SUMS"
+(cd "$CG/svc" && [ -s SHA256SUMS ] && while read -r h f || [ -n "$h$f" ]; do [ -f "$f" ] || exit 1; [ "$(sha256 -q "$f")" = "$h" ] || exit 1; done < SHA256SUMS) || die "svc SHA256SUMS"
 S=$(mktemp -d /tmp/qva-stage.XXXXXX) || die mktemp; W=$(mktemp -d /tmp/qva-work.XXXXXX) || die mktemp
-trap 'rm -rf $S $W' EXIT
-mkdir -p $OUT || die outdir
+stageout=
+trap 'rm -rf "$S" "$W"; [ -z "$stageout" ] || rm -rf "$stageout"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -p "$OUT" || die outdir
+destination=$OUT
+stageout=$(mktemp -d "$OUT/.agent.XXXXXXXX") || die "output staging"
+OUT=$stageout
 (cd $H/files && tar cf - .) | (cd $S && tar xpf -) || die "copy files"
 mkdir -p $S/usr/local/sbin $S/usr/local/libexec/qubes $S/usr/local/bin $S/etc/qubes-rpc $S/etc/qubes/rpc-config
 AGENT_BIN_DIR=${AGENT_BIN_DIR:-}
@@ -45,6 +50,12 @@ for f in /usr/local/sbin/qubesdb-daemon /usr/local/sbin/qubes-sync-time \
 		esac
 		[ -f "$src" ] && [ ! -L "$src" ] && [ -x "$src" ] || die "invalid AGENT_BIN_DIR input $src"
 	fi
+	case "${f##*/}" in
+	qubes-sync-time|qubes.SetDateTime) ;; # checked against the overlay manifest below
+	*) manifest=${AGENT_SHA256:?set AGENT_SHA256 to a trusted agent binary digest list}
+	   want=$(awk -v file="${f##*/}" '$2==file {print $1}' "$manifest") || die "binary digest list"
+	   [ "${#want}" = 64 ] && [ "$(sha256 -q "$src")" = "$want" ] || die "agent digest $src" ;;
+	esac
 	install -m 755 "$src" "$S$f" || die "agent $src"
 done
 for t in read write rm multiread list watch; do ln -sf qubesdb-cmd $S/usr/local/bin/qubesdb-$t; done
@@ -57,7 +68,7 @@ cc -O2 -Wall -Wextra -pthread -I$H/src/usb -o $S/usr/local/libexec/qubes/qvhci-i
 strip $S/usr/local/libexec/qubes/qvhci-import
 mkdir -p $S/etc/qubes/vmshell.d && chmod 755 $S/etc/qubes/vmshell.d
 chmod 555 $S/usr/local/sbin/qubes-rw-setup || die "qubes-rw-setup mode"
-[ "$(sha256 -q $S/usr/local/sbin/qubes-rw-setup)" = 6322b907686b4a3cbbd302915de8137e3e4a5c565d68fadf9acf484d79ec7b4a ] || die "qubes-rw-setup is not 6322b907"   # 0.1.6.15 pin: networking net/obsd-pvh-next 17b35f9 guest/rw/qubes-rw-setup = v3 d41bb6fa + 5 lines (template root-trim flag, /rw fstrim)
+[ "$(sha256 -q "$S/usr/local/sbin/qubes-rw-setup")" = e84a81ffd21427a8a15a0ec0e759ceb23eac72870abd28c09cc2c14699b5d405 ] || die "qubes-rw-setup digest"
 chmod 755 $S/usr/local/libexec/qubes/qubes-preadopt $S/usr/local/sbin/qubes-supervise || die "qubes-preadopt/supervise mode"
 chmod 555 $S/usr/local/libexec/qubes/qubes-user-calls-setup || die "qubes-user-calls-setup mode"   # 0.1.6.13
 # 0.1.6.15: the networking thread's OpenBSD files (net/obsd-pvh-next 7ad20c7), each acting only in its role:
@@ -75,7 +86,7 @@ chmod 555 $S/usr/local/sbin/qubes-fstrim $S/usr/local/sbin/qubes-ipv6-privacy $S
     $S/usr/local/libexec/qubes/qubes-updates-proxy $S/etc/qubes-rpc/qubes.UpdatesProxy || die "networking modes"
 chmod 444 $S/etc/qubes/rpc-config/qubes.UpdatesProxy || die "UpdatesProxy rpc-config mode"
 # 0.1.6.15b (networking 2026-12-14): the firewall agent itself, so the packaged path is the one the bench firewall rows
-# passed with: upstream qubes-core-agent-linux release4.3 e1cf5585 qubesagent/firewall.py unmodified (1c7f00bc, as the
+# passed with: upstream qubes-core-agent-linux release4.3 e1cf5585 qubesagent/firewall.py unmodified (873ba801, as the
 # FreeBSD package ships it), an empty qubesagent/__init__.py, and the qubesdb stand-in (17b35f9 guest/qubesdb.py with
 # /root/qa/bin -> /usr/local/bin, as the image builder does). qubes-xnb-net starts qubes-firewall-pf in the net-qube role
 # only, and stays on its v2 rules if these are missing. All four pinned (networking, 2026-12-14); the .py files 644
@@ -91,51 +102,51 @@ chmod 444 $S/etc/qubes/rpc-config/qubes.UpdatesProxy || die "UpdatesProxy rpc-co
 # 0.1.6.16 (networking net/obsd-pvh-next c965b36): qubes-setup-network v8.1 (31ae8b77 there; here with /usr/local/bin: 93ddb3de)
 # 0.1.6.17 (networking net/obsd-pvh-next b7d5a01): v9 (3437bbc8 there: ra6_pf leaves a net qube's pf to qubes-xnb-net; an
 # uplink re-attach no longer replaces its ruleset); here with /usr/local/bin and published comments: 847cfcd2
-[ "$(sha256 -q $S/usr/local/sbin/qubes-setup-network)" = 61658b187ca49a628965296bf321fc443cce72923da1b953e742d802fc3759d9 ] || die "qubes-setup-network is not v9 61658b18"
-[ "$(sha256 -q $H/src/net/qubes-gw-arp.c)" = abb78c94de882de513898312d83d384f92b385140d240e7a232d7be7037bfd9e ] || die "qubes-gw-arp.c is not abb78c94"
+[ "$(sha256 -q $S/usr/local/sbin/qubes-setup-network)" = 562195f0ff7f44d7d807799df91f1fd7e57e77b77105176c09bda69d5eb6df9d ] || die "qubes-setup-network is not v9 562195f0"
+[ "$(sha256 -q $H/src/net/qubes-gw-arp.c)" = eb02d15a2792a4bdd557ab9b197f9bb13a25b87c11544a6704d157919e1311fb ] || die "qubes-gw-arp.c is not eb02d15a"
 cc -O2 -o $S/usr/local/sbin/qubes-gw-arp $H/src/net/qubes-gw-arp.c || die "cc qubes-gw-arp"
-# 0.1.6.15 (networking net/obsd-pvh-next a263ac4, proxy-ARP v2): xnb-proxyarp v2 (source ee2fe87d, here 536d0778: a revised introductory comment; permanent entry, the
+# 0.1.6.15 (networking net/obsd-pvh-next a263ac4, proxy-ARP v2): xnb-proxyarp v2 (source ee2fe87d, here 450dbb07: a revised introductory comment; permanent entry, the
 # caller's routing table, a stale entry replaced; the image's unowned v1 copy is moved aside by pre-adopt) and qubes-xnb-net
 # v6.10 (d566b373 there, + our firewall.py guard here: 111d72fa; logs each failed proxy-ARP add once)
-[ "$(sha256 -q $H/src/net/xnb-proxyarp.c)" = 536d07786c5ade861a8f18e5348e327dc0485b8b6953fdcdf921fdde62a0c43d ] || die "xnb-proxyarp.c is not v2 536d0778"
+[ "$(sha256 -q $H/src/net/xnb-proxyarp.c)" = 450dbb078318d696bde18c867c10fdedd12b991142ccd7ae44b2901a7d334ca9 ] || die "xnb-proxyarp.c is not v2 450dbb07"
 cc -O2 -o $S/usr/local/sbin/xnb-proxyarp $H/src/net/xnb-proxyarp.c || die "cc xnb-proxyarp"
 strip $S/usr/local/sbin/xnb-proxyarp; chmod 555 $S/usr/local/sbin/xnb-proxyarp || die "xnb-proxyarp mode"
 # 0.1.6.16 (c965b36): qubes-xnb-net v6.11 (8abc935f there: the gateway on vether127 when this qube has no netvm of its own,
 # not lo1: proxy ARP never reached a loopback-held gateway) + our firewall.py guard: b2febfa9
 # 0.1.6.17: the same code, two revised comments: 229470ac
-[ "$(sha256 -q $S/usr/local/sbin/qubes-xnb-net)" = b1e5d1de34894edc912638cde7277c78ccd25a37fbb99db8ea86d9336a03b34a ] || die "qubes-xnb-net is not v6.11+guard b1e5d1de"
+[ "$(sha256 -q $S/usr/local/sbin/qubes-xnb-net)" = 6ecb990cd98fe8cc116ffd08d470478bb5853421f6360802e0e0a90e0863bade ] || die "qubes-xnb-net is not v6.11+guard 6ecb990c"
 strip $S/usr/local/sbin/qubes-gw-arp; chmod 555 $S/usr/local/sbin/qubes-gw-arp || die "qubes-gw-arp mode"
-[ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-mac)" = 2cf19ed019ca761ff496251f1b20ecc7cb617caf6ef3cd638c295e08b0b0f556 ] || die "qubes-wifi-mac is not v3 2cf19ed0"
+[ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-mac)" = 9e9195aab112cea0f3ec6094539b08d9f2a7977441c65cbda49975af12806247 ] || die "qubes-wifi-mac is not v3 9e9195aa"
 # 0.1.6.15 (2026-12-14, networking a92573f): qubes-uplink v2: a Wi-Fi card's hostname.<card> is read with ksh builtins and
 # its name and wpakey go to qubes-wifi-key on stdin (netstart put wpakey on ifconfig's command line); without the helper
-# it refuses Wi-Fi. QUBES_WIFI_KEY=yes (the default) builds the helper in (source b8edf450);
+# it refuses Wi-Fi. QUBES_WIFI_KEY=yes (the default) builds the helper in (source b76261bf);
 # QUBES_WIFI_KEY=no keeps the no-Wi-Fi variant for guests without a passed-through iwm(4) device.
-[ "$(sha256 -q $S/usr/local/sbin/qubes-uplink)" = 9cf6c70bd89333a832347d0cdd223ee6ccc98f5930197471479ed0c95bf8d1b3 ] || die "qubes-uplink differs from the Drop 3 source"
+[ "$(sha256 -q $S/usr/local/sbin/qubes-uplink)" = 023dfeec9bef83a285be3592b76fa4be34e8fccc4283c3e93ddb2248ed4c9054 ] || die "qubes-uplink differs from the Drop 3 source"
 if [ "${QUBES_WIFI_KEY:-yes}" = yes ]; then
-	[ "$(sha256 -q $H/src/wifi/qubes-wifi-key.c)" = b8edf4502a68e3a05e1b212e27aab9e68423e3592bccdd9cc6f75da129ba0657 ] || die "qubes-wifi-key.c is not b8edf450"
+	[ "$(sha256 -q $H/src/wifi/qubes-wifi-key.c)" = b76261bf626e06910b1e84c408a86ec8a839af4b885d7a1051c80159dd013f8d ] || die "qubes-wifi-key.c is not b76261bf"
 	cc -O2 -Wall -Wextra -o $S/usr/local/sbin/qubes-wifi-key $H/src/wifi/qubes-wifi-key.c -lutil || die "cc qubes-wifi-key"
 	strip $S/usr/local/sbin/qubes-wifi-key; chmod 555 $S/usr/local/sbin/qubes-wifi-key || die "qubes-wifi-key mode"
 	# Both join and --wipe require the sys-net role. Keep the installed helper pinned.
-	[ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-join)" = e9fd74196e05bdac039e55299dec4dca4dfa8fa4d25e48950a073ef63a9a4fe5 ] || die "qubes-wifi-join is not e9fd7419"
+	[ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-join)" = 05ea3b918f0ff636c6a8dc607d93f0251c5a7225554ea132c50e8d2f840ca1ef ] || die "qubes-wifi-join is not 05ea3b91"
 	chmod 555 $S/usr/local/sbin/qubes-wifi-join || die "qubes-wifi-join mode"
 	echo "variant A: qubes-wifi-key and qubes-wifi-join built in"
 else rm -f $S/usr/local/sbin/qubes-wifi-join; echo "variant B: no qubes-wifi-key, no qubes-wifi-join (qubes-uplink refuses Wi-Fi)"; fi
-[ "$(sha256 -q $S/usr/local/lib/qubes-agent/qubes-firewall-pf)" = 91d148365c457452364c9b3eddc38962d006d9a093cd2302d229c99db3e7afec ] || die "qubes-firewall-pf is not v2 91d14836"
-[ "$(sha256 -q $S/usr/local/lib/qubes-agent/qubesagent/firewall.py)" = 1c7f00bc60cbb5b6d240e46fa70815665607ccc0cb4e8f8f96eb90005c75396d ] || die "firewall.py is not upstream e1cf5585 1c7f00bc"
-[ "$(sha256 -q $S/usr/local/lib/qubes-agent/qubesdb.py)" = 85af6dd846eb08a32f648bb5d8be4b713f7911db8733b888b8b34c4dfe10834c ] || die "qubesdb.py is not 85af6dd8"
+[ "$(sha256 -q $S/usr/local/lib/qubes-agent/qubes-firewall-pf)" = 3658f88ee9f20077c9954a2ad976e28a735dc696adf0dbd0c5614c9d05a0c527 ] || die "qubes-firewall-pf is not v2 3658f88e"
+[ "$(sha256 -q $S/usr/local/lib/qubes-agent/qubesagent/firewall.py)" = 873ba8018d5ec6bc39d5468094b65c59c05d353716711e779ab7a2eff0e32cf2 ] || die "firewall.py is not upstream e1cf5585 873ba801"
+[ "$(sha256 -q $S/usr/local/lib/qubes-agent/qubesdb.py)" = c12650f8833c826b0c34a2c606b2674a3d039548c3b8209bb66c3df08f2f8a13 ] || die "qubesdb.py is not c12650f8"
 [ -f $S/usr/local/lib/qubes-agent/qubesagent/__init__.py ] && [ ! -s $S/usr/local/lib/qubes-agent/qubesagent/__init__.py ] || die "qubesagent/__init__.py"
 chmod 644 $S/usr/local/lib/qubes-agent/qubesagent/firewall.py $S/usr/local/lib/qubes-agent/qubesagent/__init__.py $S/usr/local/lib/qubes-agent/qubesdb.py || die "firewall agent modes"
 chmod 755 $S/usr/local/lib/qubes-agent $S/usr/local/lib/qubes-agent/qubesagent || die "qubes-agent dir modes"
 # 0.1.6.10: Salt's files, byte-identical and in Salt's modes (Salt then only checks them)
 chmod 555 $S/usr/local/sbin/qubes-set-timezone && chmod 755 $S/etc/qubes-rpc/qubes.Filecopy $S/etc/qubes-rpc/qubes.ResizeDisk && chmod 644 $S/etc/inetd.conf.qubes-updates || die "Salt files modes"
-for x in usr/local/sbin/qubes-set-timezone:3ff2a7d1 etc/inetd.conf.qubes-updates:a903fb81 etc/qubes-rpc/qubes.Filecopy:d5d83c0f etc/qubes-rpc/qubes.ResizeDisk:3cb207a3; do
+for x in usr/local/sbin/qubes-set-timezone:3ff2a7d1 etc/inetd.conf.qubes-updates:a903fb81 etc/qubes-rpc/qubes.Filecopy:d5d83c0f etc/qubes-rpc/qubes.ResizeDisk:56f92e48; do
 	[ "$(sha256 -q $S/${x%:*} | cut -c1-8)" = ${x#*:} ] || die "Salt file ${x%:*} not ${x#*:}"
 done   # 0.1.6.9: the runner's pre-adopt step
 chmod 555 $S/usr/local/sbin/qubes-sync-time || die "qubes-sync-time mode"   # 0.1.6.6: 0555 as the image has it (r12 clock)   # 0.1.6.5: as gui10c and the image (root:bin 0555)
 install -m 644 $CG/svc/qubes.VMRootExec.config $S/etc/qubes/rpc-config/qubes.VMRootExec || die rpc-config
 install -m 555 $CG/svc/qubes-vmexec $S/usr/local/bin/qubes-vmexec || die qubes-vmexec
 install -m 444 $VP $S/usr/local/libexec/qubes/vmexec.py || die vmexec.py
-# the audio agent (AUDIO=dir of the build machine's audio builds, /build/audio), checked against code-git openbsd
+# The audio agent and startup script are pinned to the release inputs below.
 # audio-agent 4b5336fe: agent v3.4 (static libvchan-xen/libqubesdb) and rc.d qubes_audio (-f qubes/mic)
 # 0.1.6.13 release (2026-12-13): AUDIO is no longer optional. 0.1.6.12 and the 0.1.6.13 scratch builds ran without it and
 # left out qubes-audio-agent and rc.d qubes_audio (0.1.6.1-0.1.6.11 carried them); default /build/audio, checked below.
@@ -148,7 +159,7 @@ if [ -n "${AUDIO:-}" ]; then
 	# next version (r18 L6): rc.d qubes_audio is ours (files/etc/rc.d, staged above): audio-agent's v3 cab3e68c with
 	# the sndiod check limited to _sndio/root (pgrep -U _sndio,0); the AUDIO copy is still checked as its source
 	chmod 555 $S/etc/rc.d/qubes_audio || die "audio rc mode"
-	[ "$(sha256 -q $S/etc/rc.d/qubes_audio)" = b0974a59e273d80951dae93160d30e49858196fdad711e858f635351839d26be ] || die "audio rc (files/) hash"
+	[ "$(sha256 -q $S/etc/rc.d/qubes_audio)" = 1ae96e7547bf4803ccab6ec1f45903133edc45a59a5df155f9a5e584fcc8c39c ] || die "audio rc (files/) hash"
 fi
 [ -x $S/usr/local/libexec/qubes/qubes-audio-agent ] && [ -x $S/etc/rc.d/qubes_audio ] || die "audio agent or rc.d qubes_audio missing from the package"
 # 0.1.6.6: r06 F3/V1 user tools from the user-level qrexec thread (brain guest-bsd-r06-f3-build, 0d876b0): the staged
@@ -197,16 +208,22 @@ rm -f $W/el
 # MANIFEST "<staged sha> <scrubbed sha> <path>": each staged file must be the pinned input, and is rewritten in place
 OV=$H/overlay-0618; no=0
 while read -r o n p; do
+	if [ "$F3TAR" = none ]; then
+		case "$p" in usr/local/sbin/qubes-sync-time|etc/qubes-rpc/qubes.SetDateTime) ;; *) continue ;; esac
+	fi
 	[ "$(sha256 -q $S/$p)" = "$o" ] || die "overlay: staged $p is not the pinned input $(echo $o | cut -c1-8)"
 	[ "$(sha256 -q $OV/$p)" = "$n" ] || die "overlay: $OV/$p is not $(echo $n | cut -c1-8)"
 	cat $OV/$p > $S/$p || die "overlay $p"; no=$((no + 1))
 done < $OV/MANIFEST
 echo "comment overlay: $no files"
+if [ "$F3TAR" != none ]; then
 [ "$(sha256 -q $S/usr/local/share/qubes/doas.conf.qubes)" = af6605b42228035ac08f92cf24ee7cd3cf7f840964e0069b434e2ba36e5e86da ] || die "doas.conf.qubes is not v4 af6605b4"   # 0.1.6.19
 [ "$(stat -f %i $S/usr/local/bin/qvm-copy)" = "$(stat -f %i $S/usr/local/bin/qvm-move)" ] || die "comment scrub broke the qvm-copy/qvm-move hard link"
+fi
 # 0.1.6.18: REUSE_BIN=<the previous package>: its ELF files byte for byte (no new compile output in a comments-only release)
 if [ -n "${REUSE_BIN:-}" ]; then
 	[ -f "$REUSE_BIN" ] || die "REUSE_BIN $REUSE_BIN missing"
+	[ "$(sha256 -q "$REUSE_BIN")" = "${REUSE_BIN_SHA256:?set REUSE_BIN_SHA256}" ] || die "REUSE_BIN digest"
 	mkdir -p $W/rb && tar xzf "$REUSE_BIN" -C $W/rb || die "REUSE_BIN unpack"
 	nb=0; for f in $(cd $S && find . -type f | sed 's|^\./||'); do
 		file -b $S/$f | grep -q '^ELF' || continue
@@ -256,7 +273,7 @@ done
 	# 0.1.6.5: /etc/qubes/vmshell.d, root 0755, empty (drop-ins of other packages, e.g. the GUI agent)
 	echo "@mode 755"; echo "etc/qubes/vmshell.d/"
 	echo "@mode"
-	echo "@exec [ -e /usr/bin/python3 ] || ln -s /usr/local/libexec/qubes/vmupdate-python3 /usr/bin/python3"
+	echo "@exec [ -e /usr/bin/python3 ] || [ -L /usr/bin/python3 ] || ln -s /usr/local/libexec/qubes/vmupdate-python3 /usr/bin/python3"
 	echo "@unexec [ \"\$(readlink /usr/bin/python3)\" = /usr/local/libexec/qubes/vmupdate-python3 ] && rm -f /usr/bin/python3; true"
 	echo "@exec mkdir -p /var/log/qubes /var/run/qubes"
 	# PKG_KEY only (option b): the shipped key copied into /etc/signify only when absent (a key put there first, as the
@@ -291,24 +308,34 @@ pkg_create -D COMMENT="Qubes OS VM agents and scripts for OpenBSD qubes" -D FULL
     -D HOMEPAGE=https://www.qubes-os.org/ -D MAINTAINER="qubes-bsd-guests <qubes-bsd-guests@users.noreply.invalid>" -D FTP=no -D CDROM=no \
     -A amd64 -d $W/DESCR -f $W/PLIST -B $S -p /usr/local -P "lang/python/3.14:python->=3.14:$pyv" \
     -P "sysutils/qubes-vm-kernel-xen:qubes-vm-kernel-xen->=8.0.35.3:qubes-vm-kernel-xen-8.0.35.3" \
-    $OUT/$NAME.tgz > $W/create.log 2>&1 || { cat $W/create.log; die pkg_create; }
-cp $W/PLIST $OUT/$NAME.PLIST
-(cd $S && find . -type f | sort | xargs sha256 -r) > $OUT/$NAME.files.sha256
+    "$OUT/$NAME.tgz" > $W/create.log 2>&1 || { cat $W/create.log; die pkg_create; }
+cp "$W/PLIST" "$OUT/$NAME.PLIST" || die plist
+(cd "$S" && find . -type f > "$W/check.raw" &&
+    sort "$W/check.raw" > "$W/check.list" && [ -s "$W/check.list" ] &&
+    while IFS= read -r path; do sha256 -r "$path" || exit 1; done < "$W/check.list") > "$OUT/$NAME.files.sha256" || die checksums
 echo "files: $(grep -vc '^@' $W/PLIST)"
 # 0.1.6.14: no file of the previous released package may go missing unnoticed (0.1.6.12/0.1.6.13 lost the audio agent
-# because AUDIO= was not set). PREVPKG (default: 0.1.6.11, the last release templates run) is compared by file list;
+# because AUDIO= was not set). Compare the file list against the explicit PREVPKG archive.
 # an intended removal must be named in KEEP_OUT (paths relative to the package root, space separated).
 PREVPKG=${PREVPKG:?set PREVPKG to the previous released qubes-vm-agent package}
 # 0.1.6.17: without PKG_KEY a signing key an older package shipped is gone on purpose
-KEEP_OUT=${KEEP_OUT:-}; [ -n "$KN" ] || KEEP_OUT="$KEEP_OUT $(tar tzf "$PREVPKG" 2>/dev/null | grep '^share/qubes/signify/.*\.pub$' | tr '\n' ' ')"
-[ -f "$PREVPKG" ] || die "PREVPKG $PREVPKG missing (the previous released package, for the file-list guard)"
-tar tzf "$PREVPKG" | grep -v '^+' | sort -u > $W/prev.list
-tar tzf $OUT/$NAME.tgz | grep -v '^+' | sort -u > $W/new.list
+tar tzf "$PREVPKG" > "$W/prev.raw" || die "previous archive listing"
+tar tzf "$OUT/$NAME.tgz" > "$W/new.raw" || die "new archive listing"
+KEEP_OUT=${KEEP_OUT:-}
+[ -n "$KN" ] || KEEP_OUT="$KEEP_OUT $(awk '/^share\/qubes\/signify\/.*\.pub$/ {printf "%s ",$0}' "$W/prev.raw")"
+for which in prev new; do
+	awk 'NF && !/^\+/ && !/\/$/' "$W/$which.raw" > "$W/files" || die "file list"
+	sort -u "$W/files" > "$W/$which.list" && [ -s "$W/$which.list" ] || die "empty file list"
+done
 gone=$(comm -23 $W/prev.list $W/new.list | while read -r f; do case " $KEEP_OUT " in (*" $f "*) ;; (*) echo "$f" ;; esac; done)
 [ -z "$gone" ] || die "files of $(basename $PREVPKG) missing from $NAME (not in KEEP_OUT): $(echo $gone)"
 echo "file-list guard: every file of $(basename $PREVPKG) is in $NAME (added: $(comm -13 $W/prev.list $W/new.list | wc -l | tr -d ' '))"
 # 0.1.6.17: the release leak guard on the built package
 LG=$H/../release/leak-guard.sh; [ -f $LG ] || die "leak guard $LG missing"
-ksh $LG $OUT/$NAME.tgz > $W/leak.log 2>&1 || { cat $W/leak.log; die "leak guard"; }
+ksh "$LG" "$OUT/$NAME.tgz" > $W/leak.log 2>&1 || { cat $W/leak.log; die "leak guard"; }
 tail -1 $W/leak.log
-echo "BUILD-PKG OK $OUT/$NAME.tgz $(sha256 -q $OUT/$NAME.tgz)"
+digest=$(sha256 -q "$OUT/$NAME.tgz") || die digest
+[ "${#digest}" = 64 ] || die digest
+mv -f "$OUT/$NAME.PLIST" "$OUT/$NAME.files.sha256" "$destination/" || die metadata
+mv -f "$OUT/$NAME.tgz" "$destination/" || die publish
+echo "BUILD-PKG OK $destination/$NAME.tgz $digest"

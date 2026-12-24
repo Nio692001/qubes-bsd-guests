@@ -15,4 +15,13 @@ rc_pre() {
 rc_start() {
 	rc_exec "/bin/sh ${daemon} >> /var/log/qubes/qubes-update-check.log 2>&1"
 }
-rc_cmd $1
+rc_check() { pgrep -U 0 -qxf "$pexp"; }
+rc_stop() {
+	pkill -U 0 -xf "$pexp" || [ "$?" = 1 ] || return 1
+	i=0
+	while rc_check; do
+		[ "$i" -lt 10 ] || return 1
+		sleep 1; i=$((i+1))
+	done
+}
+rc_cmd "$1"

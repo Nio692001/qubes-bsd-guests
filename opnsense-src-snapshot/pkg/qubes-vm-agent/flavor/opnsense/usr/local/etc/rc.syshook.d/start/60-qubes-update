@@ -11,10 +11,9 @@ mkdir -p $R /var/log/qubes
 q() { timeout 3 $P/bin/qubesdb-read "$@" 2>/dev/null; }
 date -u +%Y-%m-%dT%H:%M:%SZ > $R/system-running
 echo "start $(date '+%F %T')" > $L
-if [ "$(q /qubes-service/qubes-update-check)" = 1 ]; then
-	[ -f $R/qubes-update-check.pid ] && pkill -F $R/qubes-update-check.pid
+if [ "$(q /qubes-service/qubes-update-check)" = 1 ] && ! pgrep -U 0 -F "$R/qubes-update-check.pid" >/dev/null 2>&1; then
 	/usr/sbin/daemon -f -P $R/qubes-update-check.pid -o /var/log/qubes/qubes-update-check.log /bin/sh -c \
-	    'sleep 300; while :; do /opt/qubes/libexec/upgrades-status-notify started-by-init; sleep 172800; done'
+	    'sleep 300; while :; do /opt/qubes/libexec/upgrades-status-notify started-by-init; sleep 172800; done' || exit 1
 	echo "update check started" >> $L
 fi
 # 0.1.3.13 : a listener on 127.0.0.1:8082 that root does not own is refused and logged (any local user can
@@ -27,11 +26,12 @@ ups=$(q /qubes-service/updates-proxy-setup); upon=0
 case "$ups" in 1) upon=1 ;; 0) ;; *) [ "$(q /qubes-vm-type)" = TemplateVM ] && upon=1 ;; esac
 [ $upon = 1 ] || echo "updates-proxy-setup off (qubesdb [${ups}])" >> $L
 if [ $upon = 1 ] && [ "$(q /qubes-service/qubes-updates-proxy)" != 1 ]; then
-	o=$(sockstat -4 -l -P tcp -p 8082 2>/dev/null | awk 'NR > 1 && $6 == "127.0.0.1:8082" {print $1}' | sort -u)
+	listeners=$(sockstat -46 -l -P tcp -p 8082 2>/dev/null) || exit 1
+	o=$(printf '%s\n' "$listeners" | awk 'NF >= 3 && $(NF-1) ~ /^(127\.0\.0\.1|::1|\[::1\]|\*):8082$/ {print $1}' | sort -u)
 	case "$o" in
-	'') /usr/sbin/inetd -a 127.0.0.1 -p $R/qubes-updates-proxy-inetd.pid $P/etc/inetd.conf.qubes-updates && echo "updates forwarder on 127.0.0.1:8082" >> $L ;;
+	'') /usr/sbin/inetd -a 127.0.0.1 -p $R/qubes-updates-proxy-inetd.pid $P/etc/inetd.conf.qubes-updates || exit 1; echo "updates forwarder on 127.0.0.1:8082" >> $L ;;
 	root) echo "127.0.0.1:8082 already served by root" >> $L ;;
-	*) echo "127.0.0.1:8082 is held by user(s) $o, not root: no forwarder" >> $L; logger -t qubes-update-hook "8082 held by $o, not started" ;;
+	*) echo "127.0.0.1:8082 is held by user(s) $o, not root: no forwarder" >> $L; logger -t qubes-update-hook "8082 held by $o, not started"; exit 1 ;;
 	esac
 fi
 exit 0

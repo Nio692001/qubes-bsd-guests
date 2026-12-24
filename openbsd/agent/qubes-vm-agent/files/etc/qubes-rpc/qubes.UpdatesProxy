@@ -4,5 +4,15 @@
 # qubes-vm-agent 0.1.6.15: only where this qube serves updates (Qubes service qubes-updates-proxy on, the proxy started
 # by qubes-xnb-net in a network qube). Elsewhere 127.0.0.1:8082 is not the proxy: in a template it is the updates
 # forwarder (inetd.conf.qubes-updates), which would send the call straight back out; so refuse instead.
-[ "$(/usr/local/bin/qubesdb-read /qubes-service/qubes-updates-proxy 2>/dev/null)" = 1 ] || { echo "qubes.UpdatesProxy: this qube does not serve updates (service qubes-updates-proxy is off)" >&2; exit 1; }
+[ "$(timeout 3 /usr/local/bin/qubesdb-read /qubes-service/qubes-updates-proxy 2>/dev/null)" = 1 ] || { echo "qubes.UpdatesProxy: this qube does not serve updates (service qubes-updates-proxy is off)" >&2; exit 1; }
+_qubes_proxy_root_only() {
+	_f=$(fstat 2>/dev/null) || { unset _f; return 1; }
+	printf '%s\n' "$_f" | awk '
+	    NF >= 8 && $(NF-1) != "-->" && /[[:space:]]internet6?[[:space:]]+stream[[:space:]]+tcp[[:space:]]/ {
+	        if ($NF == "127.0.0.1:8082" && $1 == "root") v4++
+	        if ($NF ~ /^(127\.0\.0\.1|::1|\[::1\]|\*):8082$/ && $1 != "root") bad++
+	    } END {exit !(v4 && !bad)}'
+	_rc=$?; unset _f; return $_rc
+}
+_qubes_proxy_root_only || exit 1
 exec nc -N 127.0.0.1 8082

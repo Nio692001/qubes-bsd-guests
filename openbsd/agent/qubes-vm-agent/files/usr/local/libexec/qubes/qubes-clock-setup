@@ -8,12 +8,12 @@
 QR=/usr/local/bin/qubesdb-read; RC=rcctl; ST=/usr/local/sbin/qubes-sync-time
 # r18 A2 (2026-12-12): test hooks only when QUBES_TEST_ROOT/.qubes-test-hooks exists (builder tests; never shipped)
 if [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ]; then QR=${QUBES_QDB_READ:-$QR}; RC=${QUBES_RCCTL:-$RC}; ST=${QUBES_SYNC_TIME:-$ST}; fi
-if [ "$($QR /qubes-service/clocksync 2>/dev/null)" = 1 ]; then
+if [ "$(timeout 3 "$QR" /qubes-service/clocksync 2>/dev/null)" = 1 ]; then
 	if $RC check ntpd >/dev/null 2>&1; then echo "$(date) clock VM: ntpd running"
 	else echo "$(date) clock VM (clocksync on): starting ntpd"; $RC -f start ntpd; fi
 else
 	$RC check ntpd >/dev/null 2>&1 && { echo "$(date) not the clock VM: stopping ntpd"; $RC stop ntpd; }
 	[ "$($RC get ntpd flags 2>/dev/null)" = NO ] || { echo "$(date) not the clock VM: ntpd disabled"; $RC disable ntpd; }
-	if $ST; then echo "$(date) clock taken from dom0"; else echo "$(date) qubes-sync-time failed"; fi
+	if $ST; then echo "$(date) clock taken from dom0"; else echo "$(date) qubes-sync-time failed"; exit 1; fi
 fi
 exit 0

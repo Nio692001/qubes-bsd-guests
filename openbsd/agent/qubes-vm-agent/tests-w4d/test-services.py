@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Exercise real shell scripts in scratch trees with offline BSD command doubles."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[4]
+OPEN = ROOT / "openbsd/agent/qubes-vm-agent"
+LIB = OPEN / "files/usr/local/libexec/qubes"
+FB = ROOT / "freebsd-src-snapshot/pkg/qubes-vm-agent"
+OPN = ROOT / "opnsense-src-snapshot/pkg/qubes-vm-agent"
+
+
+class Services(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.t = Path(tmp.name)
+        self.env = dict(os.environ, PATH=f"{self.t}:/usr/bin:/bin", T=str(self.t))
+        self.stub("id", "echo 0")
+        for cmd in ("logger", "sleep", "chown", "kldstat"):
+            self.stub(cmd, ":")
+
+    def stub(self, name, body):
+        path = self.t / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def invoke(self, path, data="", args=(), changes=(), shell="sh"):
+        script = path.read_text().replace("/var/run/qubes", str(self.t))
+        script = script.replace("/usr/local/libexec/qubes", str(self.t))
+        script = script.replace("/var/backups/qubes-adopt", f"{self.t}/backup")
+        script = script.replace("/var/log/qubes", f"{self.t}/log")
+        script = script.replace("/var/db/qubes", f"{self.t}/db")
+        script = "\n".join(line for line in script.splitlines() if not line.startswith("PATH="))
+        for old, new in changes:
+            script = script.replace(old, new)
+        return subprocess.run([shell, "-c", script, "fixture", *args], input=data, text=True,
+                              cwd=self.t, env=self.env, capture_output=True, timeout=4).returncode
+
+    def test_usb(self):
+        self.stub("qrexec-client-vm", 'echo "$@" > "$T/args"; echo 444 > "$5"')
+        self.stub("ps", "echo '1000 qvhci-import'")
+        for base in (OPEN, FB, OPN):
+            rpc = base / "files/etc/qubes-rpc"
+            for name in ("qubes.USBAttach", "qubes.USBDetach"):
+                for data in ("-q bus\n", "a\n", "a -x\n", "a b c\n", "a b\\c\n"):
+                    self.assertNotEqual(self.invoke(rpc/name, data), 0)
+            self.assertEqual(self.invoke(rpc/"qubes.USBAttach", "a-b 1",
+                                         changes=[("! -c /dev/qvhci", "! -c /dev/null")]), 0)
+            self.assertIn("-- a-b qubes.USB+1", (self.t/"args").read_text())
+            state = self.t / "usb-import-{}@{}.state".format("a-b", 1)
+            self.assertTrue(state.exists())
+            self.assertNotEqual(self.invoke(rpc/"qubes.USBDetach", "a-b 1"), 0)
+            self.assertTrue(state.exists())
+            self.stub("ps", "echo '0 qvhci-import'")
+            self.stub("fakekill", "exit 0")
+            self.assertNotEqual(self.invoke(rpc/"qubes.USBDetach", "a-b 1",
+                                           changes=[("kill -", "fakekill -"), ("-lt 50", "-lt 2")]), 0)
+            self.assertTrue(state.exists())
+            self.stub("ps", "echo '1000 qvhci-import'")
+            state.unlink()
+
+    def test_post_install(self):
+        (self.t/"dir.sh").mkdir()
+        self.stub("a.sh", "exit 7")
+        self.stub("b.sh", 'touch "$T/done"')
+        for base in (OPEN, FB, OPN):
+            rc = self.invoke(base/"files/etc/qubes-rpc/qubes.PostInstall",
+                             changes=[("/etc/qubes/post-install.d", str(self.t))])
+            self.assertEqual(rc, 7)
+            (self.t/"done").unlink()
+
+    def test_features(self):
+        (self.t/".qubes-test-hooks").touch()
+        self.env.update(QUBES_TEST_ROOT=str(self.t), QVM_FR_DIR=str(self.t))
+        for file in [OPEN/"files/usr/local/bin/qvm-features-request"] + [
+                base/"files/opt/qubes/bin/qvm-features-request" for base in (FB, OPN)]:
+            for arg in ("..=v", "a\nb=v", "a=", "a=..", "a=b\nc", "a=b/c"):
+                self.assertNotEqual(self.invoke(file, args=[arg]), 0, arg)
+            self.assertEqual(self.invoke(file, args=["foo.bar=some value"]), 0)
+
+    def test_set_date(self):
+        self.stub("date", r"""
+case "$*" in
+  '-u +%s') echo 1800000000 ;;
+  *' -f %s '*) /bin/date -u -d "@$5" "$6" ;;
+  *' -j '*) /bin/date -u -d "$5" "$6" ;;
+  *) touch "$T/set" ;;
+esac""")
+        for file in (OPEN/"overlay-0618/etc/qubes-rpc/qubes.SetDateTime",
+                     FB/"flavor/freebsd/etc/qubes-rpc/qubes.SetDateTime",
+                     OPN/"flavor/freebsd/etc/qubes-rpc/qubes.SetDateTime"):
+            for day in ("2025-01-01", "2027-02-31", " 2027-01-01", "9999-01-01"):
+                self.assertNotEqual(self.invoke(file, day+"T00:00:00+00:00\n"), 0, day)
+            self.assertEqual(self.invoke(file, "2027-01-15T08:00:02+0000\n"), 0)
+            self.assertFalse((self.t/"set").exists())
+            self.assertEqual(self.invoke(file, "2027-01-15T08:00:03+00:00\n"), 0)
+            (self.t/"set").unlink()
+
+    def test_proxy_owners(self):
+        self.stub("timeout", '[ "$1" = 3 ] && echo 1')
+        self.stub("nc", 'touch "$T/called"')
+        for base in (OPEN, FB, OPN):
+            rpc = base/("files" if base == OPEN else "flavor/freebsd")/"etc/qubes-rpc/qubes.UpdatesProxy"
+            command = "fstat" if base == OPEN else "sockstat"
+            row = ("{} my proxy 27 3 internet stream tcp {}" if base == OPEN
+                   else "{} my proxy 27 3 tcp4 {} *:*")
+            root = row.format("root", "127.0.0.1:8082")
+            self.stub(command, "echo '"+root+"'")
+            self.assertEqual(self.invoke(rpc), 0)
+            (self.t/"called").unlink()
+            for addr in ("127.0.0.1:8082", "[::1]:8082", "*:8082"):
+                self.stub(command, "echo '"+root+"'\necho '"+row.format("user", addr)+"'")
+                self.assertNotEqual(self.invoke(rpc), 0)
+                self.assertFalse((self.t/"called").exists())
+
+    def test_home(self):
+        src = self.t/"tmpl"
+        dst = self.t/"rw/home"
+        src.mkdir()
+        dst.mkdir(parents=True)
+        for name in ("keep", "copy"):
+            (src/name).mkdir()
+            (src/name/"data").write_text("new")
+        (src/"linked").symlink_to(src/"copy")
+        (dst/"keep").symlink_to(self.t/"missing")
+        self.env.update(QUBES_TEST_ROOT=str(self.t), QUBES_RW_TEST="1")
+        (self.t/".qubes-test-hooks").touch()
+        self.assertEqual(self.invoke(LIB/"qubes-home-fill",
+                                    changes=[("/home.tmpl", str(src)), ("RW=/rw", f"RW={self.t}/rw")]), 0)
+        self.assertTrue((dst/"keep").is_symlink())
+        self.assertEqual((dst/"copy/data").read_text(), "new")
+        self.assertFalse((dst/"linked").is_symlink())
+        self.assertFalse(list(dst.glob(".fill.*")))
+
+    def test_crontab_error(self):
+        self.stub("ct", 'if [ "$1" = -l ]; then exit 1; fi; touch "$T/written"')
+        self.env.update(QUBES_TEST_ROOT=str(self.t), QUBES_CRONTAB=str(self.t/"ct"))
+        (self.t/".qubes-test-hooks").touch()
+        self.assertNotEqual(self.invoke(LIB/"qubes-time-cron", args=["add"]), 0)
+        self.assertFalse((self.t/"written").exists())
+
+    def test_rw_setup(self):
+        self.stub("sysctl", "echo sd1:")
+        for cmd in ("disklabel", "mount", "fstyp", "mount_nullfs", "diskinfo"):
+            self.stub(cmd, "exit 0")
+        for cmd in ("newfs", "fdisk"):
+            self.stub(cmd, 'touch "$T/formatted"; exit 1')
+        for file in (OPEN/"files/usr/local/sbin/qubes-rw-setup", FB/"flavor/freebsd/opt/qubes/sbin/qubes-rw-setup"):
+            for size, code in ((10, 0), (65536, 1), (65536, 0)):
+                self.stub("dd", 'for arg do case $arg in of=*) exec > "${arg#of=}";; esac; done\n'
+                          f"head -c {size} /dev/zero; exit {code}")
+                self.invoke(file, changes=[("/rw", str(self.t/"rw")), ("/home", str(self.t/"home")),
+                                           ("-c \"/dev/$D\"", "-c /dev/null"), ("-c /dev/$D", "-c /dev/null"),
+                                           ("/usr/local/bin/qubesdb-read", "false")])
+                self.assertEqual((self.t/"formatted").exists(), size == 65536 and code == 0)
+                (self.t/"formatted").unlink(missing_ok=True)
+
+    def test_mount_and_grow(self):
+        file = OPEN/"files/usr/local/sbin/qubes-rw-setup"
+        rw = str(self.t/"rw")
+        self.stub("sysctl", "echo sd1:")
+        self.stub("disklabel", "printf 'bytes/sector: 512\\ntotal sectors: 10000\\n  a: 9900 64 4.2BSD\\n'")
+        self.stub("dumpfs", "echo 'size 1000 fsize 1024'")
+        self.stub("growfs", 'touch "$T/grew"')
+        self.stub("fsck", 'touch "$T/checked"; exit "$FSCK"')
+        self.stub("trim", 'touch "$T/trimmed"')
+        self.stub("mount", 'echo "sd1a on $T/rw type ffs"')
+        self.env["FSCK"] = "1"
+        changes = [("/rw", rw), ("/usr/local/bin/qubesdb-read", "false"),
+                   ("/usr/local/sbin/qubes-fstrim", str(self.t/"trim")), ("/home.tmpl", str(self.t/"tmpl"))]
+        self.invoke(file, changes=changes)
+        self.assertFalse((self.t/"checked").exists())
+        self.stub("mount", ":")
+        self.invoke(file, changes=changes)
+        self.assertTrue((self.t/"checked").exists())
+        self.assertFalse((self.t/"trimmed").exists())
+        self.env["FSCK"] = "0"
+        self.invoke(file, changes=changes)
+        self.assertTrue((self.t/"grew").exists())
+        self.assertTrue((self.t/"trimmed").exists())
+
+    def test_bindhome(self):
+        file = FB/"flavor/freebsd/opt/qubes/sbin/qubes-rw-setup"
+        self.stub("mount", 'echo "/dev/$D on $M (ufs)"')
+        self.stub("mount_nullfs", 'printf "%s\\n" "$@" > "$T/bind"; exit 1')
+        (self.t/".qubes-test-hooks").touch()
+        self.env.update(QUBES_TEST_ROOT=str(self.t), D="test disk", M=str(self.t/"private home"),
+                        H=str(self.t/"mounted home"))
+        self.assertNotEqual(self.invoke(file), 0)
+        self.assertEqual((self.t/"bind").read_text().splitlines()[-2:],
+                         [self.env["M"]+"/home", self.env["H"]])
+
+    def test_supervise(self):
+        target = self.t/"canary"
+        target.write_text("safe")
+        (self.t/"qrexec-agent.pid").symlink_to(target)
+        self.stub("pgrep", "echo 99")
+        self.stub("sleep", "kill -TERM $PPID")
+        self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash")
+        self.assertEqual(target.read_text(), "safe")
+        (self.t/"qrexec-agent.pid").unlink()
+        self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash")
+        self.assertEqual((self.t/"qrexec-agent.pid").read_text(), "99\n")
+
+    def test_preadopt(self):
+        self.stub("pkg_add", "echo 'qubes-vm-agent-1->2'")
+        self.stub("signify", 'exit "$VERIFY"')
+        self.stub("pkg_info", "exit 1")
+        self.stub("sha256", "echo hash")
+        (self.t/"qubes-update-env").write_text('QUBES_PKG_REPO=file://$T; QUBES_PKG_PATH=$QUBES_PKG_REPO\n'
+            'qubes_repo_url() { echo "$QUBES_PKG_REPO"; }\nqubes_ours() { echo qubes-vm-agent; }\n')
+        (self.t/"qubes-pkg.pub").touch()
+        (self.t/"SHA256.sig").touch()
+        for name, verify, link in [("qubes-a", 1, False), ("../bin/id", 0, False),
+                                   ("/etc/passwd", 0, False), ("qubes-a", 0, True), ("qubes-a", 0, False)]:
+            self.env["VERIFY"] = str(verify)
+            pl = self.t/"+CONTENTS"
+            pl.unlink(missing_ok=True)
+            if link:
+                pl.symlink_to("SHA256.sig")
+            else:
+                pl.write_text("@cwd /usr/local/bin\n"+name+"\n")
+            subprocess.run(["tar", "czf", "qubes-vm-agent-2.tgz", "+CONTENTS"], cwd=self.t, check=True)
+            rc = self.invoke(LIB/"qubes-preadopt", args=["list"], changes=[("/etc/signify", str(self.t))])
+            self.assertEqual(rc == 0, name == "qubes-a" and not verify and not link, name)
+
+    def test_update_lock(self):
+        import fcntl
+        self.stub("qubesdb-read", "exit 0")
+        changes = [("/usr/local/bin/qubesdb-read", "qubesdb-read")]
+        with (self.t/"qubes-update.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 24)
+        self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 100)
+        self.assertEqual(self.invoke(LIB/"qubes-update-run", args=["--log"]), 64)
+
+    def test_restore_ownership(self):
+        (self.t/"qubes-update-env").touch()
+        saved = self.t/"backup/root/etc/qubes"
+        saved.mkdir(parents=True)
+        (saved/"managed").write_text("saved")
+        (self.t/"backup/MANIFEST").write_text("differs /etc/qubes/managed\n")
+        (self.t/"backup/PENDING").touch()
+        self.stub("pkg_info", "exit 0")
+        self.stub("mv", 'touch "$T/moved"; exit 1')
+        self.stub("mkdir", "exit 1")
+        self.assertEqual(self.invoke(LIB/"qubes-preadopt", args=["restore", str(self.t/"backup")]), 0)
+        self.assertTrue((saved/"managed").exists())
+        self.assertFalse((self.t/"moved").exists())
+        self.assertFalse((self.t/"backup/PENDING").exists())
+
+    def test_unadopt(self):
+        (self.t/"qubes-update-env").write_text("""QUBES_PKG_REPO=url; QUBES_PKG_PATH=url
+qubes_theirs() { :; }
+qubes_ours() { echo qubes-vm-agent; }
+qubes_repo_names() { qubes_ours; }
+""")
+        self.stub("qubes-preadopt", '''case "$1" in
+move) mkdir -p "$T/backup/current"; touch "$T/backup/current/MANIFEST"; echo "$T/backup/current" ;;
+restore) echo "$2" >> "$T/restored" ;;
+esac''')
+        self.stub("pkg_add", "echo 'signature mismatch'")
+        self.stub("syspatch", "exit 2")
+        self.stub("sha256", "cat")
+        self.stub("pkg_info", ":")
+        self.stub("qubes-kernel-errata", "exit 1")
+        self.stub("qubesdb-read", "exit 2")
+        (self.t/"backup/old").mkdir(parents=True)
+        (self.t/"backup/old/MANIFEST").touch()
+        (self.t/"backup/old/PENDING").touch()
+        rc = self.invoke(LIB/"qubes-update-run", changes=[("/usr/local/bin/qubesdb-read", "qubesdb-read")])
+        self.assertEqual(rc, 24)
+        self.assertEqual((self.t/"restored").read_text().splitlines(),
+                         [str(self.t/"backup/old"), str(self.t/"backup/current")])
+
+
+if __name__ == "__main__":
+    unittest.main()

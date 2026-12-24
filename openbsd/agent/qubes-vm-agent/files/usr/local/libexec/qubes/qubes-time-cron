@@ -11,14 +11,16 @@
 L='17 */6 * * * /usr/local/sbin/qubes-sync-time'
 M='# qubes-vm-agent: dom0 clock pull every 6 h (qubes-sync-time); removed with the package'
 CT=crontab; [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && CT=${QUBES_CRONTAB:-crontab}   # r18 A2: test hook only with the flag
-cur=$($CT -l -u root 2>/dev/null)
+cur=$(LC_ALL=C "$CT" -l -u root 2>&1) || {
+	case "$cur" in "no crontab for root"|"crontab: no crontab for root") cur= ;; *) exit 1 ;; esac
+}
 case "${1:-}" in
 add)
 	# 0.1.6.9: the same line with any spacing counts (the images' line is tab-separated; Salt accepts any spacing)
 	printf '%s\n' "$cur" | awk -v l="$L" 'BEGIN { n = split(l, w, " ") } NF == n { for (i = 1; i <= n && $i == w[i]; i++); if (i > n) f = 1 } END { exit !f }' && exit 0
-	{ [ -n "$cur" ] && printf '%s\n' "$cur"; printf '%s\n%s\n' "$M" "$L"; } | $CT -u root - ;;
+	{ [ -n "$cur" ] && printf '%s\n' "$cur"; printf '%s\n%s\n' "$M" "$L"; } | "$CT" -u root - ;;
 remove)
 	printf '%s\n' "$cur" | grep -qxF "$M" || exit 0
-	printf '%s\n' "$cur" | awk -v m="$M" -v l="$L" '$0 == m { s = 1; next } s && $0 == l { s = 0; next } { s = 0; print }' | $CT -u root - ;;
+	printf '%s\n' "$cur" | awk -v m="$M" -v l="$L" '$0 == m { s = 1; next } s && $0 == l { s = 0; next } { s = 0; print }' | "$CT" -u root - ;;
 *) echo "usage: qubes-time-cron add|remove" >&2; exit 64 ;;
 esac

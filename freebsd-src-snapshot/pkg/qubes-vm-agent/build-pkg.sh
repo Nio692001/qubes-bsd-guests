@@ -23,10 +23,25 @@ esac
 die() { echo "BUILD-PKG FAIL: $*"; exit 1; }
 . "$H/lib/build-lib.sh" || die "lib/build-lib.sh"
 W=$(mktemp -d "${TMPDIR:-/tmp}/qva-work.XXXXXX") || die mktemp
-trap 'rm -rf "$W"' EXIT
+stageout=
+trap 'rm -rf "$W"; [ -z "$stageout" ] || rm -rf "$stageout"' EXIT
+trap 'exit 1' HUP INT TERM
 S=$W/stage
 mkdir "$S" || die stage
 mkdir -p "$OUT" || die outdir
+destination=$OUT
+stageout=$(mktemp -d "$OUT/.agent.XXXXXXXX") || die "output staging"
+OUT=$stageout
+publish() {
+	bl_release_guard "$S" || die "package content guard"
+	digest=$(sha256 -q "$P") || die "package digest"
+	[ "${#digest}" = 64 ] || die "empty package digest"
+	for sidecar in "$OUT"/*.MANIFEST "$OUT"/*.plist "$OUT"/*.files.sha256; do
+		[ -s "$sidecar" ] && mv -f "$sidecar" "$destination/" || die "publish metadata"
+	done
+	mv -f "$P" "$destination/" || die "publish package"
+	echo "BUILD-PKG OK $destination/${P##*/} $digest"
+}
 
 # 1. our files
 ( cd "$H/files" && find . -type f -o -type l ) | sed 's|^\.||' > $W/ours
@@ -39,39 +54,39 @@ freebsd)
 	strip $S/opt/qubes/bin/qubes-vmexec
 	# qubes-setup-network (stops dhclient on the Qubes vif, configures IPv4/IPv6) and rc.d qubes_agent v8.3
 	install -m 755 "$REPO/guest/qubes-setup-network" $S/opt/qubes/bin/qubes-setup-network || die "qubes-setup-network"
-	[ "$(sha256 -q $S/opt/qubes/bin/qubes-setup-network)" = b892080d1aae6af8ca03e1d0d2f21293aed1576ee6b6768ff04593d347501462 ] || die "qubes-setup-network pin mismatch (want b892080d)"
+	[ "$(sha256 -q $S/opt/qubes/bin/qubes-setup-network)" = 30ab5f13ed1deb2c3366065fde1ce26d7e7bcada68fb4cb26dbd5f97acf3c57a ] || die "qubes-setup-network pin mismatch (want 30ab5f13)"
 	# Shared FreeBSD guest scripts and units owned by the package (555 scripts, 444 data, root:wheel).
 	( cd "$H/flavor/freebsd" && tar cf - . ) | ( cd $S && tar xpf - ) || die "copy freebsd flavor"
 	while read -r h m f; do
 		[ -f $S$f ] && [ "$(sha256 -q $S$f)" = "$h" ] || die "shared file $f is not $(echo $h | cut -c1-8)"
 		chmod $m $S$f || die "mode $f"
 	done <<'EOSHARE'
-aeddb04085e308f49399215c0bbae3a1b46561a2ab17e9d9ae43a567717906f1 555 /etc/qubes-rpc/qubes.SetDateTime
+934616b6e57ac87e4cfe13a0278ffad271aa1fa45e9026bd189e2a8e3e1a7694 555 /etc/qubes-rpc/qubes.SetDateTime
 83a52a33fa1024898ae85d27b565b7dd2a14b41bfc18a59dfdc2f82a41d317d7 444 /etc/qubes/rpc-config/qubes.SetDateTime
-a383be1e3df79329a71ab8c2e6f18605b93d6c3a75417435acfd2cffeb039cc2 555 /opt/qubes/bin/qubes-sync-time
+f52b39b243454d0e6713496072d3623cf38c5a92f100ac1ed1a8e1cdea585b68 555 /opt/qubes/bin/qubes-sync-time
 efee651e25482a7bdab21d003e1045dbfdb2eca073e04e40e5b81623ce5d93c4 555 /usr/local/etc/rc.d/qubes_sync_time
-525ed1727541c99e1856925aa896f6af27572d8c6f392fc17feb0046a576df7d 555 /opt/qubes/sbin/qubes-rw-setup
+0039701544fcd0fba1ceaf9d5dada5ff4d4e8f0eb64e10ef0e2b1ad42a9cba33 555 /opt/qubes/sbin/qubes-rw-setup
 fbfae2bf5f6bd2afbff23f18bdbf2e3ec5e61a2f6e63ce12454c21e6f1b62242 555 /opt/qubes/sbin/qubes-set-timezone
 df23d0450972c8b170f195456c742f9dea058310ccfc391c26850ad9db84414e 555 /usr/local/etc/rc.d/qubes_rw
-87deef0749ce104a6cbcf4e5a01e0d1e9376795bcf2cd8107ab534762df8b0f5 555 /usr/local/etc/rc.d/qubes_rw_late
+97b9411bc45b7f7b18c8943952c2f3d835089cac0afb44d32ae677fc0adcd5ec 555 /usr/local/etc/rc.d/qubes_rw_late
 91d61fb9355fa7e744a8f0bc4c38418273517577876f94c36304e812e947326b 444 /usr/local/etc/pkg/repos/qubes-proxy.conf
-0964f82d4926c6e5e44f2cd3dadd517d052a2efedb21570772e956f19e091e68 555 /opt/qubes/bin/qubes-netvm-setup
-50be65452e442ad7c4515a8585f92d4d053259e9b50107613710da9ffce3a95b 555 /opt/qubes/bin/qubes-firewall-pf
-983d2de88aaf48a83dd84771ddc58ae1e865e0c8b9ad459ae35eb550b5b02917 555 /opt/qubes/bin/qubes-uplink
-e5c5a9228888cdb1fe1b19c4be820a01aea21b147c41daac5375d9a4c4f69003 555 /opt/qubes/bin/qubes-dns-watch
-eeab137347ee0a55fa842b34828d49d70826fa5d08baa54ba76d92c6a6efd830 555 /opt/qubes/bin/qubes-ipv6-privacy
-28caa8beb42023a2e4b39f3351cc5cdab902df25f92ee88c9d29a17898bfa948 555 /opt/qubes/bin/qubes-wifi-mac
-a0b8c709cc12e28af3c5feeee9756f4a821c2513df7ab2ea3e96d9f0333286d2 555 /opt/qubes/bin/qubes-updates-proxy
-7c07ef7f27c7322d5e97df7d648028f7dfb2615cf0972c607dd5443ba057ad1d 555 /etc/qubes-rpc/qubes.UpdatesProxy
+730ed62b28b9044c97832d1096468da9a1f2aa9b6836537fbc398b0e671b1e45 555 /opt/qubes/bin/qubes-netvm-setup
+17aaeffde14a7f07644d887ff9df734c7882a40cff9365ac3d4f14824c794723 555 /opt/qubes/bin/qubes-firewall-pf
+c06ce0b15694ab2bb9898edb0566e150768943709f7f724cc0734db8553207c8 555 /opt/qubes/bin/qubes-uplink
+c0f34645b5dd3d551089b26eb3768bdabd49204c1e0289f2b62ec75865420aea 555 /opt/qubes/bin/qubes-dns-watch
+72397e5ed9eeb52d704542813018a66ebb258bd58dbcf5961d606d6767671cfb 555 /opt/qubes/bin/qubes-ipv6-privacy
+fc031b5be3dd4dc2af4d96d9b26a8cfc05d1138f5b3a958123093d17335bb45a 555 /opt/qubes/bin/qubes-wifi-mac
+6010df77ffa2ed8da83fe5e14406eb975649128a2616b58fe2dee17b57482ca6 555 /opt/qubes/bin/qubes-updates-proxy
+5f31ef4b670752d8546883408cb78879059d61e1873200f425915c5d2164ac88 555 /etc/qubes-rpc/qubes.UpdatesProxy
 a7c87604a3f99e9b18cedfb4c7aa96f6b69d32f97e76f72b231ef2714833d57a 444 /etc/qubes/rpc-config/qubes.UpdatesProxy
-f7e339c7bc611f71c79519922e5aeb353b2edafba4e8d9304f5a17c5e5f81140 444 /opt/qubes/etc/dhclient-exit-hooks.qubes
-4ab476fdebdf01d22cdc852629a75e7bc97d7f0d4bd819a0bc7dd8d1a6bf9bbb 444 /opt/qubes/lib/python/qubesdb.py
-1c7f00bc60cbb5b6d240e46fa70815665607ccc0cb4e8f8f96eb90005c75396d 444 /opt/qubes/lib/python/qubesagent/firewall.py
-e1cbabf367777f8078f60e627eb717ae385f792f533b6bb0b133fc5ec105ad97 555 /etc/xen/scripts/vif-route-qubes
+72190c25949c3d618c5619c0bfdecdbc3ee7fb5e6a31b31e201bc286f36f0c8a 444 /opt/qubes/etc/dhclient-exit-hooks.qubes
+a9140134302b0ef08b965dcb2831d71f25721ee6da7d2cfc8c3ff62c1f16fea9 444 /opt/qubes/lib/python/qubesdb.py
+873ba8018d5ec6bc39d5468094b65c59c05d353716711e779ab7a2eff0e32cf2 444 /opt/qubes/lib/python/qubesagent/firewall.py
+48ca840eeedc83b8da51cecce8b38d607ecaa18c9804578254c9566cdd8c6db8 555 /etc/xen/scripts/vif-route-qubes
 EOSHARE
 	chmod 555 $S/opt/qubes/bin/qubes-setup-network || die "qubes-setup-network 555"
 	install -m 555 "$H/rc.d/qubes_agent" $S/usr/local/etc/rc.d/qubes_agent || die "rc.d qubes_agent"
-	[ "$(sha256 -q $S/usr/local/etc/rc.d/qubes_agent)" = f4f1d5e0c5816593133f8ec3c5e283133bc0474a5ee2d272afe098537e02cea1 ] || die "rc.d qubes_agent pin mismatch (want f4f1d5e0)"
+	[ "$(sha256 -q $S/usr/local/etc/rc.d/qubes_agent)" = cf8ba2dcb6cbf806ecf3e5027155db3343739bae51bd75d05e51da993c03d86c ] || die "rc.d qubes_agent pin mismatch (want cf8ba2dc)"
 	;;
 esac
 
@@ -104,7 +119,9 @@ fabi=$(file -b $S/opt/qubes/bin/qrexec-agent | sed -n 's/.*for FreeBSD \([0-9]*\
 [ "FreeBSD:$fabi:amd64" = "$ABI" ] || die "agents in $AR are for FreeBSD $fabi, flavor $FL wants $ABI"
 
 # 2b. meminfo-writer (memory reporting to qmemman)
-(cd "$REPO/guest/meminfo" && while read -r want f; do [ "$(sha256 -q $f)" = "$want" ] || exit 1; done < SHA256SUMS) || die "guest/meminfo SHA256SUMS"
+(cd "$REPO/guest/meminfo" && [ -s SHA256SUMS ] &&
+	    awk 'NF!=2 || ($2!="meminfo-writer.c" && $2!="qubes_meminfo") || seen[$2]++ {exit 1} END {if(NR!=2) exit 1}' SHA256SUMS &&
+	    while read -r want f || [ -n "$want$f" ]; do [ "$(sha256 -q "$f")" = "$want" ] || exit 1; done < SHA256SUMS) || die "guest/meminfo SHA256SUMS"
 cc -O2 -Wall -Wextra -Werror -I/usr/local/include -o $S/opt/qubes/bin/meminfo-writer "$REPO/guest/meminfo/meminfo-writer.c" \
     -L/usr/local/lib -Wl,-rpath,/opt/qubes/lib:/usr/local/lib -lxenstore -lkvm || die "cc meminfo-writer"
 strip $S/opt/qubes/bin/meminfo-writer
@@ -138,9 +155,8 @@ if [ -n "${AUDIO:-}" ]; then
 		mkdir -p $S/$(dirname $dst) && install -m $m "$AUDIO/$src" $S/$dst || die "audio $dst"
 	done
 	a=$S/usr/local/etc/rc.d/qubes_audio
-	sed -e 's|^\tpkill -xf "\$command -f qubes/\.\*" 2>/dev/null$|\tpkill -U 0 -xf "$command -f qubes/.*" 2>/dev/null|' \
-	    -e 's|^\tif pgrep -f "^\$command" >/dev/null; then$|\tif pgrep -U 0 -f "^$command" >/dev/null; then|' $a > $W/qa && install -m 555 $W/qa $a || die "audio rc"
-	[ "$(sha256 -q $a)" = 4e6ab3383e9c87d593f57ea9ff8e8ad9a8607e4033fe17bec89853e4ca7003bc ] || die "audio rc pin mismatch (want 4e6ab338)"
+	install -m 555 "$REPO/guest/audio/rc/freebsd/qubes_audio" "$a" || die "audio rc"
+	[ "$(sha256 -q "$a")" = a6b4fb51df37c3765210188cd708fe05d9f908ba4867c0faa6503b10cd6e9a89 ] || die "audio rc pin mismatch"
 	audiopost='rc="$R/etc/rc.conf"
 for kv in qubes_audio_enable=YES qubes_audio_mic=YES qubes_audio_oss_mic=NO; do grep -q "^${kv%%=*}=" "$rc" || sysrc -f "$rc" "$kv" >/dev/null; done
 grep -qE "^kld_list=.*cuse" "$rc" || sysrc -f "$rc" kld_list+=cuse >/dev/null
@@ -259,14 +275,16 @@ mkdir -p $S/etc/qubes/vmshell.d && chmod 755 $S/etc/qubes/vmshell.d; echo "@dir(
 pkg create -M $W/+MANIFEST -p $W/plist -r $S -o "$OUT" || die "pkg create"
 P=$OUT/$NAME-$VER.pkg
 [ -f "$P" ] || die "no $P"
-cp $W/+MANIFEST "$OUT/$NAME-$VER.MANIFEST"; cp $W/plist "$OUT/$NAME-$VER.plist"
-( cd $S && find . -type f | sort | xargs sha256 -r ) > "$OUT/$NAME-$VER.files.sha256"
+cp "$W/+MANIFEST" "$OUT/$NAME-$VER.MANIFEST" && cp "$W/plist" "$OUT/$NAME-$VER.plist" || die metadata
+(cd "$S" && find . -type f > "$W/check.raw" &&
+    sort "$W/check.raw" > "$W/check.list" && [ -s "$W/check.list" ] &&
+    while IFS= read -r path; do sha256 -r "$path" || exit 1; done < "$W/check.list") > "$OUT/$NAME-$VER.files.sha256" || die checksums
 echo "files: $(wc -l < $W/files | tr -d ' '), ours: $(wc -l < $W/ours | tr -d ' ')"
 
-PREVPKG=${PREVPKG:-none}; KEEP_OUT=${KEEP_OUT:-}
+PREVPKG=${PREVPKG:?set PREVPKG or explicitly use none}; KEEP_OUT=${KEEP_OUT:-}
 if [ "$PREVPKG" = none ]; then
 	echo "file-list guard: skipped (PREVPKG=none)"; echo "mode guard: skipped (PREVPKG=none)"
-	echo "BUILD-PKG OK $P $(sha256 -q "$P")"; exit 0
+	publish; exit 0
 fi
 [ -f "$PREVPKG" ] || die "PREVPKG $PREVPKG missing (the previous released package, for the file-list guard)"
 pkg query -F "$PREVPKG" '%Fp' > $W/prev.raw || die "pkg query failed on $PREVPKG"
@@ -287,4 +305,4 @@ MODE_OK=${MODE_OK:-}
 mchg=$(LC_ALL=C join $W/prev.modes $W/new.modes | awk '$2 != $3 {print $1 ":" $2 "->" $3}' | while read -r l; do case " $MODE_OK " in (*" ${l%%:*} "*) ;; (*) echo "$l" ;; esac; done)
 [ -z "$mchg" ] || die "modes changed against $(basename $PREVPKG) (not in MODE_OK): $(echo $mchg)"
 echo "mode guard: $(LC_ALL=C join $W/prev.modes $W/new.modes | wc -l | tr -d ' ') files of both packages keep their modes"
-echo "BUILD-PKG OK $P $(sha256 -q "$P")"
+publish

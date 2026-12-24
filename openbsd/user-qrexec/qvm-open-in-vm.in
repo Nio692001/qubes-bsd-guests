@@ -63,18 +63,22 @@ fi
 case $target in
     (@dispvm|@dispvm:*)
         case ${QREXEC_SERVICE_FULL_NAME-} in
-            (qubes.OpenInVM+*|qubes.OpenURL+*)
+            (qubes.OpenInVM|qubes.OpenInVM+*|qubes.OpenURL|qubes.OpenURL+*)
                 echo 'Cannot prompt user, exiting to avoid possible infinite VM creation loop.' >&2
                 exit 1;;
         esac;;
 esac
 
 if is_url "$filename" && [ ! -f "$filename" ]; then
+    if [ "$(/usr/bin/id -u)" = 0 ]; then
+        printf '%s\n' "$filename" | "$LX/qubes-user-openurl" "$target" >/dev/null
+        exit $?
+    fi
     printf '%s\n' "$filename" | "$DOAS" -n "$LX/qubes-user-openurl" "$target" >/dev/null
     exit $?
 fi
 
-if [ "$(id -u)" -eq 0 ]; then
+if [ "$(/usr/bin/id -u)" -eq 0 ]; then
     exec "@QCV@" -- "$target" qubes.OpenInVM "$LX/qopen-in-vm" $qopen_opts -- "$filename"
 fi
 d=$(mktemp -d "${TMPDIR:-/tmp}/qvm-open.XXXXXXXX") || exit 1

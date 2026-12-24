@@ -7,11 +7,17 @@
 # entries, as pkg wrote them), directories the plain form ("/dir": "y"); then the archive is written again in the
 # same member order (+COMPACT_MANIFEST, +MANIFEST, the files) with zstd. Last line: LEGACY OK <pkg> <sha256>.
 set -u
-P=$(realpath ${1:?usage: legacy-manifest.sh PKG}); die() { echo "LEGACY FAIL: $*"; exit 1; }
-X=$(mktemp -d /tmp/legacy.XXXXXX) || die mktemp; trap 'rm -rf $X' EXIT
-mkdir $X/r && tar -xpf $P -C $X/r || die extract
-tar -tf $P > $X/list || die list
-python3 - $X/r/+MANIFEST <<'PY' || die "rewrite +MANIFEST"
+die() { echo "LEGACY FAIL: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "must run as root"
+[ -f "${1:?usage: legacy-manifest.sh PKG}" ] && [ ! -L "$1" ] || die "invalid package"
+P=$(realpath "$1") || die realpath
+X=$(mktemp -d "$P.work.XXXXXXXX") || die mktemp
+trap 'rm -rf "$X"' EXIT
+trap 'exit 1' INT TERM HUP
+mkdir "$X/r" && tar -xpf "$P" -C "$X/r" || die extract
+tar -tf "$P" > "$X/list" || die list
+[ -f "$X/r/+MANIFEST" ] && [ ! -L "$X/r/+MANIFEST" ] || die "manifest"
+PYTHONDONTWRITEBYTECODE=1 python3 -B - "$X/r/+MANIFEST" <<'PY' || die "rewrite +MANIFEST"
 import json, sys
 p = sys.argv[1]; m = json.load(open(p))
 files = m.get('files', {})
@@ -25,11 +31,12 @@ for k, v in list(dirs.items()):
 json.dump(m, open(p, 'w'), separators=(',', ':'))
 print('files %d (plain), directories %d (plain)' % (len(files), len(dirs)))
 PY
-head -2 $X/list | tr '\n' ' ' | grep -q '^+COMPACT_MANIFEST +MANIFEST ' || die "unexpected member order: $(head -2 $X/list | tr '\n' ' ')"
-# every member in the original order, relative to $X/r (-T before any operand; -n: a directory member alone;
-# -P with -s: the names absolute again, as pkg wrote them)
-sed 's|^/|./|' $X/list > $X/rel
-( cd $X/r && tar -c -n -P --format pax -s ',^\./,/,' -f - -T $X/rel ) | zstd -q -19 > $X/new.pkg || die repack
-tar -tf $X/new.pkg > $X/list2; cmp -s $X/list $X/list2 || die "member list differs"
-cp $X/new.pkg $P || die copy
-echo "LEGACY OK $P $(sha256 -q $P)"
+awk 'NR==1 && $0!="+COMPACT_MANIFEST" {exit 1} NR==2 && $0!="+MANIFEST" {exit 1}
+     END {if (NR<2) exit 1}' "$X/list" || die "unexpected member order"
+sed 's|^/|./|' "$X/list" > "$X/rel" || die list
+(cd "$X/r" && tar -c -n -P --uid 0 --gid 0 --format pax -s ',^\./,/,' -f "$X/new.tar" -T "$X/rel") || die repack
+zstd -q -19 -c "$X/new.tar" > "$X/new.pkg" || die compress
+tar -tf "$X/new.pkg" > "$X/list2" && cmp -s "$X/list" "$X/list2" || die "member list differs"
+digest=$(sha256 -q "$X/new.pkg") || die digest
+mv -f "$X/new.pkg" "$P" || die publish
+echo "LEGACY OK $P $digest"

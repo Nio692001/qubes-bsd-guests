@@ -14,19 +14,40 @@
 # Never -D repair or -D installed: a file is taken over only by moving it aside, kept, with its checksum noted.
 # Restore by hand: cd /var/backups/qubes-adopt/<time>/root && tar cf - . | (cd / && tar xpf -)
 # Exit: 0 done, 1 a move or restore failed, 2 usage, not root, or a packing list could not be read.
-set -u
+set -uf
 P=/usr/local/libexec/qubes
 . $P/qubes-update-env
 cmd=${1:-}
 case "$cmd" in targets|list|move) ;; restore) [ -n "${2:-}" ] && [ -f "$2/MANIFEST" ] || { echo "usage: qubes-preadopt restore DIR" >&2; exit 2; } ;;
 *) echo "usage: qubes-preadopt targets|list|move|restore DIR" >&2; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "qubes-preadopt: run as root" >&2; exit 2; }
+managed() {
+	case "$1" in *'/../'*|*/..|*'/./'*|*/.|*[!A-Za-z0-9_./+@,-]*) return 1 ;; esac
+	case "$1" in
+	/etc/qubes/*|/etc/qubes-rpc/*|/etc/rc.d/qubes_*|/etc/inetd.conf.qubes-updates|\
+	/usr/local/bin/qubes*|/usr/local/bin/qvm-*|/usr/local/bin/qrexec-*|/usr/local/bin/qopen-*|/usr/local/bin/aucat|\
+	/usr/local/sbin/xnb-proxyarp|/usr/local/sbin/qubes*|/usr/local/libexec/qubes/*|/usr/local/lib/qubes*|/usr/local/lib/lib*vchan*|\
+	/usr/local/lib/libqubes*|/usr/local/lib/libqrexec*|/usr/local/share/qubes/*|/usr/local/share/examples/qubes/*|\
+	/bsd.xen|/bsd.xen.*) ;;
+	*) return 1 ;;
+	esac
+	parent=${1%/*}
+	while [ -n "$parent" ]; do
+		[ ! -L "$parent" ] || return 1
+		parent=${parent%/*}
+	done
+}
 restore() {	# $1 = backup dir
 	_rc=0
 	while read -r st f; do
 		[ "$st" = FAILED ] && continue
+		managed "$f" || { _rc=1; continue; }
+		[ -e "$1/root$f" ] || [ -L "$1/root$f" ] || continue
+		pkg_info -q -E "$f" >/dev/null 2>&1 && continue
+		[ ! -d "$f" ] || { _rc=1; continue; }
 		mkdir -p "${f%/*}" && mv "$1/root$f" "$f" || { echo "qubes-preadopt: could not put back $f (it is in $1/root)" >&2; _rc=1; }
-	done < $1/MANIFEST
+	done < "$1/MANIFEST"
+	[ "$_rc" != 0 ] || rm -f "$1/PENDING" || return 1
 	return $_rc
 }
 [ $cmd = restore ] && { restore "$2"; exit $?; }
@@ -43,30 +64,53 @@ targets=$(env PKG_PATH=$QUBES_PKG_PATH pkg_add -u -n -I $ours 2>&1 | tr ' :' '\n
 [ $cmd = targets ] && { [ -n "$targets" ] && echo "$targets"; exit 0; }
 [ -n "$targets" ] || exit 0
 W=$(mktemp -d /tmp/qubes-preadopt.XXXXXX) || exit 2
-trap 'rm -rf $W' EXIT
+trap 'rm -rf "$W"' EXIT
+trap 'exit 2' INT TERM HUP
 u=$(qubes_repo_url); u=${u%/}
-: > $W/cand
-for t in $targets; do
-	mkdir -p $W/$t
+fetch() {
 	case "$u" in
-	file://*) pk=${u#file://}/$t.tgz ;;
-	*) pk=$W/$t.tgz; ftp -V -o $pk "$u/$t.tgz" >/dev/null 2>&1 || { echo "qubes-preadopt: cannot fetch $t" >&2; exit 2; } ;;
+	file://*) cp "${u#file://}/$1" "$W/$1" ;;
+	*) ftp -V -o "$W/$1" "$u/$1" >/dev/null 2>&1 ;;
 	esac
-	(cd $W/$t && tar xzf "$pk" +CONTENTS 2>/dev/null)
-	[ -s $W/$t/+CONTENTS ] || { echo "qubes-preadopt: no packing list in $t" >&2; exit 2; }
+}
+# Authenticate a private copy against the repository's signed checksum list.
+fetch SHA256.sig || exit 2
+: > "$W/cand"
+for t in $targets; do
+	case "$t" in *[!A-Za-z0-9_.+,-]*|*..*) exit 2 ;; esac
+	fetch "$t.tgz" || exit 2
+	ok=no
+	set +f
+	for key in /etc/signify/*-pkg.pub; do
+		[ -f "$key" ] || continue
+		(cd "$W" && signify -C -p "$key" -x SHA256.sig "$t.tgz") >/dev/null 2>&1 && { ok=yes; break; }
+	done
+	set -f
+	[ "$ok" = yes ] || { echo "qubes-preadopt: cannot authenticate $t" >&2; exit 2; }
+	# Never let tar create a device, symlink or hard link. Read only regular data.
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$W/$t.tgz" > "$W/contents" <<'PYTHON' || exit 2
+import sys, tarfile
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    entries = [m for m in archive if m.name == '+CONTENTS']
+    if len(entries) != 1 or not entries[0].isfile() or not 0 < entries[0].size <= 8388608:
+        raise SystemExit(1)
+    sys.stdout.buffer.write(archive.extractfile(entries[0]).read())
+PYTHON
 	# packing list -> "path base64-sha256" (empty for links), as qubes-adopt reads it
 	awk '
 		BEGIN { cwd = "/" }
-		/^@cwd / { cwd = $2; next }
+		/^@cwd / { if (NF != 2 || $2 !~ /^\// || $2 ~ /(^|\/)\.\.(\/|$)/) exit 1; cwd = $2; next }
 		/^@sha / { if (last != "") sha[last] = $2; next }
 		/^@/ { next }
+		/(^|\/)\.\.(\/|$)/ { exit 1 }
 		/\/$/ { next }
-		{ p = cwd "/" $0; gsub("/+", "/", p); last = p; order[++n] = p }
-		END { for (i = 1; i <= n; i++) print order[i], sha[order[i]] }' $W/$t/+CONTENTS >> $W/cand
-	[ "$pk" = $W/$t.tgz ] && rm -f $pk
+		{ if (NF != 1 || $0 ~ /^\//) exit 1; p = cwd "/" $0; gsub("/+", "/", p); last = p; order[++n] = p }
+		END { for (i = 1; i <= n; i++) print order[i], sha[order[i]] }' "$W/contents" >> "$W/cand" || exit 2
+	rm -f "$W/$t.tgz"
 done
 : > $W/list
 while read -r f want; do
+	managed "$f" || { echo "qubes-preadopt: unmanaged path" >&2; exit 2; }
 	[ -e "$f" ] || [ -L "$f" ] || continue
 	[ -d "$f" ] && [ ! -L "$f" ] && continue
 	pkg_info -q -E "$f" >/dev/null 2>&1 && continue          # owned by some package: pkg_add's business
@@ -77,11 +121,10 @@ done < $W/cand
 [ -s $W/list ] || exit 0
 mkdir -p -m 700 /var/backups/qubes-adopt || exit 1
 B=/var/backups/qubes-adopt/$(date -u +%Y%m%d%H%M%S)-$$; mkdir -m 700 $B $B/root || exit 1
-: > $B/MANIFEST
-echo "$targets" > $B/TARGETS
+# Journal the full plan before moving anything. Missing backups are harmless on replay.
+cp "$W/list" "$B/MANIFEST" && echo "$targets" > "$B/TARGETS" && : > "$B/PENDING" || exit 1
 while read -r st f; do
-	if mkdir -p "$B/root${f%/*}" && mv "$f" "$B/root$f"; then echo "$st $f" >> $B/MANIFEST
-	else echo "FAILED $f" >> $B/MANIFEST; echo "qubes-preadopt: cannot move $f" >&2; restore $B; exit 1; fi
-done < $W/list
-echo $B
-exit 0
+	mkdir -p "$B/root${f%/*}" && mv "$f" "$B/root$f" ||
+	    { echo "qubes-preadopt: cannot move $f" >&2; restore "$B"; exit 1; }
+done < "$B/MANIFEST"
+echo "$B"

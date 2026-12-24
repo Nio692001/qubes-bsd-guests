@@ -610,6 +610,16 @@ printf 'echo "`fortune`"\n' > "$W/neg-input"
 reject_unsupported "backtick fortune inside double quotes in .login" "$R/root/.login"
 
 cp -p "$W/clean-login" "$R/root/.login"
+printf '%s\n' 'f=fort; u=une; ${f}${u}' > "$W/neg-input"
+reject_unsupported "indirect command name" "$R/root/.profile"
+cp -p "$W/clean-profile" "$R/root/.profile"
+printf '%s\n' 'fortune' > "$R/root/.profile"
+printf '%s\n' '$cmd' > "$R/home/a/.profile"
+rc=0; run >/dev/null 2>&1 || rc=$?
+[ "$rc" = 20 ] && grep -qx fortune "$R/root/.profile" || exit 1
+ok "late invalid command leaves earlier profiles untouched"
+cp -p "$W/clean-profile" "$R/root/.profile"
+printf 'echo ready' > "$R/home/a/.profile"
 [ "$(run)" = 'QUIET-LOGIN OK 0' ]
 ok "restored clean profiles remain idempotent after negative suite"
 echo "TEST-QUIET-LOGIN: $pass pass, 0 fail"

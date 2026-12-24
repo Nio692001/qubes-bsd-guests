@@ -8,6 +8,16 @@
 # it exits (a shell loop under daemon(8)). Arguments as the Linux unit: 30000 KiB, 100 ms.
 . /etc/rc.subr
 
+stop_root() {
+	pkill -U 0 "$@" 2>/dev/null || [ "$?" = 1 ] || return 1
+	count=0
+	while pgrep -U 0 "$@" >/dev/null 2>&1; do
+		[ "$count" -lt 10 ] || return 1
+		sleep 1; count=$((count+1))
+	done
+}
+
+
 name="qubes_meminfo"
 desc="Qubes memory reporting to qmemman"
 rcvar="${name}_enable"
@@ -23,22 +33,25 @@ W=$P/bin/meminfo-writer
 qubes_meminfo_start()
 {
 	export XENSTORED_PATH=/dev/xen/xenstore
-	mkdir -p $R /var/log/qubes
+	mkdir -p $R /var/log/qubes || return 1
 	if [ "$(timeout 5 $P/bin/qubesdb-read /qubes-service/meminfo-writer 2>/dev/null)" != 1 ]; then
 		echo "qubes_meminfo: meminfo-writer service off (maxmem 0?); not started"
-		return 0
+		qubes_meminfo_stop
+		return $?
 	fi
+	pgrep -U 0 -F "$R/meminfo-writer.sup.pid" >/dev/null 2>&1 && return 0
+	stop_root -x meminfo-writer || return 1
 	sysctl -n dev.xen.balloon.current >/dev/null 2>&1 || echo "qubes_meminfo: warning: no xenballoon(4) in this kernel"
 	/usr/sbin/daemon -f -P $R/meminfo-writer.sup.pid -o /var/log/qubes/meminfo-writer.log \
 	    /bin/sh -c 'export XENSTORED_PATH=/dev/xen/xenstore; while :; do '$W' 30000 100000; \
-	    echo "$(date): meminfo-writer exited ($?), starting it again in 5 s"; sleep 5; done'
+	    echo "$(date): meminfo-writer exited ($?), starting it again in 5 s"; sleep 5; done' || return 1
 	echo "qubes_meminfo: started"
 }
 
 qubes_meminfo_stop()
 {
-	[ -f $R/meminfo-writer.sup.pid ] && kill $(cat $R/meminfo-writer.sup.pid) 2>/dev/null
-	pkill -U 0 -x meminfo-writer
+	[ ! -f "$R/meminfo-writer.sup.pid" ] || stop_root -F "$R/meminfo-writer.sup.pid" || return 1
+	stop_root -x meminfo-writer || return 1
 	rm -f $R/meminfo-writer.sup.pid
 }
 

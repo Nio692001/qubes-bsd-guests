@@ -31,4 +31,4 @@ while [ $more = 1 ]; do
 	set -- "$@" "$val"
 done
 [ -n "$1" ] || die "empty command"
-exec "$@"
+exec -- "$@"

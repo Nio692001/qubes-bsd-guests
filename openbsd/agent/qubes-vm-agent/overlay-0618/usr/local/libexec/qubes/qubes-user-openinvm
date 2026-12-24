@@ -20,7 +20,7 @@ me=qubes-user-openinvm
 
 die() { echo "$me: refused: $2" >&2; exit "$1"; }
 
-[ "$(id -u)" -eq 0 ] || die 77 "must be started through doas"
+[ "$(/usr/bin/id -u)" -eq 0 ] || die 77 "must be started through doas"
 if ! /usr/bin/timeout 3 "$QDB" /name >/dev/null 2>&1; then
     die 69 "qubesdb is not answering, so the netvm role can't be told"
 fi

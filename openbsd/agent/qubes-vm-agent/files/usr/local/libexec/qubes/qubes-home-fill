@@ -9,10 +9,19 @@
 RW=/rw
 t=0; [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && t=${QUBES_RW_TEST:-0}   # r18 A2: test hook only with the flag
 [ "$t" = 1 ] || mount | grep -q " on $RW " || exit 0
-[ -d /home.tmpl ] || exit 0
+[ -d /home.tmpl ] && [ ! -L /home.tmpl ] || exit 0
+[ ! -L "$RW/home" ] && mkdir -p "$RW/home" || exit 1
+tmp=
+trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 for h in /home.tmpl/*; do
-	[ -d "$h" ] || continue
-	[ -e "$RW/home/${h##*/}" ] && continue
-	mkdir -p $RW/home && cp -Rp "$h" $RW/home/ && echo "$(date) qubes-home-fill: ${h##*/} copied from /home.tmpl to $RW/home"
+	[ -d "$h" ] && [ ! -L "$h" ] || continue
+	dst=$RW/home/${h##*/}
+	if [ -e "$dst" ] || [ -L "$dst" ]; then continue; fi
+	tmp=$(mktemp -d "$RW/home/.fill.XXXXXXXX") || exit 1
+	cp -Rp "$h" "$tmp/home" || exit 1
+	[ ! -e "$dst" ] && [ ! -L "$dst" ] && mv "$tmp/home" "$dst" || exit 1
+	rmdir "$tmp" || exit 1
+	tmp=
 done
 exit 0

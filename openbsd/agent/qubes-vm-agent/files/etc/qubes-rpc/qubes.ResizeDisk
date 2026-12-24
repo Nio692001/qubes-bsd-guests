@@ -3,6 +3,6 @@
 # at the next start (OpenBSD's growfs needs the file system unmounted); root -> not supported, as upstream for an unknown layout.
 read -r disk
 case "$disk" in
-  private) : > /var/run/qubes-resize-private && logger -t qubes.ResizeDisk "private grown by dom0; /rw grows at the next start" && echo "OpenBSD: /rw grows at the next start of this qube" >&2; exit 0;;
+  private) mkdir -p /var/db/qubes && : > /var/db/qubes/qubes-resize-private || exit 1; logger -t qubes.ResizeDisk "private grown by dom0; /rw grows at the next start" && echo "OpenBSD: /rw grows at the next start of this qube" >&2; exit 0;;
   *) echo "Automatic resize of '$disk' not supported" >&2; exit 1;;
 esac

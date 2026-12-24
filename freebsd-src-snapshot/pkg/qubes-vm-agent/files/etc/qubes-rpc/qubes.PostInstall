@@ -1,8 +1,10 @@
 #!/bin/sh
 # qubes.PostInstall for BSD qubes (contract, 2026-12): as upstream v4.3.48, every executable
 # /etc/qubes/post-install.d/*.sh in name order, as root; the last one (90-*) sends the features to dom0.
+rc=0
 for script in /etc/qubes/post-install.d/*.sh; do
-	if [ -x "$script" ]; then
-		"$script"
+	if [ -f "$script" ] && [ -x "$script" ]; then
+		"$script" || rc=$?
 	fi
 done
+exit "$rc"

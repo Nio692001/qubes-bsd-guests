@@ -1,5 +1,5 @@
 #!/usr/local/bin/python3
-"""qubes-updates-proxy (2026-12-13): the updates proxy a Qubes network qube serves to
+"""qubes-updates-proxy (branch net/updates-proxy, 2026-12-13): the updates proxy a Qubes network qube serves to
 templates through qubes.UpdatesProxy, for BSD network qubes (OpenBSD, FreeBSD), which have no tinyproxy in base.
 
 Upstream (qubes-core-agent-linux v4.3.48) runs tinyproxy with network/tinyproxy-updates.conf when the Qubes service
@@ -16,7 +16,12 @@ Usage: qubes-updates-proxy [--port 8082] [--listen 127.0.0.1]
 """
 import asyncio
 import ipaddress
+import os
+import pwd
+import re
+import signal
 import socket
+import subprocess
 import sys
 import time
 
@@ -30,28 +35,51 @@ slots = asyncio.Semaphore(MAXCLIENTS)
 
 
 def log(*a):
+    a = [''.join(c if c.isprintable() else '?' for c in str(v))[:512] for v in a]
     print(time.strftime('%Y-%m-%dT%H:%M:%S'), *a, file=sys.stderr, flush=True)
+
+
+def local_addresses():
+    output = subprocess.check_output(['/sbin/ifconfig', '-a'], timeout=3, text=True)
+    addresses = set()
+    for line in output.splitlines():
+        fields = line.split()
+        if fields and fields[0] in ('inet', 'inet6'):
+            addresses.add(str(ipaddress.ip_address(fields[1].split('%')[0].split('/')[0])))
+    if not addresses:
+        raise PermissionError('no interface addresses')
+    return addresses
 
 
 async def resolve_ok(host, port):
     """the addresses for host, or raise PermissionError when any is a denied one (upstream's Filter by address)"""
-    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    infos = await asyncio.wait_for(
+        asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), TIMEOUT)
+    local = await asyncio.wait_for(asyncio.to_thread(local_addresses), TIMEOUT)
     addrs = [i[4][0] for i in infos]
     for a in addrs:
         ip = ipaddress.ip_address(a.split('%')[0])
-        if any(ip in n for n in DENY_NETS):
+        ip = getattr(ip, 'ipv4_mapped', None) or ip
+        if str(ip) in local or any(ip in n for n in DENY_NETS):
             raise PermissionError('{} -> {} is filtered'.format(host, a))
     return infos[0][4][0]
 
 
-async def pipe(r, w):
+async def pipe(r, w, activity=None):
     try:
         while True:
-            b = await asyncio.wait_for(r.read(65536), TIMEOUT)
+            try:
+                b = await asyncio.wait_for(r.read(65536), TIMEOUT)
+            except asyncio.TimeoutError:
+                if activity is not None and time.monotonic() - activity[0] < TIMEOUT:
+                    continue
+                raise
             if not b:
                 break
+            if activity is not None:
+                activity[0] = time.monotonic()
             w.write(b)
-            await w.drain()
+            await asyncio.wait_for(w.drain(), TIMEOUT)
     except (asyncio.TimeoutError, ConnectionError, OSError):
         pass
     finally:
@@ -67,39 +95,85 @@ async def reply(w, code, text):
     w.write('HTTP/1.0 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n'.format(
         code, text, len(body)).encode() + body)
     try:
-        await w.drain()
+        await asyncio.wait_for(w.drain(), TIMEOUT)
     except OSError:
         pass
 
 
 def split_hostport(hp, default):
     if hp.startswith('['):
-        h, _, rest = hp[1:].partition(']')
-        return h, int(rest[1:]) if rest.startswith(':') else default
-    h, sep, p = hp.rpartition(':')
-    if not sep or not p.isdigit():
-        return hp, default
-    return h, int(p)
+        host, end, rest = hp[1:].partition(']')
+        if not end or (rest and not rest.startswith(':')):
+            raise ValueError('invalid bracketed address')
+        ipaddress.IPv6Address(host)
+        port = rest[1:] if rest else str(default)
+    else:
+        host, sep, port = hp.partition(':')
+        if not sep:
+            port = str(default)
+    if not host or not re.fullmatch('[0-9]+', port) or not 1 <= int(port) <= 65535:
+        raise ValueError('invalid authority')
+    return host, int(port)
+
+
+TOKEN = re.compile(r"[!#$%&'*+.^_|\x60~0-9A-Za-z-]+")
+
+
+def parse_head(head):
+    lines = head.decode('latin-1').split('\r\n')
+    if lines[-2:] != ['', ''] or any('\r' in v or '\n' in v for v in lines):
+        raise ValueError('invalid line ending')
+    method, target, version = lines[0].split(' ')
+    if not TOKEN.fullmatch(method) or version not in ('HTTP/1.0', 'HTTP/1.1') or not re.fullmatch('[!-~]+', target):
+        raise ValueError('invalid request')
+    headers, length = [], None
+    for line in lines[1:-2]:
+        key, sep, value = line.partition(':')
+        if not sep or not TOKEN.fullmatch(key) or re.search(r'[\x00-\x08\x0a-\x1f\x7f]', value):
+            raise ValueError('invalid header')
+        key = key.lower()
+        if key == 'transfer-encoding':
+            raise ValueError('transfer encoding unsupported')
+        if key == 'content-length':
+            value = value.strip(' \t')
+            if length is not None or not re.fullmatch('[0-9]+', value):
+                raise ValueError('invalid length')
+            length = int(value)
+        if key not in HOP:
+            headers.append(line)
+    return method, target, headers, length or 0
+
+
+async def stream_body(reader, writer, length):
+    while length:
+        size = min(length, 65536)
+        writer.write(await asyncio.wait_for(reader.readexactly(size), TIMEOUT))
+        await asyncio.wait_for(writer.drain(), TIMEOUT)
+        length -= size
 
 
 async def handle(cr, cw):
     peer = cw.get_extra_info('peername')
-    async with slots:
+    try:
+        await asyncio.wait_for(slots.acquire(), TIMEOUT)
+    except asyncio.TimeoutError:
+        cw.close()
+        return
+    try:
         uw = None
         try:
             head = await asyncio.wait_for(cr.readuntil(b'\r\n\r\n'), TIMEOUT)
-            lines = head.decode('latin-1').split('\r\n')
-            method, target, _ = (lines[0].split(' ') + ['', ''])[:3]
-            hdrs = [l for l in lines[1:] if l]
+            method, target, hdrs, clen = parse_head(head)
             if method == 'CONNECT':
                 host, port = split_hostport(target, 443)
                 if port not in CONNECT_PORTS:
                     log('deny CONNECT', target, '(port)'); return await reply(cw, 403, 'Forbidden')
                 addr = await resolve_ok(host, port)
                 ur, uw = await asyncio.wait_for(asyncio.open_connection(addr, port), TIMEOUT)
-                cw.write(b'HTTP/1.0 200 Connection established\r\n\r\n'); await cw.drain()
+                cw.write(b'HTTP/1.0 200 Connection established\r\n\r\n'); await asyncio.wait_for(cw.drain(), TIMEOUT)
                 log('CONNECT', target, '->', addr)
-                await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+                activity = [time.monotonic()]
+                await asyncio.gather(pipe(cr, uw, activity), pipe(ur, cw, activity))
                 return
             if not target.lower().startswith('http://'):
                 log('deny', method, target, '(not an absolute http URI)'); return await reply(cw, 400, 'Bad Request')
@@ -109,32 +183,23 @@ async def handle(cr, cw):
             addr = await resolve_ok(host, port)
             ur, uw = await asyncio.wait_for(asyncio.open_connection(addr, port), TIMEOUT)
             out = ['{} /{} HTTP/1.0'.format(method, path if slash else '')]
-            have_host = False
-            clen = 0
-            for h in hdrs:
-                k, _, v = h.partition(':')
-                kl = k.strip().lower()
-                if kl in HOP:
-                    continue
-                if kl == 'host':
-                    have_host = True
-                if kl == 'content-length':
-                    clen = int(v.strip() or 0)
-                out.append(h)
+            out.extend(hdrs)
+            have_host = any(h.lower().startswith('host:') for h in hdrs)
             if not have_host:
                 out.append('Host: {}'.format(hp))
             out.append('Connection: close')
             uw.write(('\r\n'.join(out) + '\r\n\r\n').encode('latin-1'))
-            if clen:
-                uw.write(await asyncio.wait_for(cr.readexactly(clen), TIMEOUT))
-            await uw.drain()
+            await asyncio.wait_for(uw.drain(), TIMEOUT)
+            await stream_body(cr, uw, clen)
             log(method, target, '->', addr)
             await pipe(ur, cw)
         except PermissionError as e:
             log('deny', e); await reply(cw, 403, 'Filtered')
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             await reply(cw, 408, 'Request Timeout')
-        except (OSError, ValueError, UnicodeError) as e:
+        except ValueError:
+            await reply(cw, 400, 'Bad Request')
+        except (OSError, subprocess.SubprocessError) as e:
             log('error', peer, e); await reply(cw, 502, 'Bad Gateway')
         finally:
             for w in (uw, cw):
@@ -143,22 +208,77 @@ async def handle(cr, cw):
                         w.close()
                     except OSError:
                         pass
+    finally:
+        slots.release()
 
 
-async def main():
+async def serve(channel):
+    # Only the root acceptor holds the listening socket. The unprivileged
+    # worker receives connected sockets, never a copy of the listener.
+    active = set()
+    while True:
+        data, fds, _, _ = await asyncio.to_thread(socket.recv_fds, channel, 1, 1)
+        if not data:
+            return
+        client = socket.socket(fileno=fds[0])
+        client.setblocking(False)
+        reader, writer = await asyncio.open_connection(sock=client, limit=65536)
+        task = asyncio.create_task(handle(reader, writer))
+        active.add(task)
+        task.add_done_callback(active.discard)
+        if len(active) >= MAXCLIENTS:
+            await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+
+
+def main():
     global PORT, LISTEN
     a = sys.argv[1:]
     if '--port' in a:
         PORT = int(a[a.index('--port') + 1])
     if '--listen' in a:
         LISTEN = a[a.index('--listen') + 1]
-    srv = await asyncio.start_server(handle, LISTEN, PORT, limit=65536)
-    log('qubes-updates-proxy listening on {}:{}'.format(LISTEN, PORT))
-    async with srv:
-        await srv.serve_forever()
+    if LISTEN != '127.0.0.1':
+        raise ValueError('only loopback is supported')
+    with socket.create_server((LISTEN, PORT)) as listener:
+        parent, worker = socket.socketpair()
+        pid = os.fork()
+        if not pid:
+            listener.close()
+            parent.close()
+            if os.geteuid() == 0:
+                try:
+                    user = pwd.getpwnam('_qubes')
+                except KeyError:
+                    user = pwd.getpwnam('nobody')
+                os.setgroups([])
+                os.setgid(user.pw_gid)
+                os.setuid(user.pw_uid)
+                if os.geteuid() == 0:
+                    raise PermissionError('privilege drop failed')
+            asyncio.run(serve(worker))
+            return
+        worker.close()
+        listener.settimeout(1)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        try:
+            while True:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    pid = None
+                    raise SystemExit(1)
+                try:
+                    client, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                with client:
+                    socket.send_fds(parent, [b'.'], [client.fileno()])
+        finally:
+            parent.close()
+            if pid:
+                os.kill(pid, signal.SIGTERM)
+                os.waitpid(pid, 0)
 
 if __name__ == '__main__':
     try:
-        asyncio.run(main())
+        main()
     except KeyboardInterrupt:
         pass

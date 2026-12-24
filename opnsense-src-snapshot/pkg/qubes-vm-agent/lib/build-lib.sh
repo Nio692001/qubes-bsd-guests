@@ -3,7 +3,7 @@
 # (test/unit/test-build-lib.sh) can run each one on a scratch stage on FreeBSD or Linux.
 # Every function prints its reason and returns non-zero on refusal.
 #   bl_sha FILE                       sha256 (FreeBSD sha256 -q, else sha256sum)
-#   bl_opn_guest_dir ARG REPO         guest/ dir: ARG, else $OPNSENSE_GUEST_DIR, else REPO/guest or REPO/../opnsense/guest
+#   bl_opn_guest_dir ARG REPO         guest/ dir: ARG, else $OPNSENSE_GUEST_DIR, else REPO/guest
 #   bl_opn_start_hook OG H            which 50-qubes to ship: prints the path
 #   bl_opn_stage_netvm S H OG         the OPNsense net-qube runtime into stage S
 #   bl_opn_stage_xl S XLROOT          private xl + xenstore tools into S/opt/qubes/bin
@@ -12,7 +12,7 @@
 #   bl_qvhci_sysdir                   kernel sys tree for qvhci.ko: QVHCI_SYSDIR; QVHCI=0 -> "none"
 #   bl_lab_repo_files                 extra repo files omitted when LAB_REPO=0
 XENVCHAN_PIN=75418f834bbc7a949e75036b9aa4f84caa0f08673560a6850a147cfd8a1616bf
-OPN_HOOK50_PIN=380dd07fd2d12edf5436223116909fadcf3341ce0b9bead04bdedc638956de69
+OPN_HOOK50_PIN=578f03004fd57d29b2f9132e0fdb925ecd27f674063f678a0cd163c1e3702f37
 
 bl_sha() (
 	if command -v sha256 >/dev/null; then sha256 -q "$1"
@@ -23,7 +23,6 @@ bl_opn_guest_dir() {
 	if [ -n "${1:-}" ]; then echo "$1"; return 0; fi
 	if [ -n "${OPNSENSE_GUEST_DIR:-}" ]; then echo "$OPNSENSE_GUEST_DIR"; return 0; fi
 	if [ -f "$2/guest/30-qubes" ]; then (cd "$2/guest" && pwd); return 0; fi
-	if [ -d "$2/../opnsense/guest" ]; then (cd "$2/../opnsense/guest" && pwd); return 0; fi
 	echo "no OPNsense guest dir: give build-pkg.sh's 4th argument or OPNSENSE_GUEST_DIR (guest/)" >&2
 	return 1
 }
@@ -44,14 +43,14 @@ bl_opn_start_hook() {
 }
 
 # shared files from the FreeBSD flavor (hash, mode, path)
-BL_NETVM_SHARED='50be65452e442ad7c4515a8585f92d4d053259e9b50107613710da9ffce3a95b 555 /opt/qubes/bin/qubes-firewall-pf
-4ab476fdebdf01d22cdc852629a75e7bc97d7f0d4bd819a0bc7dd8d1a6bf9bbb 444 /opt/qubes/lib/python/qubesdb.py
-1c7f00bc60cbb5b6d240e46fa70815665607ccc0cb4e8f8f96eb90005c75396d 444 /opt/qubes/lib/python/qubesagent/firewall.py
-a0b8c709cc12e28af3c5feeee9756f4a821c2513df7ab2ea3e96d9f0333286d2 555 /opt/qubes/bin/qubes-updates-proxy
-7c07ef7f27c7322d5e97df7d648028f7dfb2615cf0972c607dd5443ba057ad1d 555 /etc/qubes-rpc/qubes.UpdatesProxy
+BL_NETVM_SHARED='17aaeffde14a7f07644d887ff9df734c7882a40cff9365ac3d4f14824c794723 555 /opt/qubes/bin/qubes-firewall-pf
+a9140134302b0ef08b965dcb2831d71f25721ee6da7d2cfc8c3ff62c1f16fea9 444 /opt/qubes/lib/python/qubesdb.py
+873ba8018d5ec6bc39d5468094b65c59c05d353716711e779ab7a2eff0e32cf2 444 /opt/qubes/lib/python/qubesagent/firewall.py
+6010df77ffa2ed8da83fe5e14406eb975649128a2616b58fe2dee17b57482ca6 555 /opt/qubes/bin/qubes-updates-proxy
+5f31ef4b670752d8546883408cb78879059d61e1873200f425915c5d2164ac88 555 /etc/qubes-rpc/qubes.UpdatesProxy
 a7c87604a3f99e9b18cedfb4c7aa96f6b69d32f97e76f72b231ef2714833d57a 444 /etc/qubes/rpc-config/qubes.UpdatesProxy
-a383be1e3df79329a71ab8c2e6f18605b93d6c3a75417435acfd2cffeb039cc2 555 /opt/qubes/bin/qubes-sync-time
-aeddb04085e308f49399215c0bbae3a1b46561a2ab17e9d9ae43a567717906f1 555 /etc/qubes-rpc/qubes.SetDateTime
+f52b39b243454d0e6713496072d3623cf38c5a92f100ac1ed1a8e1cdea585b68 555 /opt/qubes/bin/qubes-sync-time
+934616b6e57ac87e4cfe13a0278ffad271aa1fa45e9026bd189e2a8e3e1a7694 555 /etc/qubes-rpc/qubes.SetDateTime
 83a52a33fa1024898ae85d27b565b7dd2a14b41bfc18a59dfdc2f82a41d317d7 444 /etc/qubes/rpc-config/qubes.SetDateTime'
 
 # OPNsense net-qube runtime
@@ -181,3 +180,14 @@ bl_qvhci_sysdir() {
 
 bl_lab_repo_files() { echo /usr/local/etc/pkg/keys/qubes-extra-repo.pub /usr/local/etc/pkg/repos/qubes.conf; }
 bl_lab_repo_on() { [ "${LAB_REPO:-0}" != 0 ] && [ "${INCLUDE_LAB_REPO:-1}" != 0 ]; }
+
+# Check regular payload files only. Never print the matching contents.
+bl_release_guard() (
+	find "$1" -type f -exec sh -c '
+		for file do
+			case "$file" in *.sec) exit 1 ;; esac
+			grep -aE "/build/|-----BEGIN [A-Z ]*PRIVATE KEY-----|signify secret key" "$file" >/dev/null
+			[ "$?" = 1 ] || exit 1
+		done
+	' sh {} +
+)

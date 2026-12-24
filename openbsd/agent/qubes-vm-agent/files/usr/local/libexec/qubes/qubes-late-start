@@ -6,7 +6,7 @@
 # not "failed" in rcctl ls failed once the waiter has exited).
 w=180; [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ] && w=${QUBES_LATE_WAIT:-180}; i=0   # r18 A2: test hook only with the flag
 case "$w" in ""|*[!0-9]*) w=180 ;; esac
-while ! /usr/local/bin/qubesdb-read /name >/dev/null 2>&1; do
+while ! timeout 3 /usr/local/bin/qubesdb-read /name >/dev/null 2>&1; do
 	i=$((i + 1)); [ $i -ge $w ] && { echo "$(date) qubesdb did not answer in $w s; starting anyway"; break; }
 	sleep 1
 done
@@ -24,7 +24,7 @@ for s; do
 	[ -x /etc/rc.d/$s ] || { echo "$(date) no /etc/rc.d/$s"; continue; }
 	# the update check runs only where dom0 turned the qubes-update-check service on (its rc_pre reads qubesdb);
 	# say so instead of logging "(failed)" (0.1.6.2)
-	if [ $s = qubes_update_check ] && [ "$(/usr/local/bin/qubesdb-read /qubes-service/qubes-update-check 2>/dev/null)" != 1 ]; then
+	if [ $s = qubes_update_check ] && [ "$(timeout 3 /usr/local/bin/qubesdb-read /qubes-service/qubes-update-check 2>/dev/null)" != 1 ]; then
 		echo "$(date) $s: the qubes-update-check service is off for this qube: not started"; continue
 	fi
 	# already running (another starter, e.g. an image's rc.local line): leave it alone. For the audio agent a
@@ -32,7 +32,7 @@ for s; do
 	if /etc/rc.d/$s check >/dev/null 2>&1 || { [ $s = qubes_audio ] && pgrep -U 0 -f qubes-audio-agent >/dev/null 2>&1; }; then
 		echo "$(date) $s already running: not started again"; continue
 	fi
-	echo "$(date) start $s (qubesdb after $i s)"; /etc/rc.d/$s -f start
+	echo "$(date) start $s (qubesdb after $i s)"; /etc/rc.d/$s -f start || exit 1
 done
 # 0.1.6.7: tell dom0 again what this qube offers (qubes.PostInstall), in the background, so a missed run after an install
 # or upgrade fixes itself at the next boot (qubes-readvertise, /var/log/qubes/qubes-readvertise.log)

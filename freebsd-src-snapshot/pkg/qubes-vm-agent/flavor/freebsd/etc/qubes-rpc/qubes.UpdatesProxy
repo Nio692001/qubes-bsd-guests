@@ -4,5 +4,14 @@
 # qubes-vm-agent 0.1.4.14: only where this qube serves updates (Qubes service qubes-updates-proxy on, the proxy started by
 # qubes-netvm-setup in a network qube). Elsewhere 127.0.0.1:8082 is not the proxy: in a template it is the updates
 # forwarder (rc.d qubes_updates_proxy, inetd), which would send the call straight back out; so refuse instead.
-[ "$(/opt/qubes/bin/qubesdb-read /qubes-service/qubes-updates-proxy 2>/dev/null)" = 1 ] || { echo "qubes.UpdatesProxy: this qube does not serve updates (service qubes-updates-proxy is off)" >&2; exit 1; }
+[ "$(timeout 3 /opt/qubes/bin/qubesdb-read /qubes-service/qubes-updates-proxy 2>/dev/null)" = 1 ] || { echo "qubes.UpdatesProxy: this qube does not serve updates (service qubes-updates-proxy is off)" >&2; exit 1; }
+_qubes_proxy_root_only() {
+	local _qpo
+	_qpo=$(sockstat -46 -l -P tcp -p 8082 2>/dev/null) || return 1
+	printf '%s\n' "$_qpo" | awk 'NF >= 3 {
+		if ($(NF-1) == "127.0.0.1:8082") { if ($1 == "root") v4++; else bad++ }
+		else if ($(NF-1) == "::1:8082" || $(NF-1) == "[::1]:8082" || $(NF-1) == "*:8082") { if ($1 != "root") bad++ }
+	} END { exit !(v4 > 0 && bad == 0) }'
+}
+_qubes_proxy_root_only || exit 1
 exec nc -N 127.0.0.1 8082

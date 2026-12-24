@@ -10,7 +10,7 @@ check_series() (
 	expected=$(awk '{print $2}' "$pins") || die "read $pins"
 	actual=$(awk 'NF && !/^#/ {print}' "$dir/series") || die "read $dir/series"
 	[ -n "$expected" ] && [ "$actual" = "$expected" ] || die "unexpected patch list or order in $dir/series"
-	while read -r hash name; do
+	while read -r hash name || [ -n "$hash$name" ]; do
 		[ "$(digest "$dir/$name")" = "$hash" ] || die "changed or missing $name"
 		echo "patch ok $name"
 	done < "$pins"
@@ -18,7 +18,7 @@ check_series() (
 
 apply_series() (
 	src=$1; dir=$2; pins=$3
-	while read -r hash name; do
+	while read -r hash name || [ -n "$hash$name" ]; do
 		[ "$(digest "$dir/$name")" = "$hash" ] || die "changed or missing $name"
 		git -C "$src" apply --index --whitespace=nowarn "$dir/$name" || die "apply $name"
 	done < "$pins"

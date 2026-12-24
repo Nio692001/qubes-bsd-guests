@@ -18,7 +18,7 @@ unscoped() {
 		while (match(line, /(^|[^a-z])(pgrep|pkill) /)) {
 			line=substr(line, RSTART)
 			sub(/^[^a-z]/, "", line)
-			if (line !~ /^(pgrep|pkill)( -[A-Za-z0-9]+)* (-U 0([[:space:]]|$)|-F )/)
+			if (line !~ /^(pgrep|pkill)( -[A-Za-z0-9]+)* -U 0([[:space:]]|$)/)
 				print substr(line, 1, index(line ";", ";")-1)
 			line=substr(line, 6)
 		}

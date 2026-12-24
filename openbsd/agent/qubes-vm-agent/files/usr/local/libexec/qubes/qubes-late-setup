@@ -28,12 +28,16 @@ fi
 #    it out keeps their rc.local as it is.
 R=/etc/rc.local
 case " $L " in *" qubes_audio "*)
-	if [ -f $R ] && grep -Eq '^[^#]*/etc/rc\.d/qubes_audio[^#]*start' $R; then
+	if [ ! -L "$R" ] && [ -f "$R" ] && grep -Eq '^[^#]*/etc/rc\.d/qubes_audio[^#]*start' $R; then
 		B=${QUBES_ADOPT_BACKUP:-/var/backups/qubes-adopt-$(date -u +%Y%m%d%H%M%S)-$$}
-		mkdir -p -m 700 $B/root/etc && cp -p $R $B/root/etc/rc.local && {
-			t=$(mktemp /tmp/qubes-rclocal.XXXXXX) &&
-			sed -E 's@^([^#]*/etc/rc\.d/qubes_audio[^#]*start.*)$@# (qubes-vm-agent: started by rc.d qubes_late) \1@' $R > $t &&
-			cat $t > $R; rm -f $t
+		mkdir -p -m 700 "$B/root/etc" && cp -p "$R" "$B/root/etc/rc.local" || exit 1
+		{
+			t=$(mktemp "$R.XXXXXXXX") || exit 1
+			trap 'rm -f "$t"' EXIT
+			trap 'exit 1' HUP INT TERM
+			cp -p "$R" "$t" &&
+			sed -E 's@^([^#]*/etc/rc\.d/qubes_audio[^#]*start.*)$@# (qubes-vm-agent: started by rc.d qubes_late) \1@' "$R" > "$t" &&
+			mv -f "$t" "$R" || exit 1
 			echo "qubes-vm-agent: rc.local's audio start line commented out (rc.d qubes_late starts it); the old rc.local is in $B/root/etc"
 		}
 	fi ;;

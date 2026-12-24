@@ -48,7 +48,9 @@ else
 	[ -n "$distro" ] || distro=$(uname -s | tr 'A-Z' 'a-z')
 	[ -n "$version" ] || version=$(freebsd-version -u 2>/dev/null | sed 's/-.*//')
 fi
-fr os-distribution="$distro" os-distribution-like="$like" os-version="$version" os-eol="$eol"
+fr os-distribution="$distro" os-version="$version"
+[ -z "$like" ] || fr os-distribution-like="$like"
+[ -z "$eol" ] || fr os-eol="$eol"
 
 fr qrexec=1 os="$(uname -s)"
 if [ -e /usr/local/etc/qubes/advertise-vmexec ]; then fr vmexec=1; else fr vmexec=0; fi

@@ -8,7 +8,7 @@
 # DRYRUN=1 checks inputs without attaching or modifying an image.
 # BASE and BSUM specify the base image and its SHA-256. WORK holds the
 # image, mounts and log. XSETS contains the signed X sets and SHA256.sig.
-# REPO is the local catalogue with SHA256. KSHA pins the installed bsd.xen.
+# REPO_SHA256 pins the local REPO/SHA256 catalogue. KSHA pins the installed bsd.xen.
 # TAG and IMGNAME select the log tag and output filename stem.
 B=${BASE:?set BASE}; BSUM=${BSUM:?set BSUM}
 TAG=${TAG:-img-tmplx-obsd-rel1}; W=${WORK:?set WORK}; I=$W/${IMGNAME:-obsd-img-tmplx-rel1}.raw; M=$W/mnt; IN=${XSETS:?set XSETS}; V=vnd3
@@ -18,11 +18,30 @@ VND_ATTACHED=0 MNT_ATTACHED=0 ESP_MOUNTED=0
 mkdir -p "$W/log" "$M" || exit 1
 exec > "$W/log/mk$TAG.log" 2>&1
 set -x
+stop_readvertise() {
+	# Scope process discovery to this mounted filesystem, never the builder.
+	holders=$(fstat -f "$M") || return 1
+	pids=$(pgrep -U 0 -f '(^|/)qubes-readvertise([[:space:]]|$)'); result=$?
+	[ "$result" -le 1 ] || return 1
+	for pid in $pids; do
+		printf '%s\n' "$holders" | awk -v p="$pid" '$1=="root" && $3==p {found=1} END {exit !found}' || continue
+		kill -TERM "$pid" || return 1
+		n=0
+		while kill -0 "$pid" 2>/dev/null; do
+			[ "$n" -lt 10 ] || return 1
+			sleep 1; n=$((n+1))
+		done
+	done
+}
 fail() {
 	set +x
 	trap '' HUP INT TERM
 	echo "MKIMG-TMPLX: FAIL $1"
 	if [ "$ESP_MOUNTED" = 1 ]; then umount "$ESP" && ESP_MOUNTED=0; fi
+	if [ "$MNT_ATTACHED" = 1 ]; then
+		[ -z "${zero:-}" ] || rm -f "$zero"
+		stop_readvertise
+	fi
 	if [ "$MNT_ATTACHED" = 1 ]; then umount "$M" && MNT_ATTACHED=0; fi
 	if [ "$VND_ATTACHED" = 1 ]; then
 		if [ "$ESP_MOUNTED" = 0 ] && [ "$MNT_ATTACHED" = 0 ]; then
@@ -38,9 +57,27 @@ echo "start $(date)"
 vnconfig -l | grep -q "^$V: not in use" || fail "$V-busy"
 [ "$(sha256 -q $B)" = "$BSUM" ] || fail pin-base
 (cd $IN && signify -C -p /etc/signify/openbsd-80-base.pub -x $IN/SHA256.sig xbase80.tgz xfont80.tgz xserv80.tgz xshare80.tgz) || fail signify-x
-A=$(ls $REPO/qubes-vm-agent-[0-9]*.tgz 2>/dev/null | tail -1); G=$(ls $REPO/qubes-vm-gui-agent-[0-9]*.tgz 2>/dev/null | tail -1)
+select_package() {
+	# Release versions are dotted decimal. Reject ambiguous suffixes.
+	perl -e '
+		my ($dir,$name)=@ARGV;
+		opendir my $dh,$dir or die;
+		my @v=grep { /^\Q$name\E-[0-9]+(?:\.[0-9]+)*\.tgz$/ } readdir $dh;
+		exit 1 unless @v;
+		sub parts { my $s=shift; $s =~ s/^\Q$name\E-//; $s =~ s/\.tgz$//; return pack("N*",split /\./,$s) }
+		@v=sort { parts($b) cmp parts($a) } @v;
+		print "$dir/$v[0]\n";
+	' "$REPO" "$1"
+}
+A=$(select_package qubes-vm-agent) || fail agent-package
+G=$(select_package qubes-vm-gui-agent) || fail gui-package
 [ -n "$A" ] && [ -n "$G" ] && [ -f $REPO/SHA256 ] || fail "no-catalogue-$REPO"
-(cd $REPO && sha256 -C SHA256 *.tgz) || fail catalogue-sums
+(cd "$REPO" && sha256 -C SHA256 *.tgz) || fail catalogue-sums
+if [ -n "${REPO_KEY:-}" ]; then
+	(cd "$REPO" && signify -C -p "$REPO_KEY" -x SHA256.sig *.tgz) || fail catalogue-signature
+else
+	[ -n "${REPO_SHA256:-}" ] && [ "$(sha256 -q "$REPO/SHA256")" = "$REPO_SHA256" ] || fail catalogue-pin
+fi
 [ -z "${DRYRUN:-}" ] || { set +x; echo "MKIMG-TMPLX: dry run ok (agent ${A##*/}, gui ${G##*/})"; exit 0; }
 [ -n "${KSHA:-}" ] || fail missing-KSHA
 rm -f "$I"; cp "$B" "$I" || fail copy
@@ -54,7 +91,13 @@ if [ "${SKIP_ESP:-0}" != 1 ]; then
 	loader=$M/usr/mdec/BOOTX64.EFI
 	[ -f "$loader" ] && [ ! -L "$loader" ] && [ -s "$loader" ] || fail missing-BOOTX64.EFI
 	label=$(disklabel "$V") || fail disklabel
-	printf '%s\n' "$label" | grep -q '^[[:space:]]*i:[[:space:]]' || fail missing-esp
+	printf '%s\n' "$label" | awk '$1=="i:" && $4=="MSDOS" {ok=1} END {exit !ok}' || fail missing-esp
+	esp_range=$(printf '%s\n' "$label" | awk '$1=="i:" {print $3, $2}')
+	fdisk "$V" | awk -v range="$esp_range" '
+	    {sub(/^[[:space:]]*\*/, ""); if (toupper($2)!="EF" && toupper($2)!="0XEF") next
+	     sub(/^.*\[/, ""); sub(/\].*$/, ""); gsub(/[:-]/," ")
+	     if (($1 " " $2)==range) ok=1}
+	    END {exit !ok}' || fail esp-mbr
 	mkdir -p "$ESP" || fail mkdir-esp
 	newfs -t msdos /dev/r${V}i || fail newfs-esp
 	mount -t msdos /dev/${V}i "$ESP" || fail mount-esp
@@ -87,10 +130,18 @@ if [ -n "${FW80:-}" ]; then
     [ -s "$M/etc/firmware/iwm-8265-36" ] || fail firmware-8265
 fi
 # the packaged agent, kernel and GUI agent, signed, from a copy of the catalogue
-rm -rf $M/tmp/qrepo; mkdir -p $M/tmp/qrepo $M/tmp/qadopt; cp $REPO/*.tgz $REPO/SHA256* $M/tmp/qrepo/ 2>/dev/null; ls $M/tmp/qrepo/*.tgz >/dev/null || fail repo-copy
-tar xzf $A -C $M/tmp/qadopt sbin/qubes-adopt || fail adopt-from-agent-tgz
-chroot $M /usr/bin/env PKG_PATH=file:///tmp/qrepo/ /bin/ksh /tmp/qadopt/sbin/qubes-adopt /tmp/qrepo/${A##*/} -D unsigned || fail adopt-agent
-chroot $M /usr/bin/env PKG_PATH=file:///tmp/qrepo/ /bin/ksh /usr/local/sbin/qubes-adopt /tmp/qrepo/${G##*/} -D unsigned || fail adopt-gui
+rm -rf "$M/tmp/qrepo" "$M/tmp/qadopt" || fail repo-clean
+mkdir -p "$M/tmp/qrepo" "$M/tmp/qadopt" || fail repo-dir
+cp "$REPO"/*.tgz "$REPO"/SHA256* "$M/tmp/qrepo/" || fail repo-copy
+if [ -n "${REPO_KEY:-}" ]; then
+	(cd "$M/tmp/qrepo" && signify -C -p "$REPO_KEY" -x SHA256.sig *.tgz) || fail staged-signature
+else
+	[ "$(sha256 -q "$M/tmp/qrepo/SHA256")" = "$REPO_SHA256" ] &&
+	    (cd "$M/tmp/qrepo" && sha256 -C SHA256 *.tgz) || fail staged-digest
+fi
+tar xzf "$M/tmp/qrepo/${A##*/}" -C "$M/tmp/qadopt" sbin/qubes-adopt || fail adopt-from-agent-tgz
+chroot "$M" /usr/bin/env PKG_PATH=file:///tmp/qrepo/ /bin/ksh /tmp/qadopt/sbin/qubes-adopt "/tmp/qrepo/${A##*/}" || fail adopt-agent
+chroot "$M" /usr/bin/env PKG_PATH=file:///tmp/qrepo/ /bin/ksh /usr/local/sbin/qubes-adopt "/tmp/qrepo/${G##*/}" || fail adopt-gui
 rm -rf $M/tmp/qrepo $M/tmp/qadopt
 chroot $M /usr/sbin/pkg_info -q | grep -q "^${G##*/}" || chroot $M /usr/sbin/pkg_info -q | grep -q "^$(basename ${G%.tgz})" || fail gui-not-registered
 echo $TAG > $M/etc/qubes-tmplx-tag
@@ -100,15 +151,27 @@ echo $TAG > $M/etc/qubes-tmplx-tag
 [ "$(grep -c '^url=' $M/etc/qubes/pkg-repo.conf)" = 1 ] && grep -q '^url=$' $M/etc/qubes/pkg-repo.conf || fail pkg-repo-url-set
 # tester bug (drop 1): pkg_add -u typed in the template went direct (no netvm) and failed; only the agent's update
 # runner set the updates proxy. Login shells in a TEMPLATE now get the proxy too (app qubes have a netvm).
-grep -q "^# qubes-updates-proxy (release 2)" $M/etc/profile 2>/dev/null || printf '%s\n' \
-  "# qubes-updates-proxy (release 2): in a template, pkg_add and ftp reach the mirrors through the Qubes updates proxy" \
-  'if [ "$(/usr/local/bin/qubesdb-read /qubes-vm-type 2>/dev/null)" = TemplateVM ]; then' \
-  '	http_proxy=http://127.0.0.1:8082; https_proxy=http://127.0.0.1:8082; export http_proxy https_proxy' \
-  'fi' >> $M/etc/profile
-[ "$(grep -c '127.0.0.1:8082' $M/etc/profile)" = 1 ] || fail profile-proxy
+[ ! -L "$M/etc/profile" ] || fail linked-profile
+sed -i '' '/^# qubes-updates-proxy (release 2)/,/^fi$/d' "$M/etc/profile" || fail profile
+cat >> "$M/etc/profile" <<'PROFILE' || fail profile
+# qubes-updates-proxy (release 2)
+if [ "$(timeout 3 /usr/local/bin/qubesdb-read /qubes-vm-type 2>/dev/null)" = TemplateVM ]; then
+	. /usr/local/libexec/qubes/qubes-update-env
+fi
+PROFILE
+grep -Fqx '	. /usr/local/libexec/qubes/qubes-update-env' "$M/etc/profile" || fail profile-proxy
 ls $M/etc/signify/*-pkg.pub | sed "s|$M||"
 # release: lab leftovers of the base out (the lab AI exec service, adopt's backups of replaced base files, a lab key)
-rm -f $M/etc/qubes-rpc/ai.Exec; for k in $M/etc/signify/*.pub; do case ${k##*/} in openbsd-*) ;; *) rm -f "$k" ;; esac; done; rm -rf $M/usr/local/libexec/ai-exec $M/var/backups/qubes-adopt-*
+# Match only the retired lab service. Preserve unrelated local RPC handlers.
+retired_rpc='ai\.Exec'
+for handler in "$M"/etc/qubes-rpc/*.Exec; do
+	printf '%s\n' "${handler##*/}" | grep -Exq "$retired_rpc"; rc=$?
+	case $rc in 0) rm -f "$handler" || fail retired-rpc ;; 1) ;; *) fail rpc-check ;; esac
+done
+for k in "$M"/etc/signify/*.pub; do
+	case ${k##*/} in openbsd-*) ;; *) rm -f "$k" || fail signing-key-cleanup ;; esac
+done
+rm -rf "$M/usr/local/libexec/ai-exec" "$M"/var/backups/qubes-adopt-* || fail lab-cleanup
 for f in $M/var/log/*; do [ -f "$f" ] && : > "$f"; done
 # release: lab-only text out of two files of the base: tracker ids in comment lines (and in the one log line of
 # qubes-xnb-net) and the test machine's name. General patterns; the private build made the same edits line by line.
@@ -118,7 +181,9 @@ cleanids etc/rc.local
 set +x
 for f in usr/X11R6/bin/Xorg usr/X11R6/bin/xterm usr/X11R6/bin/setxkbmap usr/local/bin/qubes-gui usr/local/libexec/qubes/qubes-keymap usr/local/bin/qubes-icon-sender usr/local/libexec/qubes/qubes-run-xorg; do
 	[ -e $M/$f ] || fail missing-$f
-	echo "$(sha256 -q $M/$f)  /$f"
+	digest=$(sha256 -q "$M/$f") || fail "digest-$f"
+	[ "${#digest}" = 64 ] || fail "digest-$f"
+	echo "$digest  /$f"
 done
 echo "packages: $(chroot $M /usr/sbin/pkg_info -q | sort | tr '\n' ' ')"
 echo "boot kernel $(awk '$1 == "boot" {print $2; exit}' $M/etc/boot.conf 2>/dev/null)"
@@ -126,10 +191,41 @@ ls -ld $M/home | sed "s|$M||"
 df -h $M | tail -1
 # release: leftover scan (lab names, tracker ids, lab keys; printed, not fatal) and zero-fill of the free space
 # LEFTOVER_RE: what counts as lab text (the private build listed its own machine and qube names too)
-RE=${LEFTOVER_RE:-'-lab-|ai\.Exec|ai-exec|192\.168\.|(^|[^A-Za-z0-9])(sg|dv|ag|bd|rx|sc|sd|ov|rp)-[0-9]{1,3}([^0-9]|$)'}
+RE=${LEFTOVER_RE:-'-lab-|'"$retired_rpc"'|ai-exec|192\.168\.|(^|[^A-Za-z0-9])(sg|dv|ag|bd|rx|sc|sd|ov|rp)-[0-9]{1,3}([^0-9]|$)'}
 for d in etc usr/local root home var/db; do [ -d $M/$d ] && find $M/$d -type f -size -4000 | while read -r f; do case "$f" in $M/etc/examples/*|$M/etc/rpki/*|$M/etc/ldap/*|$M/etc/npppd/*|$M/usr/local/lib/python*) continue;; esac; grep -qI . "$f" 2>/dev/null || continue; grep -nE "$RE" "$f" 2>/dev/null | sed "s|^|LEFTOVER ${f#$M}:|"; done; done
-dd if=/dev/zero of=$M/ZEROFILL bs=1m 2>/dev/null; rm -f $M/ZEROFILL; sync
-# a process the packages' scripts started in the chroot can hold the mount briefly
+clean_instance() {
+	for dir in etc etc/ssh var var/db var/db/entropy boot usr usr/home rw rw/home home.tmpl root; do
+		[ ! -L "$M/$dir" ] || return 1
+	done
+	for file in "$M"/etc/ssh/ssh_host_* "$M/etc/hostid" "$M/etc/soii.key" "$M/etc/random.seed" \
+	    "$M/var/db/host.random" "$M/var/db/random.seed" "$M/boot/entropy" "$M/entropy" "$M"/var/db/entropy/*; do
+		rm -f "$file" && [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
+	done
+	if [ ! -d "$M/var/db/entropy" ]; then
+		rm -f "$M/var/db/entropy" && [ ! -e "$M/var/db/entropy" ] || return 1
+	fi
+	for parent in "$M" "$M/home" "$M/home.tmpl" "$M/usr/home" "$M/rw/home"; do
+		[ ! -L "$parent" ] || continue
+		if [ "$parent" = "$M" ]; then set -- "$M/root"; else set -- "$parent"/*; fi
+		for home do
+			[ -d "$home" ] && [ ! -L "$home" ] || continue
+			for file in "$home"/.*history "$home"/.history_* "$home"/.sh_history.*; do
+				rm -f "$file" && [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
+			done
+		done
+	done
+}
+stop_readvertise || fail readvertise
+clean_instance || fail instance-cleanup
+awk '$1=="boot" {n++; if ($2 !~ /^(hd0a:)?\/?bsd\.xen$/) bad=1} END {exit !(n==1 && !bad)}' "$M/etc/boot.conf" || fail boot-conf
+if [ "${SKIP_ESP:-0}" != 1 ]; then
+	[ "$(sha256 -q "$loader")" = "$sum" ] || fail loader-changed
+fi
+zero=$(mktemp "$M/ZEROFILL.XXXXXXXX") || fail zero-file
+if LC_ALL=C dd if=/dev/zero of="$zero" bs=1m 2>"$W/log/zero.log"; then fail zero-short; fi
+grep -Fq 'No space left on device' "$W/log/zero.log" || fail zero-fill
+rm -f "$zero" && sync || fail zero-cleanup
+zero=
 for i in 1 2 3 4 5 6; do
 	if umount "$M"; then MNT_ATTACHED=0; break; fi
 	sleep 5
@@ -138,5 +234,7 @@ done
 vnconfig -u "$V" || fail vnconfig-u
 VND_ATTACHED=0
 trap - HUP INT TERM
-echo "raw sha256 $(sha256 -q $I)"
+digest=$(sha256 -q "$I") || fail raw-sha256
+[ "${#digest}" = 64 ] || fail raw-sha256
+echo "raw sha256 $digest"
 echo "end $(date)"; echo "MKIMG-TMPLX: ok"

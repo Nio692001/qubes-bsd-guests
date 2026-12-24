@@ -30,7 +30,7 @@ if echo "$pk" | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orru
 	echo "a package failed its signature check" >&2; exit 1
 fi
 ke=$(/usr/local/libexec/qubes/qubes-kernel-errata pending) && echo "kernel errata waiting for a rebuilt bsd.xen: $ke" >&2
-if [ -n "$ke" ] || [ -n "$sp" ] || echo "$pk" | grep -Eq -- '->|^Update candidates:.*[^ ]$'; then
+if [ -n "$ke" ] || [ -n "$sp" ] || printf '%s\n' "$pk" | grep -Eq -- '->|^Update candidates:.*[^ ]$'; then
 	echo false
 else
 	echo true

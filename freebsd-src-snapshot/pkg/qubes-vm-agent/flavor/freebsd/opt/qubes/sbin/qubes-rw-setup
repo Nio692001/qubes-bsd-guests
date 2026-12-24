@@ -10,43 +10,51 @@
 # - If /rw can't be mounted, /rw is made on the root disk (lost at restart) so /home still works, and the reason is logged.
 # Run as root from rc.d qubes_rw, before qubes_agent. D, M and H can be set for a test (device, /rw, /home).
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
-D=${D:-xbd1}; M=${M:-/rw}; H=${H:-/home}
+if [ -n "${QUBES_TEST_ROOT:-}" ] && [ -f "$QUBES_TEST_ROOT/.qubes-test-hooks" ]; then
+  D=${D:-xbd1}; M=${M:-/rw}; H=${H:-/home}
+else
+  D=xbd1; M=/rw; H=/home
+fi
 log() { echo "qubes-rw-setup: $*"; logger -t qubes-rw-setup "$*"; }
 bindhome() {
-  mkdir -p $M/home $M/config
-  mount | grep -q " on $H (nullfs" && return 0
-  mount_nullfs -o nosuid $M/home $H || { log "nullfs bind of $M/home on $H failed"; return 1; }
+  mkdir -p "$M/home" "$M/config" || exit 1
+  mount | grep -Fq " on $H (nullfs" && return 0
+  mount_nullfs -o nosuid "$M/home" "$H" || { log "nullfs bind of $M/home on $H failed"; return 1; }
 }
 fallback() {
   log "fallback: $* ($M on the root disk, not kept)"
-  mkdir -p $M/home $M/config; [ -n "$(ls -A $M/home 2>/dev/null)" ] || cp -Rp $H/. $M/home/ 2>/dev/null
-  bindhome; exit 0
+  mkdir -p "$M/home" "$M/config" || exit 1; [ -n "$(ls -A "$M/home" 2>/dev/null)" ] || cp -Rp "$H/." "$M/home/" 2>/dev/null
+  bindhome; exit $?
 }
 # TRIM (2026-12-13, series 0012): when the disk can delete (blkfront got feature-discard from the backend), /rw is made
 # or switched to UFS TRIM, so a deleted file gives its blocks back to dom0's thin pool. tunefs only on the unmounted fs.
-trimok() { diskinfo -v /dev/$D 2>/dev/null | grep -q 'Yes.*TRIM/UNMAP'; }
-mkdir -p $M
-mount | grep -q "^/dev/$D on $M " && { bindhome; log "already mounted $D on $M"; exit 0; }
-[ -c /dev/$D ] || fallback "no $D"
-if ! fstyp /dev/$D 2>/dev/null | grep -qx ufs; then
-  t=$(mktemp -d /tmp/rw.XXXXXX) || fallback "mktemp failed"
-  dd if=/dev/zero of=$t/zero bs=64k count=1 2>/dev/null; dd if=/dev/$D of=$t/head bs=64k count=1 2>/dev/null
-  cmp -s $t/zero $t/head || { rm -rf $t; fallback "refused to format $D: not empty and no UFS on it"; }
-  rm -rf $t
+trimok() { diskinfo -v "/dev/$D" 2>/dev/null | grep -q 'Yes.*TRIM/UNMAP'; }
+mkdir -p "$M" || exit 1
+mount | grep -Fq "/dev/$D on $M " && { bindhome || exit 1; log "already mounted $D on $M"; exit 0; }
+[ -c "/dev/$D" ] || fallback "no $D"
+if ! fstyp "/dev/$D" 2>/dev/null | grep -qx ufs; then
+  probe=$(mktemp -d /tmp/qubes-rw.XXXXXXXX) || fallback "mktemp failed"
+  dd if="/dev/$D" of="$probe/head" bs=65536 count=1 2>/dev/null &&
+    [ "$(wc -c < "$probe/head")" -eq 65536 ] &&
+    dd if=/dev/zero of="$probe/zero" bs=65536 count=1 2>/dev/null &&
+    cmp -s "$probe/head" "$probe/zero" ||
+    { rm -rf "$probe"; fallback "refused to format $D: failed, short or nonzero read"; }
+  rm -rf "$probe"
   log "first start: formatting $D"
   tf=; trimok && tf=-t
-  newfs -U $tf -L qubesrw /dev/$D >/dev/null 2>&1 || fallback "newfs failed"
-  mount -o nosuid,noatime /dev/$D $M || fallback "mount after newfs failed"
-  mkdir -p $M/home $M/config; cp -Rp $H/. $M/home/ 2>/dev/null
-  echo "qubes-rw v1 freebsd $(date -u +%Y-%m-%dT%H:%M:%SZ)" > $M/.qubes-rw
-  bindhome || fallback "bind failed"
+  newfs -U $tf -L qubesrw "/dev/$D" >/dev/null 2>&1 || fallback "newfs failed"
+  mount -o nosuid,noatime "/dev/$D" "$M" || fallback "mount after newfs failed"
+  mkdir -p "$M/home" "$M/config" || exit 1; cp -Rp "$H/." "$M/home/" 2>/dev/null
+  printf '#!/bin/sh\n# Per-qube startup commands.\n' > "$M/config/rc.local" && chmod 755 "$M/config/rc.local" || exit 1
+  echo "qubes-rw v1 freebsd $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$M/.qubes-rw"
+  bindhome || exit 1
   log "formatted and mounted $D on $M"; exit 0
 fi
-fsck -p -t ufs /dev/$D >/dev/null 2>&1 || fsck -y -t ufs /dev/$D >/dev/null 2>&1
-if trimok && ! tunefs -p /dev/$D 2>&1 | grep -q 'trim.*enabled'; then
-  tunefs -t enable /dev/$D >/dev/null 2>&1 && log "TRIM enabled on $D" || log "tunefs -t enable $D failed"
+fsck -p -t ufs "/dev/$D" >/dev/null 2>&1 || fsck -y -t ufs "/dev/$D" >/dev/null 2>&1
+if trimok && ! tunefs -p "/dev/$D" 2>&1 | grep -q 'trim.*enabled'; then
+  tunefs -t enable "/dev/$D" >/dev/null 2>&1 && log "TRIM enabled on $D" || log "tunefs -t enable $D failed"
 fi
-mount -o nosuid,noatime /dev/$D $M || fallback "mount failed"
-[ -f $M/.qubes-rw ] || log "warning: $M has no .qubes-rw marker"
-bindhome || fallback "bind failed"
+mount -o nosuid,noatime "/dev/$D" "$M" || fallback "mount failed"
+[ -f "$M/.qubes-rw" ] || log "warning: $M has no .qubes-rw marker"
+bindhome || exit 1
 log "mounted $D on $M"

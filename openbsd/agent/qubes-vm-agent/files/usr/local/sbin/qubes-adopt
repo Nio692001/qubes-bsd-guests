@@ -40,13 +40,14 @@ mkdir -p $B/pl && (cd $B/pl && tar xzf "$PKG" +CONTENTS 2>/dev/null)
 : > $B/MANIFEST; moved=0; same=0; differs=0
 while read -r f want; do
 	[ -e "$f" ] || [ -L "$f" ] || continue
+	[ -d "$f" ] && [ ! -L "$f" ] && continue
 	pkg_info -q -E "$f" >/dev/null 2>&1 && continue          # owned by some package: pkg_add's business
 	if [ -L "$f" ]; then st=link; elif [ "$(sha256 -b -q "$f")" = "$want" ]; then st=same; same=$((same+1)); else st=differs; differs=$((differs+1)); fi
 	mkdir -p "$B/root${f%/*}" && mv "$f" "$B/root$f" || { echo "qubes-adopt: cannot move $f" >&2; st=FAILED; }
 	echo "$st $f" >> $B/MANIFEST; [ $st = FAILED ] && break; moved=$((moved+1))
 done < $B/list
 restore() {
-	while read -r st f; do [ $st = FAILED ] && continue; mkdir -p "${f%/*}"; mv "$B/root$f" "$f" || echo "qubes-adopt: could not put back $f (it is in $B/root)" >&2; done < $B/MANIFEST
+	while read -r st f; do [ $st = FAILED ] && continue; [ ! -d "$f" ] || continue; mkdir -p "${f%/*}"; mv "$B/root$f" "$f" || echo "qubes-adopt: could not put back $f (it is in $B/root)" >&2; done < $B/MANIFEST
 }
 grep -q '^FAILED ' $B/MANIFEST && { restore; echo "qubes-adopt: stopped, files put back" >&2; exit 1; }
 echo "qubes-adopt: moved $moved unowned files ($same same as the package, $differs differ) to $B/root"

@@ -84,25 +84,13 @@ for name in dot.profile dot.login; do
 	esac
 done
 
-mkdir -p "$local_skel" "$base/etc" || fail "create directories"
-for name in dot.profile dot.login; do
-	backup=$stock/$name.pre-gui10b
-	[ -f "$backup" ] || continue
-	tmp=$(mktemp "$stock/$name.XXXXXX") || fail "temporary file for $stock/$name"
-	cp -p "$backup" "$tmp" || fail "copy backup $backup"
-	[ -s "$tmp" ] && [ -r "$tmp" ] && cmp -s "$backup" "$tmp" || fail "verify backup $backup"
-	mv -f "$tmp" "$stock/$name" || fail "restore $name"
-	tmp=
-	rm -f "$backup" || fail "remove backup $backup"
-	n=$((n+1))
-done
-
 # Rewrite only unambiguous single-statement fortune login-banner constructs,
 # preserve provably harmless non-invocations, and fail closed (exit 20) on any
 # unsupported or ambiguously quoted construct without modifying the destination file.
 # Return 0 when rewritten, 10 when unchanged, and 20 when unsupported.
 quiet_login() {
-	awk -v shell="${1##*.}" '
+	source_name=${1%.pre-gui10b}
+	awk -v shell="${source_name##*.}" '
 	    function has_fortune(s) {
 	        return (s ~ /(^|[^A-Za-z0-9_])fortune([^A-Za-z0-9_]|$)/)
 	    }
@@ -302,6 +290,13 @@ quiet_login() {
 	                aws = 0
 	                last_op = 0
 	                continue
+	            }
+	            # Only inspect unquoted command words. Quoted arguments and
+	            # comments may contain the same text literally.
+	            if (c == "$" && substr(s, i+1, 1) ~ /[{A-Za-z_]/ && aws &&
+	                (sub_cmd_pos || substr(s, 1, i-1) ~ /(^|[;&|(])[[:space:]]*((if|then|elif|else|while|until|do|exec|command|!)[[:space:]]+|[A-Za-z_][A-Za-z_0-9]*=[^[:space:]]+[[:space:]]+)+$/)) {
+	                failed = 20
+	                exit 20
 	            }
 	            if (c == "#" && aws) {
 	                code = substr(s, 1, i - 1)
@@ -730,6 +725,40 @@ quiet_login() {
 	    }
 	' "$1"
 }
+
+# Check every effective input before restoring backups or changing any home.
+preflight() {
+	[ -f "$1" ] || return 0
+	rc=0
+	quiet_login "$1" >/dev/null || rc=$?
+	case $rc in 0|10) ;; *) fail_code "$rc" "unsupported fortune construct $1" ;; esac
+	case "$1" in *.profile) sh -n "$1" || fail "syntax $1" ;; esac
+}
+for name in dot.profile dot.login; do
+	if [ -f "$stock/$name.pre-gui10b" ]; then
+		# Keep the original suffix for the shell-specific scanner.
+		preflight "$stock/$name.pre-gui10b"
+	else
+		preflight "$stock/$name"
+	fi
+done
+for home do
+	preflight "$home/.profile"
+	preflight "$home/.login"
+done
+
+mkdir -p "$local_skel" "$base/etc" || fail "create directories"
+for name in dot.profile dot.login; do
+	backup=$stock/$name.pre-gui10b
+	[ -f "$backup" ] || continue
+	tmp=$(mktemp "$stock/$name.XXXXXX") || fail "temporary file for $stock/$name"
+	cp -p "$backup" "$tmp" || fail "copy backup $backup"
+	[ -s "$tmp" ] && [ -r "$tmp" ] && cmp -s "$backup" "$tmp" || fail "verify backup $backup"
+	mv -f "$tmp" "$stock/$name" || fail "restore $name"
+	tmp=
+	rm -f "$backup" || fail "remove backup $backup"
+	n=$((n+1))
+done
 
 # Build the final version beside its destination. Preserve owner and mode
 # (including read-only skeleton files), validate shell profiles, and replace only when needed.

@@ -7,6 +7,16 @@
 # /qubes-service/qubes-update-check = 1; dom0 turns it on by default), 5 min after boot and then every 2 days
 # upgrades-status-notify tells dom0 whether updates are pending (qubes.NotifyUpdates).
 . /etc/rc.subr
+
+stop_root() {
+	pkill -U 0 "$@" 2>/dev/null || [ "$?" = 1 ] || return 1
+	count=0
+	while pgrep -U 0 "$@" >/dev/null 2>&1; do
+		[ "$count" -lt 10 ] || return 1
+		sleep 1; count=$((count+1))
+	done
+}
+
 name=qubes_update_check
 rcvar=qubes_update_check_enable
 pidfile=/var/run/qubes/qubes-update-check.pid
@@ -16,15 +26,16 @@ qubes_update_check_start()
 {
 	[ "$(timeout 3 /opt/qubes/bin/qubesdb-read /qubes-service/qubes-update-check 2>/dev/null)" = 1 ] || {
 		echo "qubes_update_check: Qubes service qubes-update-check is off"; return 0; }
+	pgrep -U 0 -F "$pidfile" >/dev/null 2>&1 && return 0
 	mkdir -p /var/run/qubes
 	/usr/sbin/daemon -f -P $pidfile -o /var/log/qubes/qubes-update-check.log /bin/sh -c \
-	    'sleep ${qubes_update_check_delay:-300}; while :; do /opt/qubes/libexec/upgrades-status-notify started-by-init; sleep ${qubes_update_check_interval:-172800}; done'
+	    'sleep ${qubes_update_check_delay:-300}; while :; do /opt/qubes/libexec/upgrades-status-notify started-by-init; sleep ${qubes_update_check_interval:-172800}; done' || return 1
 	echo "qubes_update_check: started"
 }
 qubes_update_check_stop()
 {
-	[ -f $pidfile ] && pkill -F $pidfile
-	rm -f $pidfile
+	[ ! -f "$pidfile" ] || stop_root -F "$pidfile" || return 1
+	rm -f "$pidfile"
 	return 0
 }
 load_rc_config $name

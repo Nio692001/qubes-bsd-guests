@@ -8,12 +8,14 @@ mkdir -p $R /var/log/qubes
 q() { timeout 3 $P/bin/qubesdb-read "$@" 2>/dev/null; }
 echo "start $(date '+%F %T')" > $L
 if [ -f "$R/qubes-sync-time.pid" ]; then
+	if [ "$(q /qubes-service/clocksync)" != 1 ] && pgrep -U 0 -F "$R/qubes-sync-time.pid" >/dev/null 2>&1; then exit 0; fi
 	pkill -U 0 -F "$R/qubes-sync-time.pid" 2>/dev/null
 	i=0
 	while pgrep -U 0 -F "$R/qubes-sync-time.pid" >/dev/null 2>&1 && [ "$i" -lt 10 ]; do
 		sleep 1
 		i=$((i + 1))
 	done
+	[ "$i" -lt 10 ] || exit 1
 	rm -f "$R/qubes-sync-time.pid"
 fi
 if [ "$(q /qubes-service/clocksync)" = 1 ]; then
@@ -23,6 +25,6 @@ fi
 [ -x $P/bin/qubes-sync-time ] || { echo "no $P/bin/qubes-sync-time" >> $L; exit 0; }
 /usr/sbin/daemon -f -P $R/qubes-sync-time.pid -o /var/log/qubes/qubes-sync-time.log /bin/sh -c \
     'i=0; while [ $i -lt 12 ]; do /opt/qubes/bin/qubes-sync-time && { echo "$(date): boot sync ok"; break; }; i=$((i+1)); sleep 5; done
-     while sleep 21600; do /opt/qubes/bin/qubes-sync-time || echo "$(date): sync failed"; done' &&
+     while sleep 21600; do /opt/qubes/bin/qubes-sync-time || echo "$(date): sync failed"; done' || exit 1
 	echo "clock sync loop started" >> $L
 exit 0

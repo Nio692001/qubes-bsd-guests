@@ -1,19 +1,14 @@
 #!/bin/sh
 # build-pkg.sh FLAVOR AGENTS_ROOT OUTDIR [OPN_GUEST]: build the qubes-vm-agent package (2026-12, 2026-12-11
 # packaging of what sits in /opt/qubes today, first step). Runs in the FreeBSD 15.1 build host as root.
-# 0.1.4.13 (optional user-doas support): rc.d qubes_user_calls + /opt/qubes/libexec/qubes-user-calls-setup (doas for
-# user calls only with the qubes-user-doas service on, in AppVM/DispVM GUI qubes, never netvms or templates); doas.conf.qubes v3 pinned.
-# 0.1.4.15 (draft): hardened libxenvchan.so.4.21 (75418f83: calloc in server_init/client_init + non-NULL buffer/handle close guards)
-# and qubes-update-env 10 s root-listener wait loop.
-#   FLAVOR freebsd   qubes-vm-agent-<ver>.pkg for FreeBSD 15 (ABI FreeBSD:15:amd64)
-#          opnsense  qubes-vm-agent-opnsense-<ver>.pkg for OPNsense 26.7 (FreeBSD 15.1 base: an OPNsense qube reports
+#   FLAVOR opnsense  qubes-vm-agent-opnsense-<ver>.pkg for OPNsense 26.7 (FreeBSD 15.1 base: an OPNsense qube reports
 #                    15.1-RELEASE-p7); agents with private copies of the Xen libraries and bash (OPNsense's
 #                    repository has neither); AGENTS_ROOT 'none' gives the scripts-only package; see README
 #   AGENTS_ROOT      an image root that holds the built agents (/opt/qubes/bin, /opt/qubes/lib),
 #                    rc.d qubes_agent and /etc/pam.d/qrexec: from build-agents-from-source.sh
 #   OPN_GUEST        (opnsense only) the opnsense repo's guest/ dir: 30-qubes, 50-qubes, ldconfig-qubes, qubes-opnsense-wan,
 #                    and (2026-12-16) the net-qube runtime: qubes-netvm-setup-opnsense, qubes.inc, 50-qubes-newwanip. Read
-#                    only. Default: $OPNSENSE_GUEST_DIR, else ../opnsense/guest beside this repo (lib/build-lib.sh)
+#                    only. Default: $OPNSENSE_GUEST_DIR, else the local guest directory (lib/build-lib.sh)
 # Paths stay where the images have them (/opt/qubes), so rc.d scripts and existing build scripts keep
 # working; moving to hier(7) paths is a later step. Last line: BUILD-PKG OK <file> <sha256> or BUILD-PKG FAIL.
 # 0.1.4.16 / OPNsense 0.1.3.19 (2026-12-16):
@@ -40,74 +35,35 @@ FL=${1:?usage: build-pkg.sh FLAVOR AGENTS_ROOT OUTDIR [OPN_GUEST]}; AR=${2:?agen
 H=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$H/../.." && pwd)
 case $FL in
 opnsense) VER=${PKGVER:-0.1.3.20} ;;
-*) VER=${PKGVER:-$(cat "$H/VERSION")} ;;
+*) echo "unsupported flavor: $FL" >&2; exit 1 ;;
 esac
 die() { echo "BUILD-PKG FAIL: $*"; exit 1; }
 . "$H/lib/build-lib.sh" || die "lib/build-lib.sh"
 W=$(mktemp -d "${TMPDIR:-/tmp}/qva-work.XXXXXX") || die mktemp
-trap 'rm -rf "$W"' EXIT
+stageout=
+trap 'rm -rf "$W"; [ -z "$stageout" ] || rm -rf "$stageout"' EXIT
+trap 'exit 1' HUP INT TERM
 S=$W/stage
 mkdir "$S" || die stage
 mkdir -p "$OUT" || die outdir
+destination=$OUT
+stageout=$(mktemp -d "$OUT/.agent.XXXXXXXX") || die "output staging"
+OUT=$stageout
+publish() {
+	bl_release_guard "$S" || die "package content guard"
+	digest=$(sha256 -q "$P") || die "package digest"
+	[ "${#digest}" = 64 ] || die "empty package digest"
+	for sidecar in "$OUT"/*.MANIFEST "$OUT"/*.plist "$OUT"/*.files.sha256; do
+		[ -s "$sidecar" ] && mv -f "$sidecar" "$destination/" || die "publish metadata"
+	done
+	mv -f "$P" "$destination/" || die "publish package"
+	echo "BUILD-PKG OK $destination/${P##*/} $digest"
+}
 
 # 1. our files
 ( cd "$H/files" && find . -type f -o -type l ) | sed 's|^\.||' > $W/ours
 ( cd "$H/files" && tar cf - . ) | ( cd $S && tar xpf - ) || die "copy files"
 case $FL in
-freebsd)
-	NAME=qubes-vm-agent; ABI=FreeBSD:15:amd64; ARCH=freebsd:15:x86:64
-	cc -O2 -g0 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie -D_FORTIFY_SOURCE=2 \
-	    -o $S/opt/qubes/bin/qubes-vmexec "$H/src/qubes-vmexec.c" || die "cc qubes-vmexec"
-	strip $S/opt/qubes/bin/qubes-vmexec
-	# 0.1.4.3: qubes-setup-network from guest/qubes-setup-network (stops dhclient on the Qubes vif, IPv6;
-	# 0.1.4.2 shipped dbf4ef23) and rc.d qubes_agent v8.3 from rc.d/qubes_agent (qrexec-agent
-	# --no-fork-server, refuses to start while a fork server or its socket remains; 8.2 came from AGENTS_ROOT), both pinned
-	install -m 755 "$REPO/guest/qubes-setup-network" $S/opt/qubes/bin/qubes-setup-network || die "qubes-setup-network"
-	[ "$(sha256 -q $S/opt/qubes/bin/qubes-setup-network)" = c6cf6c99c463e69d03f4e411e629569ea2d92ecf67caabbde5b2b072a261e744 ] || die "qubes-setup-network pin mismatch (want c6cf6c99)"
-	# 0.1.4.9: shared FreeBSD guest files owned by the package (555 scripts, 444 data, root:wheel).
-	# 0.1.4.10: rc.d qubes_rw_late without its updates forwarder (qubes_updates_proxy is the sole forwarder),
-	# and /etc/inetd.conf.qubes-updates is no longer shipped. Behaviour unchanged: rc.d defaults keep services
-	# off until enabled in rc.conf.
-	# 0.1.4.14: + net-qube files (FreeBSD netvm scripts): qubes-dns-watch, qubes-ipv6-privacy, qubes-wifi-mac,
-	# qubes-updates-proxy, qubes.UpdatesProxy (+ guard refusing unless qubes-updates-proxy is on so a template's
-	# forwarder on 8082 never loops), and its rpc-config; qubes-rw-setup; qubes-netvm-setup, qubes-uplink and
-	# qubes-dns-watch with pgrep/pkill -U 0; qubes-wifi-mac v3 and matching qubes-uplink (network name on stdin).
-	# The dhclient hook is /opt/qubes/etc/dhclient-exit-hooks.qubes, sourced by one line post-install adds to
-	# /etc/dhclient-exit-hooks and pre-deinstall removes. Each network script acts only in its role
-	# (netvm: /qubes-netvm-gateway; sys-net: no /qubes-ip and a card).
-	( cd "$H/flavor/freebsd" && tar cf - . ) | ( cd $S && tar xpf - ) || die "copy freebsd flavor"
-	while read -r h m f; do
-		[ -f $S$f ] && [ "$(sha256 -q $S$f)" = "$h" ] || die "shared file $f is not $(echo $h | cut -c1-8)"
-		chmod $m $S$f || die "mode $f"
-	done <<'EOSHARE'
-3c53c9f2c12a823589d6b4f354cffa8c4d82fe375f8094da5e2632268d6358ae 555 /etc/qubes-rpc/qubes.SetDateTime
-83a52a33fa1024898ae85d27b565b7dd2a14b41bfc18a59dfdc2f82a41d317d7 444 /etc/qubes/rpc-config/qubes.SetDateTime
-0168161a3322ac7ea3ade21822731ac415da5c9787749918a9ce2f9a54c66eff 555 /opt/qubes/bin/qubes-sync-time
-5784c057a2b4841c871b77346c8dfc85f4baebcaa1e61710fb8d58f2c34faf19 555 /usr/local/etc/rc.d/qubes_sync_time
-977179f4bd8d2ed15effb9e073eff67532929e217a6aa170692ebce27db2b2a3 555 /opt/qubes/sbin/qubes-rw-setup
-2a95ea041f80f1715c25e2f8cfd713383ed7e54c03e6cd1b97d6583247a42ad5 555 /opt/qubes/sbin/qubes-set-timezone
-a99c6744cf67d35ec396c91ded8c3bd5672be9da77611c154eeb68c71311d33b 555 /usr/local/etc/rc.d/qubes_rw
-7bb69b1cf0d48b89c1a80b13aef3fd3687c1232c60c2533d00d5d0e0641f39df 555 /usr/local/etc/rc.d/qubes_rw_late
-f34f1f55f7d6d50e70023b9e65ea38deb318c9dd15691358d6b018a9eac6dffc 444 /usr/local/etc/pkg/repos/qubes-proxy.conf
-addde005548b3c5c9c6f63d56c8f019ea7c711c647cb34ddc9943425357b3131 555 /opt/qubes/bin/qubes-netvm-setup
-50be65452e442ad7c4515a8585f92d4d053259e9b50107613710da9ffce3a95b 555 /opt/qubes/bin/qubes-firewall-pf
-cea5914e2f2c3dfd7cbb590cf69dd480c25d2e3e90c619007423437cc7b061e4 555 /opt/qubes/bin/qubes-uplink
-43799c6b2182a1f01ad09dfdf9aa4dcf99bd853832abb963f6a6871b0de66d71 555 /opt/qubes/bin/qubes-dns-watch
-efc6c2fc4c1a61255db72433658b74ac772e4f8611de8ac066ec7b591f71916a 555 /opt/qubes/bin/qubes-ipv6-privacy
-0dc5c8376f1e5a9a8982d7bcd69e5fbc12852f41177a5bac16548c3eb8148191 555 /opt/qubes/bin/qubes-wifi-mac
-754e95604c08e5b6bd0b00389fe46d65bb39340121c220a1bde94e9eb06228ad 555 /opt/qubes/bin/qubes-updates-proxy
-d4072319a79aea82e80142a78fa2888857a279ef3fbf34ad79811e24ecd1f611 555 /etc/qubes-rpc/qubes.UpdatesProxy
-a7c87604a3f99e9b18cedfb4c7aa96f6b69d32f97e76f72b231ef2714833d57a 444 /etc/qubes/rpc-config/qubes.UpdatesProxy
-9830ae645338260c1f818a07d1c583de056bc06d287877e35011ad93d5be6ab6 444 /opt/qubes/etc/dhclient-exit-hooks.qubes
-3f2285605490b1829d7e6f43a997fd00f9c5029224132c3e587294235ef221e1 444 /opt/qubes/lib/python/qubesdb.py
-1c7f00bc60cbb5b6d240e46fa70815665607ccc0cb4e8f8f96eb90005c75396d 444 /opt/qubes/lib/python/qubesagent/firewall.py
-1e481a2193fe139ee72f255f236b2f70e8a40d3ba0b8b5a712b1a0afdc5d2b87 555 /etc/xen/scripts/vif-route-qubes
-EOSHARE
-	chmod 555 $S/opt/qubes/bin/qubes-setup-network || die "qubes-setup-network 555"
-	install -m 555 "$H/rc.d/qubes_agent" $S/usr/local/etc/rc.d/qubes_agent || die "rc.d qubes_agent"
-	# 0.1.4.9: v8.3 with pgrep -U 0 fork-server checks (pin efbc2f9f)
-	[ "$(sha256 -q $S/usr/local/etc/rc.d/qubes_agent)" = efbc2f9f3fd7481a7112c21fe45b19514059c03e7745a51f184d0337aaf9aeb2 ] || die "rc.d qubes_agent is not v8.3+pgrep-U0 (efbc2f9f)"
-	;;
 opnsense)
 	NAME=qubes-vm-agent-opnsense; ABI=FreeBSD:15:amd64; ARCH=freebsd:15:x86:64
 	OG=$(bl_opn_guest_dir "$OG" "$REPO") || die "opnsense needs OPN_GUEST (the opnsense repo's guest/)"
@@ -117,16 +73,15 @@ opnsense)
 	( cd "$H/flavor/opnsense" && tar cf - . ) | ( cd $S && tar xpf - ) || die "copy opnsense flavor"
 	mkdir -p $S/usr/local/etc/rc.syshook.d/early $S/usr/local/libdata/ldconfig
 	sh -n "$OG/30-qubes" && install -m 755 "$OG/30-qubes" $S/usr/local/etc/rc.syshook.d/early/30-qubes || die "30-qubes"
-	# 0.1.3.13 : the early hook stops root's qubesdb-daemon only (opnsense e48ac03's line has no -U 0)
-	sed -i '' 's/^pkill -x qubesdb-daemon; (nohup/pkill -U 0 -x qubesdb-daemon; (nohup/' $S/usr/local/etc/rc.syshook.d/early/30-qubes
-	grep -q '^pkill -U 0 -x qubesdb-daemon; (nohup' $S/usr/local/etc/rc.syshook.d/early/30-qubes || die "30-qubes L6 line"
+	# The hardened early hook has its own start/stop checks. Do not rewrite it.
+	[ "$(sha256 -q "$S/usr/local/etc/rc.syshook.d/early/30-qubes")" = 754ef3d5f8617ac0fadcacda965d15a9f8b03d37c2c78db644c64a7f9e022195 ] || die "30-qubes pin mismatch"
 	# 0.1.3.19: from OG when OG's copy is the pinned v5, else opn-guest/ (OPN_START_HOOK=guest: OG's copy, unpinned)
 	h50=$(bl_opn_start_hook "$OG" "$H") || die "50-qubes"
 	install -m 755 "$h50" $S/usr/local/etc/rc.syshook.d/start/50-qubes || die "install 50-qubes"
-	# 0.1.3.19: v5 uses pkill -U 0 on qubesdb-sup.pid; pinned as 380dd07f
-	[ "${OPN_START_HOOK:-pinned}" = guest ] || [ "$(sha256 -q $S/usr/local/etc/rc.syshook.d/start/50-qubes)" = 380dd07fd2d12edf5436223116909fadcf3341ce0b9bead04bdedc638956de69 ] || die "50-qubes pin mismatch"
+	# 0.1.3.19: v5 uses pkill -U 0 on qubesdb-sup.pid; pinned as 578f0300
+	[ "${OPN_START_HOOK:-pinned}" = guest ] || [ "$(sha256 -q $S/usr/local/etc/rc.syshook.d/start/50-qubes)" = 578f03004fd57d29b2f9132e0fdb925ecd27f674063f678a0cd163c1e3702f37 ] || die "50-qubes pin mismatch"
 	# 0.1.3.17+: net-qube script is vif-route-qubes v5 (qubes-opn-netvm also recognizes v4)
-	[ "$(sha256 -q $S/usr/local/share/qubes/netvm/vif-route-qubes)" = 38fd906cd9181fc8cb7056bc2d7035d17f9782b8189411d2a00eb6a8602097d8 ] || die "netvm/vif-route-qubes pin mismatch"
+	[ "$(sha256 -q $S/usr/local/share/qubes/netvm/vif-route-qubes)" = 57ea302d65161c96cb8d556e21cb59458554989581641337f83a9f4978e8ee0d ] || die "netvm/vif-route-qubes pin mismatch"
 	install -m 644 "$OG/ldconfig-qubes" $S/usr/local/libdata/ldconfig/qubes || die "ldconfig-qubes"
 	install -m 555 "$OG/qubes-opnsense-wan" $S/opt/qubes/bin/qubes-opnsense-wan || die "qubes-opnsense-wan"
 	chmod 444 $S/usr/local/share/qubes/usb-policy.default || die "usb-policy.default"
@@ -188,13 +143,22 @@ if [ $FL = opnsense ]; then
 	install -m 755 /usr/local/bin/bash $S/opt/qubes/bin/bash || die bash
 	# 0.1.3.19: private xl + xenstore tools before the library pass, so their libraries come along
 	bl_opn_stage_xl $S "${XL_TOOLS_ROOT:-/usr/local}" || die "private xl"
+	# Build before ldd so the private libraries include the writer's dependencies.
+	(cd "$REPO/guest/meminfo" && [ -s SHA256SUMS ] &&
+	    awk 'NF!=2 || ($2!="meminfo-writer.c" && $2!="qubes_meminfo") || seen[$2]++ {exit 1} END {if(NR!=2) exit 1}' SHA256SUMS &&
+	    while read -r want f || [ -n "$want$f" ]; do [ "$(sha256 -q "$f")" = "$want" ] || exit 1; done < SHA256SUMS) || die "guest/meminfo SHA256SUMS"
+	cc -O2 -Wall -Wextra -Werror -I/usr/local/include -o $S/opt/qubes/bin/meminfo-writer "$REPO/guest/meminfo/meminfo-writer.c" \
+	    -L/usr/local/lib -Wl,-rpath,/opt/qubes/lib:/usr/local/lib -lxenstore -lkvm || die "cc meminfo-writer"
+	strip "$S/opt/qubes/bin/meminfo-writer" || die "strip meminfo-writer"
 	: > "$W/dependencies"
 	for x in "$S"/opt/qubes/bin/* "$S"/opt/qubes/lib/*.so*; do
 		[ -L "$x" ] && continue
 		case $(file -b "$x") in *ELF*) ;; *) continue ;; esac
 		LD_LIBRARY_PATH=$S/opt/qubes/lib ldd -f '%p\n' "$x" >> "$W/dependencies" || die "ldd $x"
 	done
-	grep '^/usr/local/lib/' "$W/dependencies" | sort -u > "$W/privlibs"
+	grep '^/usr/local/lib/' "$W/dependencies" > "$W/matches"; grc=$?
+	[ "$grc" -lt 2 ] || die "private library search"
+	sort -u "$W/matches" > "$W/privlibs" || die "private library list"
 	[ -s $W/privlibs ] || die "no private libraries found"
 	# Resolve dependencies to a fixed point. Never replace an agent library
 	# with a host copy discovered through a different executable.
@@ -206,7 +170,9 @@ if [ $FL = opnsense ]; then
 			install -m 755 "$(realpath "$l")" "$dest" || die "lib $l"
 			LD_LIBRARY_PATH=$S/opt/qubes/lib ldd -f '%p\n' "$dest" >> "$W/nextlibs" || die "ldd $l"
 		done < "$W/privlibs"
-		grep '^/usr/local/lib/' "$W/nextlibs" | sort -u > "$W/privlibs" || die "private library list"
+		grep '^/usr/local/lib/' "$W/nextlibs" > "$W/matches"; grc=$?
+		[ "$grc" -lt 2 ] || die "private library search"
+		sort -u "$W/matches" > "$W/privlibs" || die "private library list"
 	done
 	sed -i '' 's#^exec /usr/local/bin/bash$#exec /opt/qubes/bin/bash#' $S/etc/qubes-rpc/qubes.VMShell $S/etc/qubes-rpc/qubes.VMRootShell
 	grep -q '^exec /opt/qubes/bin/bash$' $S/etc/qubes-rpc/qubes.VMShell || die "VMShell bash path"
@@ -214,15 +180,6 @@ if [ $FL = opnsense ]; then
 fi
 fi
 
-# 2b. meminfo-writer (memory reporting to qmemman, guest/meminfo): libxenstore from
-#     /opt/qubes/lib (OPNsense's private copy) or /usr/local/lib (FreeBSD's xen-tools), libkvm from base
-if [ "$AR" != none ]; then
-	(cd "$REPO/guest/meminfo" && while read -r want f; do [ "$(sha256 -q $f)" = "$want" ] || exit 1; done < SHA256SUMS) || die "guest/meminfo SHA256SUMS"
-	cc -O2 -Wall -Wextra -Werror -I/usr/local/include -o $S/opt/qubes/bin/meminfo-writer "$REPO/guest/meminfo/meminfo-writer.c" \
-	    -L/usr/local/lib -Wl,-rpath,/opt/qubes/lib:/usr/local/lib -lxenstore -lkvm || die "cc meminfo-writer"
-	strip $S/opt/qubes/bin/meminfo-writer
-	[ $FL = opnsense ] || install -m 555 "$REPO/guest/meminfo/qubes_meminfo" $S/usr/local/etc/rc.d/qubes_meminfo
-fi
 # 2d'. USB attach (0.1.4.5): qvhci.ko (a software USB host controller, /dev/qvhci) built from src/usb against
 #     QVHCI_SYSDIR (the target's kernel sources: FreeBSD 15.1 release <opnsense-src>/sys by default; OPNsense:
 #     the opnsense/src sys tree), qvhci-import (the USBIP bridge on the qrexec stream) and qubes.USBAttach /
@@ -258,12 +215,6 @@ rcdefaults=
 # ours have none) is moved to /var/backups/qubes-hooks-<time>/, not deleted.
 # 0.1.4.14 (FreeBSD): the dhclient exit hook line (see the flavor copy above)
 dhpost=; dhpre=
-[ $FL = freebsd ] && dhpost='H="$R/etc/dhclient-exit-hooks"; Q=/opt/qubes/etc/dhclient-exit-hooks.qubes
-[ -f "$H" ] && [ "$(sha256 -q "$H")" = 9830ae645338260c1f818a07d1c583de056bc06d287877e35011ad93d5be6ab6 ] && rm -f "$H"
-grep -qF "$Q" "$H" 2>/dev/null || printf "%s\n" "[ -f $Q ] && . $Q   # qubes-vm-agent: Qubes network qube hook (removed with the package)" >> "$H"
-' && dhpre='H="$R/etc/dhclient-exit-hooks"; Q=/opt/qubes/etc/dhclient-exit-hooks.qubes
-if grep -qF "$Q" "$H" 2>/dev/null; then grep -vF "$Q" "$H" > "$H.qubes-tmp"; if [ -s "$H.qubes-tmp" ]; then cat "$H.qubes-tmp" > "$H"; else rm -f "$H"; fi; rm -f "$H.qubes-tmp"; fi
-'
 opnpost=
 [ $FL = opnsense ] && opnpost='B="$R/var/backups/qubes-hooks-$(date +%Y%m%d%H%M%S)"
 for f in "$R"/usr/local/etc/rc.syshook.d/early/*qubes*.* "$R"/usr/local/etc/rc.syshook.d/start/*qubes*.* "$R"/usr/local/etc/rc.syshook.d/newwanip/*qubes*.* "$R"/etc/qubes-rpc/*.pkgsave "$R"/etc/qubes/rpc-config/*.pkgsave; do
@@ -276,30 +227,6 @@ for f in "$R"/opt/qubes/bin/*.v1 "$R"/opt/qubes/bin/*.pkgsave "$R"/opt/qubes/lib
 case " OURS_AGENT_FILES " in *" $b "*) d="$B/$(dirname $b | tr / -)"; mkdir -p "$d" && mv "$f" "$d/" && echo "qubes-vm-agent: moved $f to $d (a copy of a file this package now owns)" ;; esac
 done; true
 '
-[ $FL = freebsd ] && rcdefaults='rc="$R/etc/rc.conf"; on=
-for v in qubes_ready_enable qubes_update_check_enable qubes_updates_proxy_enable qubes_readvertise_enable qubes_meminfo_enable; do grep -q "^$v=" "$rc" 2>/dev/null || { sysrc -f "$rc" "$v=YES" >/dev/null; on="$on ${v%_enable}"; }; done
-[ -n "$on" ] && echo "qubes-vm-agent: turned on (rc.conf, from the next start):$on"; true
-'
-if [ $FL = freebsd ] && [ -n "${AUDIO:-}" ]; then
-	for x in 57d4cf1309d03449c2fd12f4d6108ca1687ff1338d3f7a11ce403f29fcd8ad15:v34/out/fbsd-qubes-audio-agent-v34:opt-x:usr/local/libexec/qubes/qubes-audio-agent:755 \
-	         cffb33344ea908de44f8d1533bccf5629040018637df909d1241dd299a6b3ce4:virtual_oss/virtual_oss:opt-x:usr/local/libexec/qubes/virtual_oss:755 \
-	         01945631e0ab8d6425b989033f5bc596c597f4bc513363659b4267a6f4a6c354:v31/out/aucat:opt-x:usr/local/bin/aucat:755 \
-	         4dd53cfc36610820b01bdb15e038a72ba64954c3ba980cdf651979948af52917:v3/rc/freebsd/qubes_audio:opt-x:usr/local/etc/rc.d/qubes_audio:555; do
-		h=${x%%:*}; r=${x#*:}; src=${r%%:opt-x:*}; r=${r#*:opt-x:}; dst=${r%:*}; m=${r##*:}
-		[ "$(sha256 -q "$AUDIO/$src")" = "$h" ] || die "audio hash $src"
-		mkdir -p $S/$(dirname $dst) && install -m $m "$AUDIO/$src" $S/$dst || die "audio $dst"
-	done
-	# 0.1.4.9 : the audio rc.d finds root's audio agent only (pkill/pgrep -U 0); audio-agent 4dd53cfc -> 4e6ab338
-	a=$S/usr/local/etc/rc.d/qubes_audio
-	sed -e 's|^\tpkill -xf "\$command -f qubes/\.\*" 2>/dev/null$|\tpkill -U 0 -xf "$command -f qubes/.*" 2>/dev/null|' \
-	    -e 's|^\tif pgrep -f "^\$command" >/dev/null; then$|\tif pgrep -U 0 -f "^$command" >/dev/null; then|' $a > $W/qa && install -m 555 $W/qa $a || die "audio rc L6"
-	[ "$(sha256 -q $a)" = 4e6ab3383e9c87d593f57ea9ff8e8ad9a8607e4033fe17bec89853e4ca7003bc ] || die "audio rc L6 (want 4e6ab338)"
-	audiopost='rc="$R/etc/rc.conf"
-for kv in qubes_audio_enable=YES qubes_audio_mic=YES qubes_audio_oss_mic=NO; do grep -q "^${kv%%=*}=" "$rc" || sysrc -f "$rc" "$kv" >/dev/null; done
-grep -qE "^kld_list=.*cuse" "$rc" || sysrc -f "$rc" kld_list+=cuse >/dev/null
-echo "qubes-vm-agent: the audio agent (qubes_audio) is not started or restarted now: takes effect after the qube restarts"
-'
-fi
 if [ "$AR" = none ]; then
 	rm -f $S/usr/local/etc/rc.d/qubes_meminfo $S/usr/local/etc/rc.syshook.d/start/55-qubes-meminfo
 fi
@@ -334,15 +261,6 @@ deps=; pre=
 [ -x "${PKG_ROOTDIR:-}/opt/qubes/bin/qrexec-agent" ] || { echo "needs the Qubes agents in /opt/qubes"; exit 1; }
 EOS
 '
-[ $FL = freebsd ] && for d in bash xen-tools; do
-	ov=$(pkg -r "$AR" query '%o %v' $d 2>/dev/null) || {
-		# 0.1.4.16: a from-source agents root is a staging tree, not an image: the deps the agents were built against are
-		# the build host's
-		[ "${FROM_SOURCE:-1}" = 1 ] && ov=$(pkg query '%o %v' $d 2>/dev/null) && echo "dep $d: from the build host (FROM_SOURCE=1)"; } || die "dep $d not in $AR"
-	deps="$deps  \"$d\": { origin: \"${ov% *}\", version: \"${ov#* }\" },
-"
-done
-
 ours_agent=$(cd $S && find opt/qubes/bin opt/qubes/lib usr/local/bin \( -type f -o -type l \) 2>/dev/null | sed 's|^|/|' | sort | tr '\n' ' ')
 opnpost=$(printf '%s' "$opnpost" | sed "s|OURS_AGENT_FILES|$ours_agent|")
 # 4. manifest and plist
@@ -384,20 +302,6 @@ EOS
 EOM
 # 0.1.4.3: no file group or world writable (the builder checkout's umask 002 gave 0664, so a wheel user could swap
 # the repo key); the repo key and the repo config are 0444 root:wheel (plist owner is root,wheel for every file)
-# 0.1.4.7: optional F3 user-level qrexec tools (FreeBSD flavor only, not OPNsense): staged tree F3TAR
-# (default none, pinned): qvm-copy (+ qvm-move hard link), qvm-open-in-vm (+ qvm-open-in-dvm hard link),
-# qfile-agent, qopen-in-vm, qubes-fs-tree-check and the root wrappers qubes-user-filecopy/openinvm/openurl,
-# 0555; doas.conf.qubes a 0644 reference copy only: the package never writes a doas.conf. F3TAR=none leaves them out.
-# v3 (0a070ed4): + qubes-user-iconupdater root wrapper (no arguments, target dom0, service qubes.WindowIconUpdater).
-if [ $FL = freebsd ] && [ "${F3TAR:-none}" != none ]; then
-	F3TAR=${F3TAR:-none}
-	[ "$(sha256 -q $F3TAR)" = 0a070ed4a25df9486eaf6a7d4cd29cd8e1f0c7cd3dae56de6d05d01f3928952f ] || die "user-tools tree pin (want 0a070ed4)"
-	[ -n "$(tar -tf $F3TAR ./usr/local/libexec/qubes/qubes-user-iconupdater 2>/dev/null)" ] || die "user-tools tree without qubes-user-iconupdater"
-	tar -xpf $F3TAR -C $S ./usr/local || die "user-tools tree"
-	find $S/usr/local/bin $S/usr/local/libexec/qubes -type f \( -name 'qvm-*' -o -name qfile-agent -o -name qopen-in-vm -o -name qubes-fs-tree-check -o -name 'qubes-user-*' \) -exec chmod 555 {} + || die "user-tools modes"
-	[ "$(stat -f %i $S/usr/local/bin/qvm-copy)" = "$(stat -f %i $S/usr/local/bin/qvm-move)" ] && [ "$(stat -f %i $S/usr/local/bin/qvm-open-in-vm)" = "$(stat -f %i $S/usr/local/bin/qvm-open-in-dvm)" ] || die "user-tools hard links"
-	[ ! -e $S/etc/doas.conf ] && [ ! -e $S/usr/local/etc/doas.conf ] || die "a doas.conf in the package"
-fi
 chmod -R go-w $S || die "chmod go-w"
 # 0.1.4.16: LAB_REPO=0 / INCLUDE_LAB_REPO=0 leaves any extra repository key and repo config out of the package
 # (the file-list guard is told via KEEP_OUT)
@@ -413,9 +317,6 @@ if [ "${MODES555:-0}" = 1 ]; then
 	find $S -type f ! \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 444 {} + || die "chmod 444"
 fi
 [ -f $S/usr/local/share/qubes/doas.conf.qubes ] && { chmod 644 $S/usr/local/share/qubes/doas.conf.qubes || die "doas.conf.qubes 0644"; }   # 0.1.4.7: reference copy 0644
-# 0.1.4.13: doas.conf.qubes ships as the tree's v3, unchanged (b6439518): qubes-user-calls-setup installs it as the whole
-# /usr/local/etc/doas.conf, and the wrappers and the self-check compare against it
-[ $FL = freebsd ] && [ "${F3TAR:-}" != none ] && { [ "$(sha256 -q $S/usr/local/share/qubes/doas.conf.qubes)" = b643951813de026839f6ecb7a122382383cece08ca89f4c58fac2419139fdd05 ] || die "doas.conf.qubes is not v3 b6439518"; }
 for f in usr/local/etc/pkg/keys/qubes-extra-repo.pub usr/local/etc/pkg/repos/qubes.conf; do
 	[ -f $S/$f ] || continue; chmod 444 $S/$f || die "chmod 444 $f"
 done
@@ -436,18 +337,19 @@ P=$OUT/$NAME-$VER.pkg
 # OPNsense 26.7's pkg is 2.3.1: it cannot read pkg 2.9's per-file manifest objects and segfaults after extracting;
 # the OPNsense package gets the plain manifest form (repo/legacy-manifest.sh)
 if [ $FL = opnsense ] && [ "${LEGACY:-1}" = 1 ]; then lo=$(sh "$H/repo/legacy-manifest.sh" "$P") || { echo "$lo"; die legacy-manifest; }; echo "$lo" | tail -2; fi
-cp $W/+MANIFEST "$OUT/$NAME-$VER.MANIFEST"; cp $W/plist "$OUT/$NAME-$VER.plist"
-( cd $S && find . -type f | sort | xargs sha256 -r ) > "$OUT/$NAME-$VER.files.sha256"
+cp "$W/+MANIFEST" "$OUT/$NAME-$VER.MANIFEST" && cp "$W/plist" "$OUT/$NAME-$VER.plist" || die metadata
+(cd "$S" && find . -type f > "$W/check.raw" &&
+    sort "$W/check.raw" > "$W/check.list" && [ -s "$W/check.list" ] &&
+    while IFS= read -r path; do sha256 -r "$path" || exit 1; done < "$W/check.list") > "$OUT/$NAME-$VER.files.sha256" || die checksums
 echo "files: $(wc -l < $W/files | tr -d ' '), ours: $(wc -l < $W/ours | tr -d ' ')"
 # 2026-12-13: no file of the previous released package may go missing unnoticed (OpenBSD 0.1.6.12/0.1.6.13 lost the audio
-# agent when AUDIO= was not set). PREVPKG (default per flavor: the release the templates run) is compared by file list
+# agent when AUDIO= was not set). Compare the file list against PREVPKG unless explicitly set to none
 # (pkg query -F %Fp); an intended removal must be named in KEEP_OUT (absolute paths, space separated). A file swapped for
 # another one with the same name (the 0.1.4.12 libxenvchan) is the pins' job (XENVCHAN, audio, F3 tree hashes above).
-dp=none
-PREVPKG=${PREVPKG:-$dp}; KEEP_OUT=${KEEP_OUT:-}
+PREVPKG=${PREVPKG:?set PREVPKG or explicitly use none}; KEEP_OUT=${KEEP_OUT:-}
 if [ "$PREVPKG" = none ]; then
 	echo "file-list guard: skipped (PREVPKG=none)"; echo "mode guard: skipped (PREVPKG=none)"
-	echo "BUILD-PKG OK $P $(sha256 -q "$P")"; exit 0
+	publish; exit 0
 fi
 [ -f "$PREVPKG" ] || die "PREVPKG $PREVPKG missing (the previous released package, for the file-list guard)"
 pkg query -F "$PREVPKG" '%Fp' > $W/prev.raw || die "pkg query failed on $PREVPKG"
@@ -470,4 +372,4 @@ MODE_OK=${MODE_OK:-}
 mchg=$(LC_ALL=C join $W/prev.modes $W/new.modes | awk '$2 != $3 {print $1 ":" $2 "->" $3}' | while read -r l; do case " $MODE_OK " in (*" ${l%%:*} "*) ;; (*) echo "$l" ;; esac; done)
 [ -z "$mchg" ] || die "modes changed against $(basename $PREVPKG) (not in MODE_OK): $(echo $mchg)"
 echo "mode guard: $(LC_ALL=C join $W/prev.modes $W/new.modes | wc -l | tr -d ' ') files of both packages keep their modes"
-echo "BUILD-PKG OK $P $(sha256 -q "$P")"
+publish

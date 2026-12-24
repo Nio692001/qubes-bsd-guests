@@ -6,14 +6,17 @@
 set -u
 PATH=/opt/qubes/bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
 trap '' HUP
-read domain busid
-case "$domain$busid" in *[!A-Za-z0-9_.:-]*) echo "bad argument" >&2; exit 1;; esac
+domain= busid= extra=
+IFS=' ' read -r domain busid extra || [ -n "$domain" ] || exit 1
+[ -z "$extra" ] || exit 1
+case "$domain" in ''|-*|*[!A-Za-z0-9_.-]*) exit 1 ;; esac
+case "$busid" in ''|-*|*[!A-Za-z0-9_.:-]*) exit 1 ;; esac
 mkdir -p /var/run/qubes
-statefile="/var/run/qubes/usb-import-${domain}-${busid}.state"
-log="/var/run/qubes/usb-import-${domain}-${busid}.log"
+statefile="/var/run/qubes/usb-import-${domain}@${busid}.state"
+log="/var/run/qubes/usb-import-${domain}@${busid}.log"
 rm -f "$statefile"
 kldstat -q -n qvhci.ko || kldload qvhci || exit 1
-qrexec-client-vm "$domain" "qubes.USB+$busid" /opt/qubes/libexec/qvhci-import "$statefile" \
+qrexec-client-vm -- "$domain" "qubes.USB+$busid" /opt/qubes/libexec/qvhci-import "$statefile" \
     </dev/null >/dev/null 2>"$log" &
 pid=$!
 n=0

@@ -7,17 +7,21 @@
 set -u
 PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
 trap '' HUP
-read domain busid
-case "$domain$busid" in *[!A-Za-z0-9_.:-]*) echo "bad argument" >&2; exit 1;; esac
+domain= busid= extra=
+IFS=' ' read -r domain busid extra || [ -n "$domain" ] || exit 1
+[ -z "$extra" ] || exit 1
+case "$domain" in ''|-*|*[!A-Za-z0-9_.-]*) exit 1 ;; esac
+case "$busid" in ''|-*|*[!A-Za-z0-9_.:-]*) exit 1 ;; esac
 mkdir -p /var/run/qubes
-statefile="/var/run/qubes/usb-import-${domain}-${busid}.state"
-log="/var/run/qubes/usb-import-${domain}-${busid}.log"
+statefile="/var/run/qubes/usb-import-${domain}@${busid}.state"
+log="/var/run/qubes/usb-import-${domain}@${busid}.log"
 rm -f "$statefile"
 if [ ! -c /dev/qvhci ]; then
     m=$(cat /usr/local/share/qubes/kernel/QVHCI_MAJOR 2>/dev/null)
-    case "$m" in [0-9]*) mknod -m 600 /dev/qvhci c $m 0 ;; *) echo "no /dev/qvhci and no QVHCI_MAJOR (kernel package without qvhci)" >&2; exit 1 ;; esac
+    case "$m" in ''|*[!0-9]*) echo "invalid QVHCI_MAJOR" >&2; exit 1 ;; esac
+    mknod -m 600 /dev/qvhci c "$m" 0 || exit 1
 fi
-qrexec-client-vm "$domain" "qubes.USB+$busid" /usr/local/libexec/qubes/qvhci-import "$statefile" \
+qrexec-client-vm -- "$domain" "qubes.USB+$busid" /usr/local/libexec/qubes/qvhci-import "$statefile" \
     </dev/null >/dev/null 2>"$log" &
 pid=$!
 n=0

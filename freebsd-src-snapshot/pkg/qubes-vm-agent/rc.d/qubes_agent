@@ -51,6 +51,16 @@
 #   qrexec-server.*.sock is still there 5 s after model A's cleanup; status reports both.
 . /etc/rc.subr
 
+stop_root() {
+	pkill -U 0 "$@" 2>/dev/null || [ "$?" = 1 ] || return 1
+	count=0
+	while pgrep -U 0 "$@" >/dev/null 2>&1; do
+		[ "$count" -lt 10 ] || return 1
+		sleep 1; count=$((count+1))
+	done
+}
+
+
 name="qubes_agent"
 desc="Qubes OS agent: qubesdb, network from qubesdb, qrexec"
 rcvar="${name}_enable"
@@ -65,13 +75,19 @@ R=/var/run/qubes
 qubes_agent_start()
 {
 	local i n
+	if pgrep -U 0 -F "$R/qrexec-agent.sup.pid" >/dev/null 2>&1; then
+		pgrep -U 0 -F "$R/qubesdb-sup.pid" >/dev/null 2>&1 && return 0
+		qubes_agent_stop || return 1
+	elif pgrep -U 0 -F "$R/qubesdb-sup.pid" >/dev/null 2>&1 || pgrep -U 0 -x qrexec-agent >/dev/null; then
+		qubes_agent_stop || return 1
+	fi
 	export XENSTORED_PATH=/dev/xen/xenstore
 	mkdir -p $R /var/log/qubes
 	qubes_agent_modelA
 	qubes_agent_no_fork_server || return 1
-	pkill -U 0 -x qubesdb-daemon
+	stop_root -x qubesdb-daemon || return 1
 	# returns once the database is ready; logs to /var/log/qubes/qubesdb.dom0.log
-	$P/bin/qubesdb-daemon 0
+	$P/bin/qubesdb-daemon 0 || return 1
 	i=0
 	while [ $i -lt 10 ] && ! timeout 2 $P/bin/qubesdb-read /name >/dev/null 2>&1; do
 		sleep 1
@@ -85,12 +101,12 @@ qubes_agent_start()
 	    /bin/sh -c 'n=0; while :; do t=$(date +%s); '$P'/bin/qrexec-agent --no-fork-server & a=$!; echo $a > '$R'/qrexec-agent.pid; \
 	    wait $a; e=$?; if [ $(($(date +%s) - t)) -lt 60 ]; then n=$((n + 1)); else n=0; fi; \
 	    if [ $n -ge 6 ]; then d=60; elif [ $n -ge 3 ]; then d=10; else d=2; fi; \
-	    echo "$(date): qrexec-agent exited ($e), starting it again in $d s"; sleep $d; done'
+	    echo "$(date): qrexec-agent exited ($e), starting it again in $d s"; sleep $d; done' || return 1
 	# qubesdb-daemon forks once it is ready, so a check loop: every 5 s; 15 s after 3 restarts in a row, 60 s after 6
 	/usr/sbin/daemon -f -P $R/qubesdb-sup.pid -o /var/log/qubes/qubesdb-sup.log \
 	    /bin/sh -c 'n=0; d=5; while sleep $d; do if pgrep -U 0 -x qubesdb-daemon >/dev/null; then n=0; d=5; continue; fi; \
 	    n=$((n + 1)); if [ $n -ge 6 ]; then d=60; elif [ $n -ge 3 ]; then d=15; else d=5; fi; \
-	    echo "$(date): qubesdb-daemon gone, starting it (restart $n in a row, next check in $d s)"; '$P'/bin/qubesdb-daemon 0; done'
+	    echo "$(date): qubesdb-daemon gone, starting it (restart $n in a row, next check in $d s)"; '$P'/bin/qubesdb-daemon 0; done' || { qubes_agent_stop; return 1; }
 	echo "${name}: name ${n:-unknown}; qrexec-agent started"
 }
 
@@ -102,7 +118,6 @@ qubes_agent_modelA()
 		[ -c "$d" ] && chown root:wheel "$d" && chmod 0600 "$d"
 	done
 	pkill -U 0 -x qrexec-fork-server
-	pkill -x qrexec-fork-server
 	rm -f $R/qrexec-fork-server*.sock $R/qrexec-server.*.sock
 	return 0
 }
@@ -126,14 +141,15 @@ qubes_agent_stop()
 {
 	local d
 	for d in qubesdb-sup qrexec-agent.sup; do
-		[ -f $R/$d.pid ] && pkill -F $R/$d.pid
+		[ ! -f "$R/$d.pid" ] || stop_root -F "$R/$d.pid" || return 1
 		rm -f $R/$d.pid
 	done
 	for d in qubes-firewall xl-devd qrexec-agent; do
-		[ -f $R/$d.pid ] && pkill -F $R/$d.pid
+		[ ! -f "$R/$d.pid" ] || stop_root -F "$R/$d.pid" || return 1
 		rm -f $R/$d.pid
 	done
-	pkill -U 0 -x qubesdb-daemon
+	stop_root -x qrexec-agent || return 1
+	stop_root -x qubesdb-daemon || return 1
 	return 0
 }
 
@@ -172,12 +188,18 @@ qubes_agent_status()
 	esac
 	if ! timeout 3 $P/bin/qubesdb-read /name >/dev/null 2>&1; then
 		echo "qubesdb is not answering: can't tell whether this qube provides network"; rc=1
-	elif timeout 3 $P/bin/qubesdb-read /qubes-netvm-gateway >/dev/null 2>&1 && \
-	    grep -q qrexec-client-vm /usr/local/etc/doas.conf 2>/dev/null; then
-		echo "this qube provides network and doas.conf names qrexec-client-vm (model A: never on a netvm)"; rc=1
+	else
+		timeout 3 "$P/bin/qubesdb-read" /qubes-netvm-gateway >/dev/null 2>&1
+		case $? in
+		0) if grep -Eq 'qrexec-client-vm|qubes-user-' /usr/local/etc/doas.conf 2>/dev/null; then
+			echo "network qube allows user calls via doas.conf"; rc=1
+		   fi ;;
+		2) ;;
+		*) echo "network role unavailable"; rc=1 ;;
+		esac
 	fi
 	for d in qrexec-agent xl-devd qubes-firewall; do
-		if [ -f $R/$d.pid ] && pgrep -F $R/$d.pid >/dev/null 2>&1; then
+		if [ -f $R/$d.pid ] && pgrep -U 0 -F $R/$d.pid >/dev/null 2>&1; then
 			echo "$d is running"
 		elif [ $d = qrexec-agent ]; then
 			echo "$d is not running"

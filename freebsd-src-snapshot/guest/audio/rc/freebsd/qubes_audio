@@ -17,6 +17,16 @@
 
 . /etc/rc.subr
 
+stop_root() {
+	pkill -U 0 "$@" 2>/dev/null || [ "$?" = 1 ] || return 1
+	count=0
+	while pgrep -U 0 "$@" >/dev/null 2>&1; do
+		[ "$count" -lt 10 ] || return 1
+		sleep 1; count=$((count+1))
+	done
+}
+
+
 name=qubes_audio
 rcvar=qubes_audio_enable
 load_rc_config $name
@@ -37,8 +47,9 @@ qubes_audio_start()
 {
 	local dev rec
 	if checkyesno qubes_audio_mic; then dev=qubes/mic; else dev=qubes/0; fi
-	$command -f $dev || return 1
+	pgrep -U 0 -xf "$command -f qubes/.*" >/dev/null || $command -f $dev || return 1
 	if checkyesno qubes_audio_oss; then
+		pgrep -U 0 -F "$pidfile_voss" >/dev/null 2>&1 && return 0
 		kldstat -q -m cuse || kldload cuse || return 1
 		if checkyesno qubes_audio_mic && checkyesno qubes_audio_oss_mic; then
 			rec=/dev/sndio/default
@@ -47,20 +58,21 @@ qubes_audio_start()
 		fi
 		/usr/sbin/daemon -p $pidfile_voss $voss -C 2 -c 2 -r 44100 \
 		    -b 16 -s 20ms -P /dev/sndio/default -R $rec -d dsp \
-		    -t vdsp.ctl
+		    -t vdsp.ctl || return 1
 	fi
 }
 
 qubes_audio_stop()
 {
-	[ -f $pidfile_voss ] && kill $(cat $pidfile_voss) 2>/dev/null
-	pkill -xf "$command -f qubes/.*" 2>/dev/null
+	[ ! -f "$pidfile_voss" ] || stop_root -F "$pidfile_voss" || return 1
+	rm -f "$pidfile_voss"
+	stop_root -xf "$command -f qubes/.*" || return 1
 	return 0
 }
 
 qubes_audio_status()
 {
-	if pgrep -f "^$command" >/dev/null; then
+	if pgrep -U 0 -f "^$command" >/dev/null; then
 		echo "$name is running."
 	else
 		echo "$name is not running."; return 1

@@ -11,8 +11,7 @@
 #   off); doas is installed. Then the reference REF becomes the WHOLE doas.conf, root:wheel 0600: written to a temp file
 #   in the same directory, checked with doas -C, then moved over; never appended or merged.
 #   Otherwise OFF: removes the doas.conf only if it is ours; a foreign doas.conf is reported and left alone.
-# "Ours": byte-identical to REF, or to a reference an earlier package shipped (KNOWN), or its first line is our marker (an older reference generation:
-#   "# Qubes model A (bd-23, ..."). Anything else is foreign: never merged, overwritten or removed.
+# Managed copies must match a known SHA-256 digest or the shipped reference.
 # Last line: "qubes-user-calls: on|off|left (reason)". Exit 0, or 1 when the switch could not be applied.
 set -u
 PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin; export PATH
@@ -20,12 +19,18 @@ QDB=/usr/local/bin/qubesdb-read
 DOAS=/usr/bin/doas
 DC=/etc/doas.conf
 REF=/usr/local/share/qubes/doas.conf.qubes
-MARK='# Qubes model A (bd-23,'
+DOAS_DEFAULT=1  # Existing OS policy, pending owner confirmation.
 # the references earlier packages shipped (sha256 of /usr/local/share/qubes/doas.conf.qubes): 0.1.6.6-0.1.6.8,
 # 0.1.6.9-0.1.6.11, 0.1.6.12 (v3 plus the L5 note) and 0.1.6.13-0.1.6.18 (v3); a doas.conf identical to one of them is ours too
 KNOWN="2c250be2545ab7a82b82bf3628dde47d11b338ef59bc202396c15e8100c5280d 60e5832b52504c29e08365bebd1c99e202d9e21b98c64139913e85aa7e7fdfa6 0fae0dee72a3400c79058a59da556a58cfb506c636109f7727d94a99864afc09 412579d0c67c00a4ae70ef2aca7ce24f8780dbebf9ee56d7a64d61716aed9dc1"
 say() { echo "qubes-user-calls: $*"; logger -t qubes-user-calls "$*" 2>/dev/null; }
-ours() { [ -f "$1" ] && { cmp -s "$1" "$REF" || case " $KNOWN " in *" $(sha256 -q "$1" 2>/dev/null) "*) true ;; *) false ;; esac || [ "$(head -1 "$1" 2>/dev/null | cut -c1-${#MARK})" = "$MARK" ]; }; }
+ours() {
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	sum=$(sha256 -q "$1") || return 1
+	[ -n "$sum" ] || return 1
+	case " $KNOWN " in *" $sum "*) return 0 ;; esac
+	[ "$sum" = "$(sha256 -q "$REF")" ]
+}
 
 off() {   # take our copy away, leave anything else
 	if [ -e "$DC" ] || [ -L "$DC" ]; then
@@ -49,11 +54,8 @@ case $t0 in AppVM|DispVM) ;; *) off "vm type ${t0:-unknown} (only AppVM/DispVM)"
 g=$(/usr/bin/timeout 3 "$QDB" /qubes-gui-enabled 2>/dev/null)
 [ "$g" = True ] || off "gui not on (/qubes-gui-enabled ${g:-unreadable})"
 v=$(/usr/bin/timeout 3 "$QDB" /qubes-service/qubes-user-doas 2>/dev/null); r=$?
-case $r:$v in
-	0:1|2:*) ;;
-	0:0) off "service qubes-user-doas off";;
-	*) off "service qubes-user-doas unreadable (qubesdb-read exit $r)";;
-esac
+case $r in 0) ;; 2) v=$DOAS_DEFAULT ;; *) off "service unreadable (exit $r)" ;; esac
+[ "$v" = 1 ] || off "service qubes-user-doas off"
 [ -x "$DOAS" ] || off "service on but $DOAS is not installed"
 if [ -L "$DC" ] || { [ -e "$DC" ] && ! ours "$DC"; }; then
 	say "left (service on, but $DC exists and is not ours: not merged)"; exit 1

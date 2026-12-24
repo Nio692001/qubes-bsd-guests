@@ -16,7 +16,7 @@ mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 mkdir -p "$W/repo/freebsd" "$W/repo/opnsense/guest" "$W/og"
 [ "$(bl_opn_guest_dir "$W/og" "$W/repo/freebsd")" = "$W/og" ] && ok "G1 the 4th argument wins" || no "G1"
 [ "$(OPNSENSE_GUEST_DIR=$W/og2 bl_opn_guest_dir "" "$W/repo/freebsd")" = "$W/og2" ] && ok "G2 OPNSENSE_GUEST_DIR next" || no "G2"
-[ "$(bl_opn_guest_dir "" "$W/repo/freebsd")" = "$W/repo/opnsense/guest" ] && ok "G3 default: ../opnsense/guest beside the repo" || no "G3 $(bl_opn_guest_dir "" "$W/repo/freebsd" 2>&1)"
+bl_opn_guest_dir "" "$W/repo/freebsd" > /dev/null 2>&1 && no "G3 sibling ../opnsense/guest fallback must be refused" || ok "G3 sibling ../opnsense/guest fallback refused"
 mkdir -p "$W/lone/freebsd"; bl_opn_guest_dir "" "$W/lone/freebsd" > /dev/null 2>&1 && no "G4 no dir must fail" || ok "G4 no guest dir anywhere: refused"
 
 # 50-qubes

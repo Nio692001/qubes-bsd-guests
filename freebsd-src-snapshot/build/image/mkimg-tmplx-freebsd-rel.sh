@@ -28,9 +28,12 @@ esac
 B=${BASE_IMG:?set BASE_IMG}
 P=$(realpath "${PKGDIR:?set PKGDIR}")
 [ -f "$B" ] && [ -s "$B" ] || die "missing base image"
+[ "$(sha256 -q "$B")" = "${BASE_SHA256:?set BASE_SHA256}" ] || die "base image digest"
+[ "$(sha256 -q "$P/SHA256")" = "${PKG_SHA256:?set PKG_SHA256 to the package catalogue digest}" ] || die "package catalogue digest"
 for pair in $packages; do
 	name=${pair%:*}; ver=${pair#*:}
 	pkgfile=$P/$name-$ver.pkg
+	[ -s "$P/SHA256" ] && (cd "$P" && sha256 -C SHA256 "$name-$ver.pkg") || die "unverified package $pkgfile"
 	[ "$(pkg query -F "$pkgfile" '%n-%v')" = "$name-$ver" ] || die "wrong package $pkgfile"
 done
 mkdir "${OUTDIR:?set OUTDIR to a new directory}"
@@ -38,8 +41,10 @@ O=$(cd "$OUTDIR" && pwd)
 I=$O/tmplx-freebsd-rel.raw
 M=$O/mnt
 mkdir "$M"
-md=; mounted=0; zero=
+md=; mounted=0; zero=; skelsums=; stocktmp=
 cleanup() {
+	[ -z "$skelsums" ] || rm -f "$skelsums"
+	[ -z "$stocktmp" ] || rm -f "$stocktmp"
 	[ -z "$zero" ] || rm -f "$zero"
 	if [ "$mounted" = 1 ]; then umount "$M" || return 1; mounted=0; fi
 	if [ -n "$md" ]; then mdconfig -d -u "$md" || return 1; md=; fi
@@ -87,8 +92,10 @@ if [ "$LAB_REPO" = 0 ]; then
 fi
 if [ -n "${TRAY_ROOT:-}" ]; then
     bindir=/usr/local/libexec/qubes
+    [ "$(sha256 -q "$TRAY_ROOT/SHA256")" = "${TRAY_SHA256:?set TRAY_SHA256 to the tray catalogue digest}" ] || die "tray catalogue digest"
     install -d -m 755 "$M$bindir"
     for f in qubes-network-control qubes-network-tray qubes-network-prompt; do
+        (cd "$TRAY_ROOT" && sha256 -C SHA256 "${bindir#/}/$f") || die "tray digest $f"
         mode=555
         [ "$f" != qubes-network-control ] || mode=500
         install -m "$mode" "$TRAY_ROOT$bindir/$f" "$M$bindir/$f"
@@ -98,16 +105,27 @@ fi
 # with edited copies is repaired from STOCK_ROOT (default: this FreeBSD 15.1
 # builder), and only with a copy whose SHA-256 matches the image's own
 # package database. Then pkg check -s stays clean for them.
+for dir in usr usr/share usr/share/skel; do
+	[ -d "$M/$dir" ] && [ ! -L "$M/$dir" ] || die "unsafe $dir"
+done
+for file in "$M/usr/share/skel"/dot.profile "$M/usr/share/skel"/dot.login; do
+	[ ! -L "$file" ] && [ ! -L "$file.pre-gui10b" ] || die "linked skeleton $file"
+	rm -f "$file.pre-gui10b" || die "legacy backup $file"
+done
 skelsums=$(mktemp)
 pkg -r "$M" query '%Fp %Fs' FreeBSD-utilities > "$skelsums" || die "cannot read FreeBSD-utilities"
 fixed=0
 while read -r f sum; do
 	case $f in /usr/share/skel/*) ;; *) continue ;; esac
+	[ ! -L "$M$f" ] && { [ ! -e "$M$f" ] || [ -f "$M$f" ]; } || die "unsafe skeleton $f"
 	want=${sum#1\$}
 	[ "$(sha256 -q "$M$f" 2>/dev/null)" = "$want" ] && continue
 	src=${STOCK_ROOT:-}$f
 	[ "$(sha256 -q "$src" 2>/dev/null)" = "$want" ] || { rm -f "$skelsums"; die "no stock copy of $f"; }
-	cat "$src" > "$M$f" || { rm -f "$skelsums"; die "cannot restore $f"; }
+	stocktmp=$(mktemp "$M$f.XXXXXXXX") || die "temporary stock file"
+	[ ! -L "$src" ] && install -o root -g wheel -m 644 "$src" "$stocktmp" &&
+	    [ "$(sha256 -q "$stocktmp")" = "$want" ] && mv -f "$stocktmp" "$M$f" || die "cannot restore $f"
+	stocktmp=
 	echo "restored stock $f"
 	fixed=$((fixed + 1))
 done < "$skelsums"
@@ -115,6 +133,7 @@ rm -f "$skelsums"
 pkg -r "$M" check -s FreeBSD-utilities >/dev/null 2>&1 || die "FreeBSD-utilities files differ from the package database"
 echo "STOCK-SKEL OK restored $fixed"
 sh "$H/base/quiet-login.sh" "$M"
+pkg -r "$M" check -s FreeBSD-utilities >/dev/null 2>&1 || die "stock changed after quiet-login"
 QUBES_ROOT="$M" "$M/usr/local/sbin/qubes-fbsd-kernel" enable hvm
 grep -qx hvm "$M/var/db/qubes/fbsd-kernel.enabled" || die "HVM selection failed"
 
@@ -124,6 +143,29 @@ for dir in var/cache/pkg var/db/pkg/cache tmp var/tmp; do
 	[ ! -d "$M/$dir" ] || find "$M/$dir" -mindepth 1 -delete
 done
 [ ! -d "$M/var/log" ] || find "$M/var/log" -type f -exec truncate -s 0 {} +
+clean_instance() {
+	for dir in etc etc/ssh var var/db var/db/entropy boot usr usr/home rw rw/home home.tmpl root; do
+		[ ! -L "$M/$dir" ] || return 1
+	done
+	for file in "$M"/etc/ssh/ssh_host_* "$M/etc/hostid" "$M/etc/soii.key" "$M/etc/random.seed" \
+	    "$M/var/db/host.random" "$M/var/db/random.seed" "$M/boot/entropy" "$M/entropy" "$M"/var/db/entropy/*; do
+		rm -f "$file" && [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
+	done
+	if [ ! -d "$M/var/db/entropy" ]; then
+		rm -f "$M/var/db/entropy" && [ ! -e "$M/var/db/entropy" ] || return 1
+	fi
+	for parent in "$M" "$M/home" "$M/home.tmpl" "$M/usr/home" "$M/rw/home"; do
+		[ ! -L "$parent" ] || continue
+		if [ "$parent" = "$M" ]; then set -- "$M/root"; else set -- "$parent"/*; fi
+		for home do
+			[ -d "$home" ] && [ ! -L "$home" ] || continue
+			for file in "$home"/.*history "$home"/.history_* "$home"/.sh_history.*; do
+				rm -f "$file" && [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
+			done
+		done
+	done
+}
+clean_instance || die "per-instance cleanup"
 zero=$(mktemp "$M/.qubes-zero.XXXXXX")
 if LC_ALL=C dd if=/dev/zero of="$zero" bs=1m 2>"$O/zero.log"; then
 	die "unexpected end of zero fill"
@@ -135,8 +177,10 @@ zero=
 cleanup || die "cannot detach image"
 trap - EXIT HUP INT TERM
 rmdir "$M"
-raw=$(sha256 -q "$I")
+raw=$(sha256 -q "$I") || die "raw digest"
+[ "${#raw}" = 64 ] || die "raw digest"
 gzip -n -6 -c "$I" > "$I.gz"
-gz=$(sha256 -q "$I.gz")
+gz=$(sha256 -q "$I.gz") || die "gzip digest"
+[ "${#gz}" = 64 ] || die "gzip digest"
 printf '%s  %s\n' "$raw" "${I##*/}" "$gz" "${I##*/}.gz" > "$O/SHA256"
 echo "MKIMG-FBSD-REL OK $raw $gz"
