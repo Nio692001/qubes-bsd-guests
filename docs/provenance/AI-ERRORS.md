@@ -319,3 +319,10 @@ were read directly on 20 December to check them.
 2. **What was wrong:** commit `48ae53f` replaced `grep -q ... $M/etc/profile 2>/dev/null || printf ... >> $M/etc/profile` with `sed ... "$M/etc/profile" > "$_ptmp"`, which fails with `No such file or directory` when the base image has no `/etc/profile` yet.
 3. **How it was caught:** Phase 5A-2 OpenBSD dual-boot template image build (`MKIMG-TMPLX: FAIL profile`, immediately after all three signed packages adopted cleanly).
 4. **Fix:** `mkimg-tmplx-openbsd-rel.sh` now runs `sed` only when `[ -e "$M/etc/profile" ]` (requiring `[ -f "$M/etc/profile" ]`), otherwise creates an empty `0644` file via `mktemp` before appending the updates-proxy block.
+
+### 24 December: FreeBSD `build-pkg.sh` did not strip `F3TAR` binaries before `bl_release_guard`
+
+1. **Model:** Codex (`gpt-6.3-astra`, Phase 4 Wave `4D`, commit `cc28580`) and Phase 4 cross-model re-reviews (did not test `bl_release_guard` against a live `F3TAR` package build).
+2. **What was wrong:** `r06-f3-freebsd.tar` contains `qfile-agent`, `qopen-in-vm`, and `qubes-fs-tree-check` compiled with `-O2 -g` and unstripped, so DWARF debug info carries `/build/` paths; `bl_release_guard` rejected the staged FreeBSD `qubes-vm-agent-0.1.4.19.pkg`.
+3. **How it was caught:** Phase 5A-2 native FreeBSD `qubes-vm-agent-0.1.4.19.pkg` build (`BUILD-PKG FAIL: package content guard`).
+4. **Fix:** `freebsd-src-snapshot/pkg/qubes-vm-agent/build-pkg.sh` now strips those three ELF binaries immediately after extracting `F3TAR`, keeping the `F3TAR` hash pin intact and `bl_release_guard` at full strictness.
