@@ -247,16 +247,19 @@ esac""")
         (self.t/"qrexec-agent.pid").unlink()
         noperl = self.t/"noperl"
         noperl.mkdir()
-        for tool in ("mkdir", "chown", "chmod", "date", "mktemp", "mv", "rm"):
-            found = subprocess.run(["sh", "-c", f"command -v {tool}"], capture_output=True, text=True).stdout.strip()
+        for stub_name in ("chown", "pgrep", "sleep", "qubesdb-daemon"):
+            (noperl/stub_name).symlink_to(self.t/stub_name)
+        for tool in ("mkdir", "chmod", "date", "mktemp", "mv", "rm", "printf", "grep", "head", "ps"):
+            found = subprocess.run(["sh", "-c", f"PATH=/usr/bin:/bin command -v {tool}"],
+                                   capture_output=True, text=True).stdout.strip()
             if found:
                 (noperl/tool).symlink_to(found)
         saved_path = self.env["PATH"]
         self.env["PATH"] = str(noperl)
         try:
             import shutil
-            self.assertNotEqual(self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise",
-                                            shell=shutil.which("bash") or "/bin/bash"), 0)
+            self.assertNotEqual(self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell=shutil.which("bash") or "/bin/bash",
+                                            changes=[("$S/qubesdb-daemon", f"{self.t}/qubesdb-daemon")]), 0)
         finally:
             self.env["PATH"] = saved_path
         self.assertFalse((self.t/"qrexec-agent.pid").exists())
@@ -368,7 +371,9 @@ esac""")
         self.stub("syspatch", '[ "${1:-}" = -l ] && exit 0; echo "Relinking to create unique kernel... failed!"; exit 1')
         self.stub("pkg_add", "exit 0")
         self.stub("qubes-preadopt", 'case "$1" in move) mkdir -p "$T/pa"; touch "$T/pa/MANIFEST"; echo "$T/pa" ;; restore) : ;; esac')
-        (self.t/"qubes-update-env").write_text("""QUBES_PKG_REPO=url; QUBES_PKG_PATH=url
+        (self.t/"qubes-update-env").write_text("""QUBES_UPDATES_PROXY=http://127.0.0.1:8082
+(/bin/sleep 5 >/dev/null 2>&1 & echo $! > "$T/env-bg.pid")
+QUBES_PKG_REPO=url; QUBES_PKG_PATH=url
 qubes_theirs() { echo pkg-a; }
 qubes_ours() { echo qubes-vm-agent; }
 qubes_repo_names() { echo qubes-vm-agent; }
@@ -376,8 +381,10 @@ qubes_dep_miss_only() { return 1; }
 """)
         rc = self.invoke(LIB/"qubes-update-run", changes=[("/usr/local/bin/qubesdb-read", "qubesdb-read")])
         self.assertEqual(rc, 100)
+        self.assertIn("proxy http://127.0.0.1:8082", (self.t/"log/qubes-update/update-agent.log").read_text())
         gpids = [int(x) for x in grep_pids_file.read_text().splitlines() if x.strip()]
-        self.assertGreaterEqual(len(gpids), 5)
+        gpids.append(int((self.t/"env-bg.pid").read_text().strip()))
+        self.assertGreaterEqual(len(gpids), 6)
         try:
             with (self.t/"qubes-update.lock").open("a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

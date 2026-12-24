@@ -59,7 +59,7 @@ if [ ! -e /etc/qubes/allow-netvm-update ]; then
 	timeout 3 /usr/local/bin/qubesdb-read /qubes-netvm-gateway 9>&- >/dev/null 2>&1
 	[ "$?" = 2 ] || { echo "update held: network role active or unknown" >> "$LOG"; exit 100; }
 fi
-log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >> $LOG; [ $quiet = 1 ] || echo "$*"; }
+log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S' 9>&-) $*" >> $LOG; [ $quiet = 1 ] || echo "$*"; }
 run() {
 	log "run: $*"
 	rcfile=$(mktemp "$LOGDIR/.rc.XXXXXXXX") || return 1
@@ -74,7 +74,7 @@ run() {
 	[ "$r" -le 255 ] || return 1
 	return "$r"
 }
-. $P/qubes-update-env
+. $P/qubes-update-env 9>&-
 log "qubes-update-run: OpenBSD $(uname -r), proxy ${QUBES_UPDATES_PROXY:-none}"
 state() { { syspatch -l 2>/dev/null; pkg_info -q 2>/dev/null; } 9>&- | sort 9>&- | sha256 9>&-; }
 before=$(state)
