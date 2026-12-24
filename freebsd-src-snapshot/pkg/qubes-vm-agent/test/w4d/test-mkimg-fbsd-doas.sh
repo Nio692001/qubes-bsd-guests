@@ -19,10 +19,22 @@ check() {
 # Dry-run advertises doas:6.4_1 and (audio and doas required)
 test_dry_run() {
 	out=$(sh "$MKIMG" --dry-run) || return 1
-	printf '%s\n' "$out" | grep -q 'doas:6.4_1' &&
-		printf '%s\n' "$out" | grep -q '(audio and doas required)'
+	printf '%s\n' "$out" | grep -Fq 'doas:6.4_1' &&
+		printf '%s\n' "$out" | grep -Fq '(audio and doas required)'
 }
 check 'dry-run includes doas:6.4_1 and (audio and doas required)' test_dry_run
+
+# Production script invokes verify_doas_install exactly once outside its definition
+test_invoked() {
+	cnt=$(awk '
+		/^verify_doas_install\(\) \{/ { indep = 1; next }
+		indep && /^\}/ { indep = 0; next }
+		!indep && /^[[:space:]]*verify_doas_install([[:space:]]|$)/ { n++ }
+		END { print n + 0 }
+	' "$MKIMG")
+	[ "$cnt" -eq 1 ]
+}
+check 'mkimg invokes verify_doas_install exactly once' test_invoked
 
 # Extract verify_doas_install() from mkimg-tmplx-freebsd-rel.sh
 sed -n '/^verify_doas_install() {/,/^}/p' "$MKIMG" > "$T/fn.sh"
@@ -32,7 +44,7 @@ cat > "$T/harness.sh" <<'SH'
 set -eu
 die() { echo "DIE: $*" >&2; exit 1; }
 stat() {
-	[ "${1:-}" = "-f" ] && [ "${2:-}" = "%Mp%Lp:%Su:%Sg" ] || return 2
+	[ "${1:-}" = "-f" ] && [ "${2:-}" = "%Mp%Lp:%Su:%Sg" ] && [ "${3:-}" = "$M/usr/local/bin/doas" ] || return 2
 	printf '%s\n' "${MOCK_STAT:-4755:root:wheel}"
 }
 pkg() {
@@ -108,6 +120,15 @@ check 'dangling symlink /usr/local/etc/doas.conf fails' run_case 1
 # (i) pkg check -s doas fails -> fail
 reset_fixture
 check 'pkg check -s doas failure fails' run_case 1 4755:root:wheel 1
+
+# (j) symlinked parent directory /usr/local/bin -> fail
+reset_fixture
+rm -rf "$M/usr/local/bin"
+mkdir -p "$T/real-bin"
+printf '#!/bin/sh\n' > "$T/real-bin/doas"
+chmod 755 "$T/real-bin/doas"
+ln -s "$T/real-bin" "$M/usr/local/bin"
+check 'symlinked /usr/local/bin fails' run_case 1
 
 echo "TEST-MKIMG-FBSD-DOAS: $pass pass, $fail fail"
 [ "$fail" -eq 0 ]

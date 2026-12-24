@@ -15,7 +15,7 @@ This guide follows the two-track layout used across the `qubes-bsd-guests` relea
 
 | Role | Virtualization mode | Support status | Notes |
 | --- | --- | --- | --- |
-| TemplateVM / AppVM | `HVM` (default, SeaBIOS on GUID Partition Table (`GPT`)) | Track 1 AppVM boot and xterm launch verified | Boots `/boot/kernel.qubes/kernel` (`15.1.0.4`), `qubes-vm-agent` (`0.1.4.16`), `qubes-vm-gui-agent` (`0.1.0.10`, Track 1 template), audio (`sndio` + `virtual_oss`, Track 1), memory balancing (`meminfo-writer`), TRIM (`ufs-trim.sh`), `qvhci.ko` USB attach |
+| TemplateVM / AppVM | `HVM` (default, SeaBIOS on GUID Partition Table (`GPT`)) | Track 1 AppVM boot and xterm launch verified | Boots `/boot/kernel.qubes/kernel` (`15.1.0.5`), `qubes-vm-agent` (`0.1.4.19`), `qubes-vm-gui-agent` (`0.1.0.13`, Track 1 template), `doas` (`6.4_1`, Track 1 template), audio (`sndio` + `virtual_oss`, Track 1), memory balancing (`meminfo-writer`), TRIM (`ufs-trim.sh`), `qvhci.ko` USB attach |
 | TemplateVM / AppVM | `PVH` (via unpatched `OvmfXen`, zero stubdomain) | Track 1 AppVM boot and xterm launch verified | Uses the same `GPT` + EFI System Partition (`ESP`) disk via `/usr/local/sbin/qubes-fbsd-kernel enable pvh`; requires building `edk2-stable202608` `OvmfXen` for `dom0`; clean rollback via `qubes-fbsd-kernel enable hvm` |
 | `sys-firewall` | `HVM` and `PVH` (`OvmfXen`) | Firewall routing still needs separate verification | Uses `qubes-firewall-pf`, `xl devd`, `vif-route-qubes` v5 (`hw.xnb.hotplug_wait=1`), and `qubes.UpdatesProxy` (`127.0.0.1:8082`) |
 | `sys-net` | `HVM` | Experimental | Includes wired/Wi-Fi uplink helpers (`qubes-uplink`, `qubes-wifi-mac`, `qubes-ipv6-privacy`, `qubes-dns-watch`); **real physical Network Interface Controller (`NIC`) Peripheral Component Interconnect (`PCI`) passthrough awaits external tester confirmation** |
@@ -221,14 +221,14 @@ WORK=/tmp/fbsd-agents sh build/build-agents-from-source.sh
 
 (Pass `VERIFY_TAGS=1` to `build-agents-from-source.sh` if your `GnuPG` keyring holds the Qubes developer signing keys.)
 
-3. Package the **core headless/netvm packages** `qubes-vm-agent` (`0.1.4.18`, without prebuilt audio/user-tools) and `qubes-vm-kernel-xen` (`15.1.0.4`), and write relative checksums inside `/tmp/fbsd-out` (so `/tmp/fbsd-out` is not embedded into `SHA256SUMS`):
+3. Package the **core headless/netvm packages** `qubes-vm-agent` (`0.1.4.19`, without prebuilt audio/user-tools) and `qubes-vm-kernel-xen` (`15.1.0.5`), and write relative checksums inside `/tmp/fbsd-out` (so `/tmp/fbsd-out` is not embedded into `SHA256SUMS`):
 
 ```sh
 mkdir -p /tmp/fbsd-out
 FROM_SOURCE=1 LAB_REPO=0 PREVPKG=none F3TAR=none \
   QVHCI_SYSDIR=/tmp/fbsd-kern/src/sys \
   sh pkg/qubes-vm-agent/build-pkg.sh freebsd /tmp/fbsd-agents/agents-root /tmp/fbsd-out
-sh pkg/qubes-vm-kernel-xen/build-kern-pkg.sh /tmp/fbsd-kern/out /tmp/fbsd-out 15.1.0.4
+sh pkg/qubes-vm-kernel-xen/build-kern-pkg.sh /tmp/fbsd-kern/out /tmp/fbsd-out 15.1.0.5
 (cd /tmp/fbsd-out && sha256sum *.pkg > SHA256SUMS)
 ```
 
@@ -258,7 +258,7 @@ sudo install -m 0644 vmlinuz initramfs /var/lib/qubes/vm-kernels/ovmfxen-202608/
 
 Create a target StandaloneVM `fbsd-gw` from verified official FreeBSD `15.1-RELEASE` media (`GPT` + `UEFI` `ESP` + `UFS`, with `bash`, `python3`, and `xen-tools` installed). Confirm `gpart show` on `fbsd-gw` has an `efi` partition holding `/EFI/BOOT/BOOTX64.EFI` (copy `/boot/loader.efi` into `/EFI/BOOT/BOOTX64.EFI` on the `ESP` if absent) before attempting `PVH` later.
 
-1. Place `/tmp/fbsd-out/qubes-vm-agent-0.1.4.18.pkg`, `/tmp/fbsd-out/qubes-vm-kernel-xen-15.1.0.4.pkg`, and `/tmp/fbsd-out/SHA256SUMS` onto a small `FAT32` disk image partitioned with `gpart` in `fbsd-build`, **unmount that transfer filesystem inside `fbsd-build` first**, and attach the transfer disk to `fbsd-gw` via `qvm-block attach fbsd-gw <backend>:<dev>`.
+1. Place `/tmp/fbsd-out/qubes-vm-agent-0.1.4.19.pkg`, `/tmp/fbsd-out/qubes-vm-kernel-xen-15.1.0.5.pkg`, and `/tmp/fbsd-out/SHA256SUMS` onto a small `FAT32` disk image partitioned with `gpart` in `fbsd-build`, **unmount that transfer filesystem inside `fbsd-build` first**, and attach the transfer disk to `fbsd-gw` via `qvm-block attach fbsd-gw <backend>:<dev>`.
    **Disk safety rule:** On Qubes guests with a private volume, `xbd1` is normally the guest `/rw` private disk (`qubes-rw-setup`) — **never** guess `/dev/xbd1p1` blindly and **never** run destructive `gpart destroy` while any transfer disk is attached. Inspect attachment order, transfer image size, partition layout, and active mounts inside `fbsd-gw` first, then substitute the verified partition name in `XFER_PART` (for example `xbd2p1` when `xbd1` is the private disk, or `xbd1p1` only when confirmed) and stop if `sha256sum -c --strict` fails:
 
 ```sh
@@ -274,8 +274,8 @@ mkdir -p /mnt && mount -t msdosfs -o ro "/dev/${XFER_PART}" /mnt
 2. Only after `sha256sum -c --strict SHA256SUMS` succeeds with exit `0`, install `qubes-vm-agent` first and `qubes-vm-kernel-xen` second, verify installed package integrity, unmount `/mnt`, and **detach the transfer disk in `dom0` (`qvm-block detach fbsd-gw <backend>:<dev>`)**:
 
 ```sh
-pkg add /mnt/qubes-vm-agent-0.1.4.18.pkg
-pkg add /mnt/qubes-vm-kernel-xen-15.1.0.4.pkg
+pkg add /mnt/qubes-vm-agent-0.1.4.19.pkg
+pkg add /mnt/qubes-vm-kernel-xen-15.1.0.5.pkg
 pkg check -s qubes-vm-agent qubes-vm-kernel-xen
 cd / && umount /mnt
 ```
@@ -389,5 +389,5 @@ GUISRC=/path/to/qubes-gui-agent-linux CAT=/path/to/packagesite.pkg \
 
 3. **Known limits (early testing):**
    - Prebuilt `audio` binaries (`qubes-audio-agent` / `virtual_oss`) ship inside the Track 1 template RPM; `freebsd-src-snapshot/` provides `guest/audio/` sources. Release 1's GUI package was prebuilt outside this tree; from Drop 3 it is built with `build/gui/pkg/`.
-   - Outgoing user-level calls (`qvm-copy`, `qvm-move`, `qvm-open-in-vm`, window icons via `doas`) are enabled by default in graphical AppVMs and Disposable VMs, can be disabled in `dom0` with `qvm-service <qube> qubes-user-doas off` (changes take effect at next boot), and are disabled automatically on TemplateVMs, network qubes, and headless qubes. The Track 1 Release 3 template image includes `security/doas` (`doas-6.4_1.pkg`, `/usr/local/bin/doas`); on Track 2 systems, install it with `pkg install doas` so `qubes-user-doas` can take effect.
+   - Outgoing user-level calls (`qvm-copy`, `qvm-move`, `qvm-open-in-vm`, window icons via `doas`) are enabled by default in graphical AppVMs and Disposable VMs, can be disabled in `dom0` with `qvm-service <qube> qubes-user-doas off` (changes take effect at next boot), and are disabled automatically on TemplateVMs, network qubes, and headless qubes. The Track 1 Release 3 template image includes both `security/doas` (`doas-6.4_1.pkg`, `/usr/local/bin/doas`) and the user-tools archive (`/usr/local/share/qubes/doas.conf.qubes`, `qvm-copy`, `qvm-open-in-vm`, and the `qubes-user-*` wrappers). On Track 2 systems, both prerequisites are required for `qubes-user-doas` to take effect: install `security/doas` (`pkg install doas`) and build `qubes-vm-agent` with `F3TAR=` (the headless Track 2 recipe sets `F3TAR=none`, omitting `/usr/local/share/qubes/doas.conf.qubes`, so `qubes-user-calls-setup` stays off without that reference file).
    - Report bugs, test results, and hardware `PCI` passthrough findings in the [Qubes OS Forum testing thread](https://forum.qubes-os.org/t/freebsd-openbsd-opnsense-and-redox-os-as-qubes-4-3-guests-near-parity-with-a-linux-qube-looking-for-testers/44607). Report security vulnerabilities privately (do not file public issues with exploit details).

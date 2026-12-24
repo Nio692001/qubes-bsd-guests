@@ -110,6 +110,9 @@ done
 [ -x "$M/usr/local/libexec/qubes/qubes-audio-agent" ] && [ -x "$M/usr/local/etc/rc.d/qubes_audio" ] ||
 	die "agent package lacks audio"
 verify_doas_install() {
+	for d in usr usr/local usr/local/bin usr/local/etc; do
+		[ -d "$M/$d" ] && [ ! -L "$M/$d" ] || die "unsafe $d"
+	done
 	[ -f "$M/usr/local/bin/doas" ] && [ ! -L "$M/usr/local/bin/doas" ] && [ -x "$M/usr/local/bin/doas" ] &&
 		[ "$(stat -f %Mp%Lp:%Su:%Sg "$M/usr/local/bin/doas")" = 4755:root:wheel ] ||
 		die "doas binary missing or wrong mode/owner"
