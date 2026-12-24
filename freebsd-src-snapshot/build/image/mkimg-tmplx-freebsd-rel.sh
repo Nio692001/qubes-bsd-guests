@@ -35,13 +35,13 @@ verify_sha256_entry() {
 H=$(cd "$(dirname "$0")/.." && pwd)
 LAB_REPO=${LAB_REPO:-0}
 case "$LAB_REPO" in 0|1) ;; *) die "LAB_REPO must be 0 or 1" ;; esac
-packages='qubes-vm-kernel-xen:15.1.0.5 qubes-vm-agent:0.1.4.19 qubes-vm-gui-agent:0.1.0.13'
+packages='qubes-vm-kernel-xen:15.1.0.5 qubes-vm-agent:0.1.4.19 qubes-vm-gui-agent:0.1.0.13 doas:6.4_1'
 case "$#:${1:-}" in
 1:--dry-run)
 	echo "Copy BASE_IMG to OUTDIR, check GPT freebsd-boot efi freebsd-swap freebsd-ufs"
 	echo "Mount msdosfs ESP read-only, require /EFI/BOOT/BOOTX64.EFI for PVH via ovmfxen"
 	echo "Run ufs-trim.sh on unmounted UFS (trim: (-t) enabled), mount root"
-	echo "Offline pkg add from PKGDIR: $packages (audio required), LAB_REPO=$LAB_REPO"
+	echo "Offline pkg add from PKGDIR: $packages (audio and doas required), LAB_REPO=$LAB_REPO"
 	echo "Restore package-owned /usr/share/skel files that differ from the package database (from STOCK_ROOT, default /)"
 	echo "quiet-login.sh, qubes-fbsd-kernel enable hvm (switch with qubes-fbsd-kernel enable pvh)"
 	echo "Clean caches, logs and temporary files, zero free space, detach and hash raw and gz"
@@ -109,6 +109,15 @@ for pair in $packages; do
 done
 [ -x "$M/usr/local/libexec/qubes/qubes-audio-agent" ] && [ -x "$M/usr/local/etc/rc.d/qubes_audio" ] ||
 	die "agent package lacks audio"
+verify_doas_install() {
+	[ -f "$M/usr/local/bin/doas" ] && [ ! -L "$M/usr/local/bin/doas" ] && [ -x "$M/usr/local/bin/doas" ] &&
+		[ "$(stat -f %Mp%Lp:%Su:%Sg "$M/usr/local/bin/doas")" = 4755:root:wheel ] ||
+		die "doas binary missing or wrong mode/owner"
+	[ ! -e "$M/usr/local/etc/doas.conf" ] && [ ! -L "$M/usr/local/etc/doas.conf" ] ||
+		die "template image must not ship /usr/local/etc/doas.conf"
+	pkg -r "$M" check -s doas >/dev/null 2>&1 || die "doas files differ from package database"
+}
+verify_doas_install
 if [ "$LAB_REPO" = 0 ]; then
 	for rf in /usr/local/etc/pkg/repos/qubes.conf /usr/local/etc/pkg/keys/qubes-extra-repo.pub; do
 		if pkg -r "$M" which -q "$rf" >/dev/null 2>&1; then
