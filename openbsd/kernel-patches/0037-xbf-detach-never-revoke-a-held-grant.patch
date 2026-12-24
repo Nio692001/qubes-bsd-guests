@@ -191,7 +191,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  		break;
  	case INQUIRY:
  		xbf_scsi_inq(xs);
-@@ -1329,7 +1414,9 @@
+@@ -1336,7 +1421,9 @@
   * Initialised, even while the toolstack is removing the device).  Report
   * Closed and free the ring only once the backend reads Closed, i.e. it has
   * unmapped everything.  If it doesn't, keep the ring: a few leaked pages are
@@ -202,7 +202,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
   */
  void
  xbf_init_abort(struct xbf_softc *sc)
-@@ -1338,7 +1425,10 @@
+@@ -1345,7 +1432,10 @@
  	    strlen(XEN_STATE_CLOSED)) == 0 &&
  	    xs_await_transition(sc->sc_parent, sc->sc_backend, "state",
  	    XEN_STATE_CLOSED, 15000) == 0) {
@@ -214,7 +214,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  		return;
  	}
  	printf("%s: backend did not close, keeping the ring\n",
-@@ -1354,66 +1444,109 @@
+@@ -1361,66 +1451,109 @@
  }
  
  /*

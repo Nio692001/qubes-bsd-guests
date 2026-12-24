@@ -14,7 +14,8 @@ no TRIM itself; userland sends the command through SCIOCCOMMAND on the raw disk 
 Written on the 035.4 tree (errata 035 + series 0001-0033); touches only xbf.c, so it also applies after 0030.
 
 Review of 2026-12-23 (T-001): the request's ring slot is cleared in full and its id set (the descriptor number);
-a discard of no blocks, or one that does not end inside the disk, is refused.
+a discard of no blocks, one that does not end inside the disk after scaling by sc_block_size / XBF_SEC_SIZE,
+or one whose scaled nblk overflows uint32_t is refused.
 
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
@@ -140,14 +141,15 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 +
  #ifdef XBF_DEBUG
  	if (sc->sc_caps) {
-@@ -1241,6 +1305,24 @@
+@@ -1241,6 +1305,31 @@
  	return (0);
  }
  
 +/*
 + * A discard (WRITE SAME(16) with UNMAP) names its range in the command, which
 + * comes from userland (SCIOCCOMMAND) and goes to the backend as it is: take
-+ * it only if it has at least one block and ends inside the disk.
++ * it only if it has at least one block, ends inside the disk (scaled from
++ * sc_block_size blocks to XBF_SEC_SIZE sectors), and does not overflow nblk.
 + */
 +int
 +xbf_discard_ok(struct xbf_softc *sc, struct scsi_xfer *xs)
@@ -155,9 +157,15 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 +	struct scsi_rw_16 *rw16 = (struct scsi_rw_16 *)&xs->cmd;
 +	uint64_t lba = _8btol(rw16->addr);
 +	uint32_t nblk = _4btol(rw16->length);
++	uint64_t scale, maxblks;
 +
-+	if (nblk == 0 || lba >= sc->sc_disk_size ||
-+	    nblk > sc->sc_disk_size - lba)
++	if (sc->sc_block_size < XBF_SEC_SIZE ||
++	    (sc->sc_block_size % XBF_SEC_SIZE) != 0)
++		return (0);
++	scale = sc->sc_block_size / XBF_SEC_SIZE;
++	maxblks = sc->sc_disk_size / scale;
++	if (nblk == 0 || lba >= maxblks || nblk > maxblks - lba ||
++	    nblk > UINT32_MAX / scale)
 +		return (0);
 +	return (1);
 +}
