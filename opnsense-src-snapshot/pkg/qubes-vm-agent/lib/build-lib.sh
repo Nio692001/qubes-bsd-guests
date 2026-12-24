@@ -12,7 +12,7 @@
 #   bl_qvhci_sysdir                   kernel sys tree for qvhci.ko: QVHCI_SYSDIR; QVHCI=0 -> "none"
 #   bl_lab_repo_files                 extra repo files omitted when LAB_REPO=0
 XENVCHAN_PIN=75418f834bbc7a949e75036b9aa4f84caa0f08673560a6850a147cfd8a1616bf
-OPN_HOOK50_PIN=578f03004fd57d29b2f9132e0fdb925ecd27f674063f678a0cd163c1e3702f37
+OPN_HOOK50_PIN=de97554302412a67be4174684f63d53f51afd53681f03c603d7ca989c516a736
 
 bl_sha() (
 	if command -v sha256 >/dev/null; then sha256 -q "$1"

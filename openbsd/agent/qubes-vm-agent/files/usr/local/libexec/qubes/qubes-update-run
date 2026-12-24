@@ -31,11 +31,11 @@ perl -MFcntl=:flock -e 'open my $fh, ">&=9" or die; flock($fh, LOCK_EX | LOCK_NB
 : > "$LOG" || exit 24
 pa= rcfile=
 unadopt() {
-	[ -z "$pa" ] || "$P/qubes-preadopt" restore "$pa" >> "$LOG" 2>&1 || return 1
+	[ -z "$pa" ] || "$P/qubes-preadopt" restore "$pa" 9>&- >> "$LOG" 2>&1 || return 1
 	pa=
 	for pending in /var/backups/qubes-adopt/*/PENDING; do
 		[ -f "$pending" ] || continue
-		"$P/qubes-preadopt" restore "${pending%/*}" >> "$LOG" 2>&1 && rm -f "$pending" || return 1
+		"$P/qubes-preadopt" restore "${pending%/*}" 9>&- >> "$LOG" 2>&1 && rm -f "$pending" || return 1
 	done
 }
 finish() {
@@ -62,9 +62,9 @@ run() {
 	log "run: $*"
 	rcfile=$(mktemp "$LOGDIR/.rc.XXXXXXXX") || return 1
 	if [ "$show" = 1 ] && [ "$quiet" = 0 ]; then
-		{ "$@" 2>&1; echo "$?" > "$rcfile"; } | tee -a "$LOG" || { rm -f "$rcfile"; rcfile=; return 1; }
+		{ "$@" 9>&- 2>&1; echo "$?" > "$rcfile"; } | tee -a "$LOG" || { rm -f "$rcfile"; rcfile=; return 1; }
 	else
-		{ "$@" >> "$LOG" 2>&1; echo "$?" > "$rcfile"; }
+		{ "$@" 9>&- >> "$LOG" 2>&1; echo "$?" > "$rcfile"; }
 	fi
 	r=$(cat "$rcfile") || r=1
 	rm -f "$rcfile"; rcfile=
@@ -74,10 +74,10 @@ run() {
 }
 . $P/qubes-update-env
 log "qubes-update-run: OpenBSD $(uname -r), proxy ${QUBES_UPDATES_PROXY:-none}"
-state() { { syspatch -l 2>/dev/null; pkg_info -q 2>/dev/null; } | sort | sha256; }
+state() { { syspatch -l 9>&- 2>/dev/null; pkg_info -q 9>&- 2>/dev/null; } | sort | sha256; }
 before=$(state)
 log "our repository: ${QUBES_PKG_REPO:-off}"
-$P/qubes-kernel-errata snapshot
+$P/qubes-kernel-errata snapshot 9>&-
 s0=$(wc -l < $LOG)
 run syspatch; sr=$?
 # 0.1.6.11: syspatch exits 2 when there is no patch to install: nothing to do, not a failure.
@@ -96,7 +96,7 @@ elif [ $sr != 0 ]; then
 	fi
 fi
 # right after syspatch: the mark must record the bsd.xen this qube had before any kernel package below
-kmsg=$($P/qubes-kernel-errata check); [ -n "$kmsg" ] && log "$kmsg"
+kmsg=$($P/qubes-kernel-errata check 9>&-); [ -n "$kmsg" ] && log "$kmsg"
 th=$(qubes_theirs)
 if [ -n "$th" ]; then
 	m0=$(wc -l < $LOG)
@@ -111,7 +111,7 @@ if [ -n "$QUBES_PKG_REPO" ]; then
 	# package (Salt's and the image's copies) is moved aside to /var/backups/qubes-adopt/<time>/ first, same or
 	# different checksum alike, as qubes-adopt does; pkg_add refuses to install over them ("Collision"). Put back if
 	# the repository pass fails. (Until 0.1.6.8: only an identical /usr/local/sbin/qubes-rw-setup.)
-	if ! pa=$($P/qubes-preadopt move 2>>$LOG); then log "pre-adopt failed (files put back)"; exit 24; fi
+	if ! pa=$($P/qubes-preadopt move 9>&- 2>>$LOG); then log "pre-adopt failed (files put back)"; exit 24; fi
 	[ -n "$pa" ] && log "pre-adopt: moved to $pa: $(tr '\n' ' ' < $pa/MANIFEST)"
 	n0=$(wc -l < $LOG)
 	# every qubes-vm-* must be in our repository: a miss for any of them is exit 24
@@ -128,10 +128,10 @@ if [ -n "$QUBES_PKG_REPO" ]; then
 	fi
 fi
 # kernel errata waiting for bsd.xen: our rebuilt kernel comes as qubes-vm-kernel-xen from the signed repo
-if ke=$($P/qubes-kernel-errata pending); then
+if ke=$($P/qubes-kernel-errata pending 9>&-); then
 	if [ -n "$QUBES_PKG_REPO" ] && run env PKG_PATH=$QUBES_PKG_PATH pkg_add -I qubes-vm-kernel-xen; then
-		if ke=$($P/qubes-kernel-errata pending); then log "KERNEL ERRATA STILL NEED bsd.xen: $ke (no qubes-vm-kernel-xen with them yet)"
-		else log "bsd.xen replaced by $(pkg_info -q | grep '^qubes-vm-kernel-xen-'): takes effect after the qube restarts"; fi
+		if ke=$($P/qubes-kernel-errata pending 9>&-); then log "KERNEL ERRATA STILL NEED bsd.xen: $ke (no qubes-vm-kernel-xen with them yet)"
+		else log "bsd.xen replaced by $(pkg_info -q 9>&- | grep '^qubes-vm-kernel-xen-'): takes effect after the qube restarts"; fi
 	else
 		log "KERNEL ERRATA STILL NEED bsd.xen: $ke (no qubes-vm-kernel-xen found; our repository: ${QUBES_PKG_REPO:-off})"
 	fi
@@ -141,7 +141,7 @@ rc=0
 if [ $obsolete = 1 ]; then
 	run pkg_delete -a -I || { log "pkg_delete -a failed"; rc=25; }
 fi
-$P/upgrades-status-notify skip-refresh >> $LOG 2>&1
+$P/upgrades-status-notify skip-refresh 9>&- >> $LOG 2>&1
 [ $rc = 0 ] || exit $rc
 if [ "$before" = "$after" ]; then log "no updates"; exit 100; fi
 log "updated"

@@ -612,6 +612,29 @@ reject_unsupported "backtick fortune inside double quotes in .login" "$R/root/.l
 cp -p "$W/clean-login" "$R/root/.login"
 printf '%s\n' 'f=fort; u=une; ${f}${u}' > "$W/neg-input"
 reject_unsupported "indirect command name" "$R/root/.profile"
+printf '%s\n' 'f=fort; u=une; "${f}${u}"' > "$W/neg-input"
+reject_unsupported "double-quoted indirect command name" "$R/root/.profile"
+printf '%s\n' 'f=fort; u=une; for"${u}"' > "$W/neg-input"
+reject_unsupported "partially double-quoted command name with expansion" "$R/root/.profile"
+printf '%s\n' 'f=fort; u=une; for${u}' > "$W/neg-input"
+reject_unsupported "suffix expansion in command name" "$R/root/.profile"
+printf '%s\n' 'f=fort; u=une; "for"${u}' > "$W/neg-input"
+reject_unsupported "quoted prefix with suffix expansion in command name" "$R/root/.profile"
+printf '%s\n' 'A=1 "${f}${u}"' > "$W/neg-input"
+reject_unsupported "env-prefixed double-quoted indirect command name" "$R/root/.profile"
+printf '%s\n' 'if true; then "${f}${u}"; fi' > "$W/neg-input"
+reject_unsupported "conditional double-quoted indirect command name" "$R/root/.profile"
+cp -p "$W/clean-profile" "$R/root/.profile"
+cat > "$R/root/.profile" <<'OKDQ'
+echo "${f}${u}"
+X="${f}${u}"
+PATH="$HOME/bin:$PATH"
+export FOO="$BAR"
+OKDQ
+run >/dev/null
+grep -qx 'echo "${f}${u}"' "$R/root/.profile" && grep -qx 'X="${f}${u}"' "$R/root/.profile" &&
+    grep -qx 'PATH="$HOME/bin:$PATH"' "$R/root/.profile" && grep -qx 'export FOO="$BAR"' "$R/root/.profile" || exit 1
+ok "double-quoted argument and assignment expansions remain allowed"
 cp -p "$W/clean-profile" "$R/root/.profile"
 printf '%s\n' 'fortune' > "$R/root/.profile"
 printf '%s\n' '$cmd' > "$R/home/a/.profile"

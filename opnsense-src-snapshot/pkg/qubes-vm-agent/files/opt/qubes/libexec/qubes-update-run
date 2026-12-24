@@ -146,7 +146,7 @@ ovb=$(ov)
 # 0.1.4.5: our packages (qubes-vm-*) come only from the 'qubes' repository: locked during the general pass (only the
 # ones not already locked by the owner, and unlocked again however the pass ends), then upgraded with -r qubes.
 ours=$(qubes_ours)
-qubes_lock_ours $ours || exit 1
+qubes_lock_ours $ours || exit 24
 if [ $remote_failed = 1 ]; then
 	log "general pass skipped (the other repositories did not refresh)"
 else

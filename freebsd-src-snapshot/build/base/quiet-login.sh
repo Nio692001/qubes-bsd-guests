@@ -108,6 +108,24 @@ quiet_login() {
 	        mode[++sp] = m
 	        ap[sp] = 0
 	        sub_is_cmd[sp] = (is_cmd ? 1 : 0)
+	        dq_cmd[sp] = 0
+	    }
+	    function is_cmd_word(str, pos, scp,   ws, ch, wpfx, pre, assign_re) {
+	        ws = pos
+	        while (ws > 1) {
+	            ch = substr(str, ws - 1, 1)
+	            if (ch ~ /[[:space:];&|()]/)
+	                break
+	            ws--
+	        }
+	        wpfx = substr(str, ws, pos - ws)
+	        if (wpfx ~ /^[A-Za-z_][A-Za-z_0-9]*=/)
+	            return 0
+	        pre = substr(str, 1, ws - 1)
+	        if (scp && pre ~ /(^|[;&|(])[[:space:]]*$/)
+	            return 1
+	        assign_re = "[A-Za-z_][A-Za-z_0-9]*=([^[:space:]" dq sq "]+|" dq "[^" dq "]*" dq "|" sq "[^" sq "]*" sq ")+[[:space:]]+"
+	        return (pre ~ ("(^|[;&|(])[[:space:]]*((if|then|elif|else|while|until|do|exec|command|!)[[:space:]]+|" assign_re ")*$"))
 	    }
 	    function brace_in_dq(   k) {
 	        for (k = sp; k >= 1 && mode[k] == "brace"; k--)
@@ -202,6 +220,9 @@ quiet_login() {
 	                    ended_cont = 1
 	                    i++
 	                    continue
+	                } else if (dq_cmd[sp] && c == "$" && substr(s, i + 1, 1) ~ /[{A-Za-z_]/) {
+	                    failed = 20
+	                    exit 20
 	                } else if (!is_login && substr(s, i, 3) == "$((") {
 	                    push_mode("arith", 0)
 	                    i += 3
@@ -293,8 +314,7 @@ quiet_login() {
 	            }
 	            # Only inspect unquoted command words. Quoted arguments and
 	            # comments may contain the same text literally.
-	            if (c == "$" && substr(s, i+1, 1) ~ /[{A-Za-z_]/ && aws &&
-	                (sub_cmd_pos || substr(s, 1, i-1) ~ /(^|[;&|(])[[:space:]]*((if|then|elif|else|while|until|do|exec|command|!)[[:space:]]+|[A-Za-z_][A-Za-z_0-9]*=[^[:space:]]+[[:space:]]+)+$/)) {
+	            if (c == "$" && substr(s, i+1, 1) ~ /[{A-Za-z_]/ && is_cmd_word(s, i, sub_cmd_pos)) {
 	                failed = 20
 	                exit 20
 	            }
@@ -374,7 +394,9 @@ quiet_login() {
 	                sub_cmd_pos = 0
 	                i++
 	            } else if (c == dq) {
+	                cmdw = is_cmd_word(s, i, sub_cmd_pos)
 	                push_mode("dq", 0)
+	                dq_cmd[sp] = cmdw
 	                aws = 0
 	                last_op = 0
 	                sub_cmd_pos = 0

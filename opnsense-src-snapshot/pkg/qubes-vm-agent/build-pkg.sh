@@ -78,10 +78,10 @@ opnsense)
 	# 0.1.3.19: from OG when OG's copy is the pinned v5, else opn-guest/ (OPN_START_HOOK=guest: OG's copy, unpinned)
 	h50=$(bl_opn_start_hook "$OG" "$H") || die "50-qubes"
 	install -m 755 "$h50" $S/usr/local/etc/rc.syshook.d/start/50-qubes || die "install 50-qubes"
-	# 0.1.3.19: v5 uses pkill -U 0 on qubesdb-sup.pid; pinned as 578f0300
-	[ "${OPN_START_HOOK:-pinned}" = guest ] || [ "$(sha256 -q $S/usr/local/etc/rc.syshook.d/start/50-qubes)" = 578f03004fd57d29b2f9132e0fdb925ecd27f674063f678a0cd163c1e3702f37 ] || die "50-qubes pin mismatch"
-	# 0.1.3.17+: net-qube script is vif-route-qubes v5 (qubes-opn-netvm also recognizes v4)
-	[ "$(sha256 -q $S/usr/local/share/qubes/netvm/vif-route-qubes)" = 57ea302d65161c96cb8d556e21cb59458554989581641337f83a9f4978e8ee0d ] || die "netvm/vif-route-qubes pin mismatch"
+	# 0.1.3.19: v5 uses pkill -U 0 on qubesdb-sup.pid; pinned as de975543
+	[ "${OPN_START_HOOK:-pinned}" = guest ] || [ "$(sha256 -q $S/usr/local/etc/rc.syshook.d/start/50-qubes)" = de97554302412a67be4174684f63d53f51afd53681f03c603d7ca989c516a736 ] || die "50-qubes pin mismatch"
+	# 0.1.3.17+: net-qube script is vif-route-qubes v6 (qubes-opn-netvm also recognizes v4)
+	[ "$(sha256 -q $S/usr/local/share/qubes/netvm/vif-route-qubes)" = f3fdac28a4a65ec95c8affdb2c28d96774039ad72daf675da08ac43935e04dae ] || die "netvm/vif-route-qubes pin mismatch"
 	install -m 644 "$OG/ldconfig-qubes" $S/usr/local/libdata/ldconfig/qubes || die "ldconfig-qubes"
 	install -m 555 "$OG/qubes-opnsense-wan" $S/opt/qubes/bin/qubes-opnsense-wan || die "qubes-opnsense-wan"
 	chmod 444 $S/usr/local/share/qubes/usb-policy.default || die "usb-policy.default"

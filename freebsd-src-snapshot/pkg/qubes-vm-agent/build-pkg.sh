@@ -54,7 +54,7 @@ freebsd)
 	strip $S/opt/qubes/bin/qubes-vmexec
 	# qubes-setup-network (stops dhclient on the Qubes vif, configures IPv4/IPv6) and rc.d qubes_agent v8.3
 	install -m 755 "$REPO/guest/qubes-setup-network" $S/opt/qubes/bin/qubes-setup-network || die "qubes-setup-network"
-	[ "$(sha256 -q $S/opt/qubes/bin/qubes-setup-network)" = 30ab5f13ed1deb2c3366065fde1ce26d7e7bcada68fb4cb26dbd5f97acf3c57a ] || die "qubes-setup-network pin mismatch (want 30ab5f13)"
+	[ "$(sha256 -q $S/opt/qubes/bin/qubes-setup-network)" = 20d8e35a220f41fd15ae7619c2b91fd8ee78cff6d4da16799c82c1280a0ef0df ] || die "qubes-setup-network pin mismatch (want 20d8e35a)"
 	# Shared FreeBSD guest scripts and units owned by the package (555 scripts, 444 data, root:wheel).
 	( cd "$H/flavor/freebsd" && tar cf - . ) | ( cd $S && tar xpf - ) || die "copy freebsd flavor"
 	while read -r h m f; do
@@ -70,7 +70,7 @@ fbfae2bf5f6bd2afbff23f18bdbf2e3ec5e61a2f6e63ce12454c21e6f1b62242 555 /opt/qubes/
 df23d0450972c8b170f195456c742f9dea058310ccfc391c26850ad9db84414e 555 /usr/local/etc/rc.d/qubes_rw
 97b9411bc45b7f7b18c8943952c2f3d835089cac0afb44d32ae677fc0adcd5ec 555 /usr/local/etc/rc.d/qubes_rw_late
 91d61fb9355fa7e744a8f0bc4c38418273517577876f94c36304e812e947326b 444 /usr/local/etc/pkg/repos/qubes-proxy.conf
-730ed62b28b9044c97832d1096468da9a1f2aa9b6836537fbc398b0e671b1e45 555 /opt/qubes/bin/qubes-netvm-setup
+d28e117300517e4e4e82d1abb2333ee34d2abc6365bcb63234ca1b63ab92c9a5 555 /opt/qubes/bin/qubes-netvm-setup
 17aaeffde14a7f07644d887ff9df734c7882a40cff9365ac3d4f14824c794723 555 /opt/qubes/bin/qubes-firewall-pf
 c06ce0b15694ab2bb9898edb0566e150768943709f7f724cc0734db8553207c8 555 /opt/qubes/bin/qubes-uplink
 c0f34645b5dd3d551089b26eb3768bdabd49204c1e0289f2b62ec75865420aea 555 /opt/qubes/bin/qubes-dns-watch
@@ -82,7 +82,7 @@ a7c87604a3f99e9b18cedfb4c7aa96f6b69d32f97e76f72b231ef2714833d57a 444 /etc/qubes/
 72190c25949c3d618c5619c0bfdecdbc3ee7fb5e6a31b31e201bc286f36f0c8a 444 /opt/qubes/etc/dhclient-exit-hooks.qubes
 a9140134302b0ef08b965dcb2831d71f25721ee6da7d2cfc8c3ff62c1f16fea9 444 /opt/qubes/lib/python/qubesdb.py
 873ba8018d5ec6bc39d5468094b65c59c05d353716711e779ab7a2eff0e32cf2 444 /opt/qubes/lib/python/qubesagent/firewall.py
-48ca840eeedc83b8da51cecce8b38d607ecaa18c9804578254c9566cdd8c6db8 555 /etc/xen/scripts/vif-route-qubes
+478ebb4c3037e6c0d831c0c75fcf5d71197960dfbcce83e2819feb32b43bf6a3 555 /etc/xen/scripts/vif-route-qubes
 EOSHARE
 	chmod 555 $S/opt/qubes/bin/qubes-setup-network || die "qubes-setup-network 555"
 	install -m 555 "$H/rc.d/qubes_agent" $S/usr/local/etc/rc.d/qubes_agent || die "rc.d qubes_agent"
@@ -156,7 +156,7 @@ if [ -n "${AUDIO:-}" ]; then
 	done
 	a=$S/usr/local/etc/rc.d/qubes_audio
 	install -m 555 "$REPO/guest/audio/rc/freebsd/qubes_audio" "$a" || die "audio rc"
-	[ "$(sha256 -q "$a")" = a6b4fb51df37c3765210188cd708fe05d9f908ba4867c0faa6503b10cd6e9a89 ] || die "audio rc pin mismatch"
+	[ "$(sha256 -q "$a")" = b621817e625ad8d8d3d7dedf4f85f1ea35b7c3102fabb9d3b017fa52458d22d1 ] || die "audio rc pin mismatch"
 	audiopost='rc="$R/etc/rc.conf"
 for kv in qubes_audio_enable=YES qubes_audio_mic=YES qubes_audio_oss_mic=NO; do grep -q "^${kv%%=*}=" "$rc" || sysrc -f "$rc" "$kv" >/dev/null; done
 grep -qE "^kld_list=.*cuse" "$rc" || sysrc -f "$rc" kld_list+=cuse >/dev/null

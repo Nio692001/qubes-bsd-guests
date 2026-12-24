@@ -78,9 +78,12 @@ class Services(unittest.TestCase):
         self.env.update(QUBES_TEST_ROOT=str(self.t), QVM_FR_DIR=str(self.t))
         for file in [OPEN/"files/usr/local/bin/qvm-features-request"] + [
                 base/"files/opt/qubes/bin/qvm-features-request" for base in (FB, OPN)]:
-            for arg in ("..=v", "a\nb=v", "a=", "a=..", "a=b\nc", "a=b/c"):
+            for arg in ("..=v", "a\nb=v", "a=.", "a=..", "a=b\nc", "a=b/c"):
                 self.assertNotEqual(self.invoke(file, args=[arg]), 0, arg)
             self.assertEqual(self.invoke(file, args=["foo.bar=some value"]), 0)
+            self.assertEqual(self.invoke(file, args=["a="]), 0)
+            self.assertEqual((self.t/"features-request/a").read_text(), "")
+            (self.t/"features-request/a").unlink()
 
     def test_set_date(self):
         self.stub("date", r"""
@@ -227,6 +230,22 @@ esac""")
             subprocess.run(["tar", "czf", "qubes-vm-agent-2.tgz", "+CONTENTS"], cwd=self.t, check=True)
             rc = self.invoke(LIB/"qubes-preadopt", args=["list"], changes=[("/etc/signify", str(self.t))])
             self.assertEqual(rc == 0, name == "qubes-a" and not verify and not link, name)
+        self.env["VERIFY"] = "0"
+        gui_paths = [
+            ("/usr/X11R6/lib/modules/drivers", "dummyqbs_drv.so", True),
+            ("/usr/X11R6/lib/modules/input", "qubes_drv.so", True),
+            ("/usr/local/lib", "libxf86-qubes-common.so.1.0", True),
+            ("/usr/local/bin", "qgui-windraw", True),
+            ("/usr/local/share/qubes-gui", "kshrc", True),
+            ("/usr/local/share/applications", "xterm.desktop", True),
+            ("/usr/X11R6/bin", "Xorg", False),
+            ("/etc", "passwd", False),
+        ]
+        for cwd, fname, allowed in gui_paths:
+            (self.t/"+CONTENTS").write_text(f"@cwd {cwd}\n{fname}\n")
+            subprocess.run(["tar", "czf", "qubes-vm-agent-2.tgz", "+CONTENTS"], cwd=self.t, check=True)
+            rc = self.invoke(LIB/"qubes-preadopt", args=["list"], changes=[("/etc/signify", str(self.t))])
+            self.assertEqual(rc == 0, allowed, f"{cwd}/{fname}")
 
     def test_update_lock(self):
         import fcntl
@@ -237,6 +256,26 @@ esac""")
             self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 24)
         self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 100)
         self.assertEqual(self.invoke(LIB/"qubes-update-run", args=["--log"]), 64)
+        # R4D-4: background child spawned inside run() must not inherit flock fd 9.
+        (self.t/"qubes-update-env").write_text("QUBES_PKG_REPO=\nqubes_theirs() { :; }\n")
+        self.stub("syspatch", '[ "${1:-}" = -l ] && exit 0; (/bin/sleep 5 >/dev/null 2>&1 & echo $! > "$T/bg.pid"); exit 2')
+        self.stub("qubes-kernel-errata", "exit 1")
+        self.stub("upgrades-status-notify", ":")
+        self.stub("pkg_delete", ":")
+        self.stub("pkg_info", ":")
+        self.stub("sha256", "echo hash")
+        self.stub("qubesdb-read", "exit 2")
+        rc = self.invoke(LIB/"qubes-update-run", changes=[("/usr/local/bin/qubesdb-read", "qubesdb-read")])
+        self.assertEqual(rc, 100)
+        bg_pid = int((self.t/"bg.pid").read_text().strip())
+        try:
+            with (self.t/"qubes-update.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            try:
+                os.kill(bg_pid, 15)
+            except OSError:
+                pass
 
     def test_restore_ownership(self):
         (self.t/"qubes-update-env").touch()
@@ -276,6 +315,51 @@ esac''')
         self.assertEqual(rc, 24)
         self.assertEqual((self.t/"restored").read_text().splitlines(),
                          [str(self.t/"backup/old"), str(self.t/"backup/current")])
+
+    def test_audio_supervision(self):
+        import time
+        # FreeBSD qubes_audio uses daemon -f -r -R 2 -P ... -d -f qubes/mic
+        (self.t/"rc.subr").write_text(
+            'checkyesno() { eval "v=\\$$1"; [ "$v" = YES ]; }\n'
+            'load_rc_config() { :; }\n'
+            'run_rc_command() { eval "${start_cmd}"; }\n'
+        )
+        self.stub("pgrep", "exit 1")
+        self.stub("daemon", 'echo "$@" >> "$T/fbsd-daemon.log"')
+        fb_rc = (ROOT/"freebsd-src-snapshot/guest/audio/rc/freebsd/qubes_audio").read_text()
+        fb_rc = (fb_rc.replace("/etc/rc.subr", str(self.t/"rc.subr"))
+                      .replace("/usr/sbin/daemon", str(self.t/"daemon"))
+                      .replace("/var/run/", str(self.t) + "/")
+                      .replace("/var/log/qubes", str(self.t/"log")))
+        self.assertEqual(subprocess.run(["sh", "-c", fb_rc, "fixture", "start"],
+                                        env=self.env, capture_output=True, timeout=4).returncode, 0)
+        args = (self.t/"fbsd-daemon.log").read_text()
+        self.assertIn("-f -r -R 2 -P", args)
+        self.assertIn("-d -f qubes/mic", args)
+        # OpenBSD qubes_audio restarts a disconnecting agent and stops cleanly on rc_stop
+        self.stub("ps", "echo 0")
+        self.stub("pkill", "exit 1")
+        self.stub("fake-audio", 'echo x >> "$T/audio.runs"; exit 1')
+        (self.t/"obsd-rc.subr").write_text('rc_cmd() { eval "rc_$1"; }\n')
+        ob_rc = (OPEN/"files/etc/rc.d/qubes_audio").read_text()
+        ob_rc = (ob_rc.replace("/etc/rc.d/rc.subr", str(self.t/"obsd-rc.subr"))
+                      .replace("/usr/local/libexec/qubes/qubes-audio-agent", str(self.t/"fake-audio"))
+                      .replace("/var/run/", str(self.t) + "/")
+                      .replace("/var/log/qubes", str(self.t/"log"))
+                      .replace("sleep 2", "/bin/sleep 0.1")
+                      .replace("sleep 1;", "/bin/sleep 0.1;"))
+        self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "start"],
+                                        env=self.env, capture_output=True, timeout=4).returncode, 0)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if (self.t/"audio.runs").exists() and len((self.t/"audio.runs").read_text().splitlines()) >= 2:
+                break
+            time.sleep(0.05)
+        runs = len((self.t/"audio.runs").read_text().splitlines()) if (self.t/"audio.runs").exists() else 0
+        self.assertGreaterEqual(runs, 2, "expected audio agent restart loop to run at least twice")
+        self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "stop"],
+                                        env=self.env, capture_output=True, timeout=4).returncode, 0)
+        self.assertFalse((self.t/"qubes-audio-sup.pid").exists())
 
 
 if __name__ == "__main__":

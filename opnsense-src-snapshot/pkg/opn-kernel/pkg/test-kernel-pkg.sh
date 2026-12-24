@@ -17,7 +17,7 @@ trap 'if [ -n "${T:-}" ] && [ "$T" != / ]; then rm -rf "$T"; fi' EXIT
 export ASSUME_ALWAYS_YES=yes
 pass=0; fail=0; ok() { echo "PASS $*"; pass=$((pass+1)); }; no() { echo "FAIL $*"; fail=$((fail+1)); }
 F="$T/boot/loader.conf.local"; H="$T/usr/local/sbin/qubes-opn-kernel"; N="$T/usr/local/sbin/qubes-opn-netvm"; S="$T/etc/xen/scripts/vif-route-qubes"
-V4SUM=57ea302d65161c96cb8d556e21cb59458554989581641337f83a9f4978e8ee0d
+V4SUM=f3fdac28a4a65ec95c8affdb2c28d96774039ad72daf675da08ac43935e04dae
 mkdir -p "$T/boot" "$T/var/db" "$T/etc/xen/scripts" "$T/usr/local/sbin" "$T/usr/local/share/qubes/netvm"
 install -m 555 "$NV" "$N"; install -m 555 "$V4" "$T/usr/local/share/qubes/netvm/vif-route-qubes"
 printf '#!/bin/sh\n# the image s vif-route-qubes (v2)\nexit 0\n' > "$S"; chmod 555 "$S"; cp -p "$S" "$T/orig-script"

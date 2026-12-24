@@ -152,7 +152,9 @@ echo $TAG > $M/etc/qubes-tmplx-tag
 # tester bug (drop 1): pkg_add -u typed in the template went direct (no netvm) and failed; only the agent's update
 # runner set the updates proxy. Login shells in a TEMPLATE now get the proxy too (app qubes have a netvm).
 [ ! -L "$M/etc/profile" ] || fail linked-profile
-sed -i '' '/^# qubes-updates-proxy (release 2)/,/^fi$/d' "$M/etc/profile" || fail profile
+_ptmp=$(mktemp "$M/etc/profile.tmp.XXXXXX") || fail profile
+sed '/^# qubes-updates-proxy (release 2)/,/^fi$/d' "$M/etc/profile" > "$_ptmp" &&
+	chmod 644 "$_ptmp" && mv -f "$_ptmp" "$M/etc/profile" || { rm -f "$_ptmp"; fail profile; }
 cat >> "$M/etc/profile" <<'PROFILE' || fail profile
 # qubes-updates-proxy (release 2)
 if [ "$(timeout 3 /usr/local/bin/qubesdb-read /qubes-vm-type 2>/dev/null)" = TemplateVM ]; then

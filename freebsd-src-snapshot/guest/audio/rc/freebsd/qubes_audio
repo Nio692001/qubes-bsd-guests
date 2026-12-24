@@ -38,6 +38,7 @@ load_rc_config $name
 
 command="/usr/local/libexec/qubes/qubes-audio-agent"
 voss="/usr/local/libexec/qubes/virtual_oss"
+pidfile_agent="/var/run/qubes-audio-agent.pid"
 pidfile_voss="/var/run/qubes-audio-voss.pid"
 start_cmd="${name}_start"
 stop_cmd="${name}_stop"
@@ -47,7 +48,11 @@ qubes_audio_start()
 {
 	local dev rec
 	if checkyesno qubes_audio_mic; then dev=qubes/mic; else dev=qubes/0; fi
-	pgrep -U 0 -xf "$command -f qubes/.*" >/dev/null || $command -f $dev || return 1
+	mkdir -p /var/log/qubes /var/run || return 1
+	if ! pgrep -U 0 -F "$pidfile_agent" >/dev/null 2>&1; then
+		/usr/sbin/daemon -f -r -R 2 -P "$pidfile_agent" \
+		    -o /var/log/qubes/qubes-audio.log "$command" -d -f "$dev" || return 1
+	fi
 	if checkyesno qubes_audio_oss; then
 		pgrep -U 0 -F "$pidfile_voss" >/dev/null 2>&1 && return 0
 		kldstat -q -m cuse || kldload cuse || return 1
@@ -66,13 +71,15 @@ qubes_audio_stop()
 {
 	[ ! -f "$pidfile_voss" ] || stop_root -F "$pidfile_voss" || return 1
 	rm -f "$pidfile_voss"
-	stop_root -xf "$command -f qubes/.*" || return 1
+	[ ! -f "$pidfile_agent" ] || stop_root -F "$pidfile_agent" || return 1
+	rm -f "$pidfile_agent"
+	pkill -U 0,_sndio -xf "$command .*-f qubes/.*" 2>/dev/null || [ "$?" = 1 ] || return 1
 	return 0
 }
 
 qubes_audio_status()
 {
-	if pgrep -U 0 -f "^$command" >/dev/null; then
+	if pgrep -U 0 -F "$pidfile_agent" >/dev/null 2>&1 || pgrep -U 0,_sndio -f "^$command" >/dev/null; then
 		echo "$name is running."
 	else
 		echo "$name is not running."; return 1

@@ -27,7 +27,10 @@ managed() {
 	/etc/qubes/*|/etc/qubes-rpc/*|/etc/rc.d/qubes_*|/etc/inetd.conf.qubes-updates|\
 	/usr/local/bin/qubes*|/usr/local/bin/qvm-*|/usr/local/bin/qrexec-*|/usr/local/bin/qopen-*|/usr/local/bin/aucat|\
 	/usr/local/sbin/xnb-proxyarp|/usr/local/sbin/qubes*|/usr/local/libexec/qubes/*|/usr/local/lib/qubes*|/usr/local/lib/lib*vchan*|\
-	/usr/local/lib/libqubes*|/usr/local/lib/libqrexec*|/usr/local/share/qubes/*|/usr/local/share/examples/qubes/*|\
+	/usr/local/lib/libqubes*|/usr/local/lib/libqrexec*|/usr/local/lib/libxf86-qubes-common.so*|\
+	/usr/local/bin/qgui-windraw|/usr/local/share/qubes/*|/usr/local/share/qubes-gui/*|\
+	/usr/local/share/examples/qubes/*|/usr/local/share/applications/xterm.desktop|\
+	/usr/X11R6/lib/modules/drivers/dummyqbs_drv.so|/usr/X11R6/lib/modules/input/qubes_drv.so|\
 	/bsd.xen|/bsd.xen.*) ;;
 	*) return 1 ;;
 	esac

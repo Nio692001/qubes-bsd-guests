@@ -12,6 +12,7 @@ sed "s|/opt/qubes/libexec/qubes-update-env|$t/env|" "$base/upgrades-installed-ch
 cat > "$t/pkg" <<'EOF'
 #!/bin/sh
 case $1 in
+info) [ "$2" = -e ] && [ "$3" = qubes-vm-agent ] ;;
 query) if [ -f "$T/locked" ]; then echo 1; else echo 0; fi ;;
 lock) touch "$T/locked" ;;
 unlock) rm "$T/locked"; echo unlocked >> "$T/log" ;;
@@ -36,4 +37,9 @@ for sig in TERM KILL; do
     fi
     [ ! -f "$t/locked" ] && [ ! -f "$t/db/update-locked" ] || exit 1
 done
+# A deleted package recorded in the lock journal must not block recovery of remaining packages.
+printf 'qubes-vm-removed\nqubes-vm-agent\n' > "$t/db/update-locked"
+touch "$t/locked"
+sh -c '. "$T/env"; qubes_recover_locks'
+[ ! -f "$t/locked" ] && [ ! -e "$t/db/update-locked" ] || exit 1
 echo PASS

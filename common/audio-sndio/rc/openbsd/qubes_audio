@@ -8,17 +8,80 @@
 
 daemon="/usr/local/libexec/qubes/qubes-audio-agent"
 daemon_flags="-f qubes/mic"
+sup_pid="/var/run/qubes-audio-sup.pid"
+audio_log="/var/log/qubes/qubes-audio.log"
 
 . /etc/rc.d/rc.subr
 
 rc_reload=NO
 
+sup_is_root() {
+	[ -f "$sup_pid" ] && [ ! -L "$sup_pid" ] || return 1
+	_sp=$(cat "$sup_pid" 2>/dev/null)
+	case "$_sp" in ''|0*|*[!0-9]*) return 1 ;; esac
+	kill -0 "$_sp" 2>/dev/null || return 1
+	_uid=$(ps -o uid= -p "$_sp" 2>/dev/null | tr -d ' \t')
+	[ "$_uid" = 0 ] || return 1
+	printf '%s\n' "$_sp"
+}
+
 rc_pre() {
-	# base sndiod would take /tmp/sndio/sock0 first
-	if pgrep -qxf /usr/bin/sndiod; then
+	# base sndiod would take /tmp/sndio/sock0 first. r18 L6: count only a real base sndiod (it runs as _sndio, or as
+	# root before it drops privileges): a user's own process named /usr/bin/sndiod must not block the audio agent
+	if pgrep -U _sndio,0 -qxf /usr/bin/sndiod; then
 		echo "qubes_audio: base sndiod is running; rcctl disable sndiod" >&2
 		return 1
 	fi
 }
 
-rc_cmd $1
+rc_start() {
+	[ ! -L "$sup_pid" ] || return 1
+	mkdir -p /var/log/qubes /var/run || return 1
+	if sup_is_root >/dev/null 2>&1; then
+		return 0
+	fi
+	(
+		child=""
+		stop_loop() {
+			[ -z "$child" ] || kill "$child" 2>/dev/null
+			[ -z "$child" ] || wait "$child" 2>/dev/null
+			rm -f "$sup_pid"
+			exit 0
+		}
+		trap stop_loop TERM INT HUP
+		while :; do
+			"$daemon" -d $daemon_flags >> "$audio_log" 2>&1 &
+			child=$!
+			wait "$child"
+			child=""
+			sleep 2
+		done
+	) </dev/null >/dev/null 2>&1 &
+	_new=$!
+	_tmp=$(mktemp "${sup_pid}.tmp.XXXXXX") || { kill "$_new" 2>/dev/null; return 1; }
+	if printf '%s\n' "$_new" > "$_tmp" && chmod 644 "$_tmp" && [ ! -L "$sup_pid" ] && mv -f "$_tmp" "$sup_pid"; then
+		return 0
+	fi
+	rm -f "$_tmp"
+	kill "$_new" 2>/dev/null
+	return 1
+}
+
+rc_check() {
+	sup_is_root >/dev/null 2>&1 && return 0
+	pgrep -U 0,_sndio -qxf "$daemon -d $daemon_flags"
+}
+
+rc_stop() {
+	if _sp=$(sup_is_root 2>/dev/null); then
+		kill "$_sp" 2>/dev/null || true
+	fi
+	pkill -U 0,_sndio -xf "$daemon -d $daemon_flags" 2>/dev/null || [ "$?" = 1 ] || return 1
+	i=0
+	while rc_check; do
+		[ "$i" -lt 10 ] || return 1
+		sleep 1; i=$((i+1))
+	done
+	rm -f "$sup_pid"
+}
+rc_cmd "$1"

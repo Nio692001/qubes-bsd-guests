@@ -7,7 +7,7 @@
 # done when the qrexec agent isn't running (an image build, a chroot), and the exit code is 1 if any request
 # was refused or the commit failed.
 # Checked here before anything is written (dom0 refuses the WHOLE request for one bad value, spec point 1):
-# NAME in [A-Za-z0-9._-], VALUE only [A-Za-z0-9-.,_= ] (nonempty). A refused pair is skipped and the request returns an error.
+# NAME in [A-Za-z0-9._-], VALUE only [A-Za-z0-9-.,_= ] (empty allowed to unset a feature). A refused pair is skipped and the request returns an error.
 # Test mode (no qubesdb, no dom0): QVM_FR_DIR=DIR writes each request to the file DIR/features-request/NAME
 # and --commit only appends 'commit' to DIR/commits.
 P=/usr/local/bin
@@ -32,7 +32,7 @@ for a; do
 	if [ ${#path} -gt 63 ]; then
 		echo "qvm-features-request: feature '$name' too long, ignoring" >&2; err=1; continue
 	fi
-	case "$value" in ''|.|..|*[!A-Za-z0-9.,_=\ -]*) err=1; continue ;; esac
+	case "$value" in .|..|*[!A-Za-z0-9.,_=\ -]*) err=1; continue ;; esac
 	if [ -n "${QVM_FR_DIR:-}" ]; then
 		mkdir -p "$QVM_FR_DIR/features-request" && printf '%s' "$value" > "$QVM_FR_DIR$path" || err=1
 	else

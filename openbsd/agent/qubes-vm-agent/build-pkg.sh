@@ -102,19 +102,19 @@ chmod 444 $S/etc/qubes/rpc-config/qubes.UpdatesProxy || die "UpdatesProxy rpc-co
 # 0.1.6.16 (networking net/obsd-pvh-next c965b36): qubes-setup-network v8.1 (31ae8b77 there; here with /usr/local/bin: 93ddb3de)
 # 0.1.6.17 (networking net/obsd-pvh-next b7d5a01): v9 (3437bbc8 there: ra6_pf leaves a net qube's pf to qubes-xnb-net; an
 # uplink re-attach no longer replaces its ruleset); here with /usr/local/bin and published comments: 847cfcd2
-[ "$(sha256 -q $S/usr/local/sbin/qubes-setup-network)" = 562195f0ff7f44d7d807799df91f1fd7e57e77b77105176c09bda69d5eb6df9d ] || die "qubes-setup-network is not v9 562195f0"
+[ "$(sha256 -q $S/usr/local/sbin/qubes-setup-network)" = 6cf260a1865ee73591d50e82d093b729c82e5b91985961deff5b31f2b89ea117 ] || die "qubes-setup-network pin mismatch (want 6cf260a1)"
 [ "$(sha256 -q $H/src/net/qubes-gw-arp.c)" = eb02d15a2792a4bdd557ab9b197f9bb13a25b87c11544a6704d157919e1311fb ] || die "qubes-gw-arp.c is not eb02d15a"
 cc -O2 -o $S/usr/local/sbin/qubes-gw-arp $H/src/net/qubes-gw-arp.c || die "cc qubes-gw-arp"
 # 0.1.6.15 (networking net/obsd-pvh-next a263ac4, proxy-ARP v2): xnb-proxyarp v2 (source ee2fe87d, here 450dbb07: a revised introductory comment; permanent entry, the
 # caller's routing table, a stale entry replaced; the image's unowned v1 copy is moved aside by pre-adopt) and qubes-xnb-net
 # v6.10 (d566b373 there, + our firewall.py guard here: 111d72fa; logs each failed proxy-ARP add once)
-[ "$(sha256 -q $H/src/net/xnb-proxyarp.c)" = 450dbb078318d696bde18c867c10fdedd12b991142ccd7ae44b2901a7d334ca9 ] || die "xnb-proxyarp.c is not v2 450dbb07"
+[ "$(sha256 -q $H/src/net/xnb-proxyarp.c)" = e8b6be699c20cf06c26462bb4caa001dd75336a296d56428f5535787c97364eb ] || die "xnb-proxyarp.c pin mismatch (want e8b6be69)"
 cc -O2 -o $S/usr/local/sbin/xnb-proxyarp $H/src/net/xnb-proxyarp.c || die "cc xnb-proxyarp"
 strip $S/usr/local/sbin/xnb-proxyarp; chmod 555 $S/usr/local/sbin/xnb-proxyarp || die "xnb-proxyarp mode"
 # 0.1.6.16 (c965b36): qubes-xnb-net v6.11 (8abc935f there: the gateway on vether127 when this qube has no netvm of its own,
 # not lo1: proxy ARP never reached a loopback-held gateway) + our firewall.py guard: b2febfa9
 # 0.1.6.17: the same code, two revised comments: 229470ac
-[ "$(sha256 -q $S/usr/local/sbin/qubes-xnb-net)" = 6ecb990cd98fe8cc116ffd08d470478bb5853421f6360802e0e0a90e0863bade ] || die "qubes-xnb-net is not v6.11+guard 6ecb990c"
+[ "$(sha256 -q $S/usr/local/sbin/qubes-xnb-net)" = f80d3b385fb3ab85be9606312fd16ff7f53b0475ea0284386f09e8afd938d268 ] || die "qubes-xnb-net pin mismatch (want f80d3b38)"
 strip $S/usr/local/sbin/qubes-gw-arp; chmod 555 $S/usr/local/sbin/qubes-gw-arp || die "qubes-gw-arp mode"
 [ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-mac)" = 9e9195aab112cea0f3ec6094539b08d9f2a7977441c65cbda49975af12806247 ] || die "qubes-wifi-mac is not v3 9e9195aa"
 # 0.1.6.15 (2026-12-14, networking a92573f): qubes-uplink v2: a Wi-Fi card's hostname.<card> is read with ksh builtins and
@@ -127,7 +127,7 @@ if [ "${QUBES_WIFI_KEY:-yes}" = yes ]; then
 	cc -O2 -Wall -Wextra -o $S/usr/local/sbin/qubes-wifi-key $H/src/wifi/qubes-wifi-key.c -lutil || die "cc qubes-wifi-key"
 	strip $S/usr/local/sbin/qubes-wifi-key; chmod 555 $S/usr/local/sbin/qubes-wifi-key || die "qubes-wifi-key mode"
 	# Both join and --wipe require the sys-net role. Keep the installed helper pinned.
-	[ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-join)" = 05ea3b918f0ff636c6a8dc607d93f0251c5a7225554ea132c50e8d2f840ca1ef ] || die "qubes-wifi-join is not 05ea3b91"
+	[ "$(sha256 -q $S/usr/local/sbin/qubes-wifi-join)" = 4a7854201aff26a322f8c7bd8f23fee56f48a33fe4a17e580a61290a99c6d1f9 ] || die "qubes-wifi-join pin mismatch (want 4a785420)"
 	chmod 555 $S/usr/local/sbin/qubes-wifi-join || die "qubes-wifi-join mode"
 	echo "variant A: qubes-wifi-key and qubes-wifi-join built in"
 else rm -f $S/usr/local/sbin/qubes-wifi-join; echo "variant B: no qubes-wifi-key, no qubes-wifi-join (qubes-uplink refuses Wi-Fi)"; fi
@@ -153,13 +153,14 @@ install -m 444 $VP $S/usr/local/libexec/qubes/vmexec.py || die vmexec.py
 AUDIO=${AUDIO:-/build/audio}
 [ -f $AUDIO/v34/out/obsd-qubes-audio-agent-v34 ] || die "AUDIO $AUDIO has no v34/out/obsd-qubes-audio-agent-v34"
 if [ -n "${AUDIO:-}" ]; then
+	# Note: obsd-qubes-audio-agent-v34 is rebuilt and re-pinned in Phase 5 from updated common/audio-sndio/libsndio/sio_qubes.c.
 	[ "$(sha256 -q $AUDIO/v34/out/obsd-qubes-audio-agent-v34)" = e6d5ad81bc17ed6140aefc6a4111871361a1770d35c9594d033d664beedeaf1e ] || die "audio agent hash"
 	[ "$(sha256 -q $AUDIO/v3/rc/openbsd/qubes_audio)" = cab3e68cb9f622d1b9cf3216958c572674051c4b19907e688ca40186c96b76a0 ] || die "audio rc hash"
 	install -m 755 $AUDIO/v34/out/obsd-qubes-audio-agent-v34 $S/usr/local/libexec/qubes/qubes-audio-agent || die "audio agent"
 	# next version (r18 L6): rc.d qubes_audio is ours (files/etc/rc.d, staged above): audio-agent's v3 cab3e68c with
 	# the sndiod check limited to _sndio/root (pgrep -U _sndio,0); the AUDIO copy is still checked as its source
 	chmod 555 $S/etc/rc.d/qubes_audio || die "audio rc mode"
-	[ "$(sha256 -q $S/etc/rc.d/qubes_audio)" = 1ae96e7547bf4803ccab6ec1f45903133edc45a59a5df155f9a5e584fcc8c39c ] || die "audio rc (files/) hash"
+	[ "$(sha256 -q $S/etc/rc.d/qubes_audio)" = 016312031feab74c10faa2d608091aed86aaf07aa3fd7c7d7522d884bb33bcd1 ] || die "audio rc (files/) hash"
 fi
 [ -x $S/usr/local/libexec/qubes/qubes-audio-agent ] && [ -x $S/etc/rc.d/qubes_audio ] || die "audio agent or rc.d qubes_audio missing from the package"
 # 0.1.6.6: r06 F3/V1 user tools from the user-level qrexec thread (brain guest-bsd-r06-f3-build, 0d876b0): the staged
