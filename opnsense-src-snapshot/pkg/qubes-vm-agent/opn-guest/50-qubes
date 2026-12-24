@@ -1,22 +1,79 @@
 #!/bin/sh
-# OPNsense start hook (rc.syshook.d/start, after OPNsense has configured the system): the qrexec agent, the
-# permanent ARP entry for the Qubes gateway on the uplink (the upstream netvm's side of a Qubes vif is always
-# fe:ff:ff:ff:ff:ff), and, when qubesdb says this qube provides network, the netvm part (qubes-netvm-setup-opnsense).
-# qubesdb-daemon was started by the early hook 30-qubes.
-P=/opt/qubes/bin; L=/var/log/qubes/start.log
+# OPNsense start hook (rc.syshook.d/start, after OPNsense has configured the system): supervise qubesdb-daemon
+# and qrexec-agent, pin permanent ARP/NDP for the Qubes gateway only on the selected Xen WAN interface,
+# and run qubes-netvm-setup-opnsense.
+set -f
+P=/opt/qubes/bin; R=/var/run/qubes; L=/var/log/qubes/start.log
 export XENSTORED_PATH=/dev/xen/xenstore
-mkdir -p /var/log/qubes /var/run/qubes
-echo "start $(date '+%F %T')" > $L
-pgrep -U 0 -x qubesdb-daemon >/dev/null || (nohup $P/qubesdb-daemon 0 > /var/log/qubes/qubesdb.log 2>&1 < /dev/null &)
-# v2 (v2, 2026-12-06): qubesdb-daemon forks itself when ready, so it can't sit under daemon(8)
-# directly; a check every 2 s (a shell loop under daemon(8), as the FreeBSD qubes_agent 7.1 has) starts it again
-# when no copy runs. qubes-firewall-pf v2 keeps its rules meanwhile and is restarted by its own supervisor.
-[ -f /var/run/qubes/qubesdb-sup.pid ] && pkill -U 0 -F /var/run/qubes/qubesdb-sup.pid
-/usr/sbin/daemon -f -P /var/run/qubes/qubesdb-sup.pid -o /var/log/qubes/qubesdb-sup.log \
-    /bin/sh -c 'export XENSTORED_PATH=/dev/xen/xenstore; while sleep 2; do pgrep -U 0 -x qubesdb-daemon >/dev/null && continue; echo "$(date): qubesdb-daemon gone, starting it"; '$P'/qubesdb-daemon 0 >> /var/log/qubes/qubesdb.log 2>&1; done'
-pkill -U 0 -x qrexec-agent; (nohup $P/qrexec-agent --no-fork-server > /var/log/qubes/qrexec-agent.log 2>&1 < /dev/null &)
-q() { timeout 3 $P/qubesdb-read "$@" 2>/dev/null; }
-gw=$(q /qubes-gateway) && IF=$(ifconfig -l | tr ' ' '\n' | grep -E '^xn[0-9]' | head -1) && [ -n "$IF" ] && {
-    q /net-config/$(ifconfig "$IF" ether | awk '/ether/ {print $2}')/custom >/dev/null || arp -S "$gw" fe:ff:ff:ff:ff:ff >> $L 2>&1
-    echo "uplink $IF gateway $gw" >> $L; }
-$P/qubes-netvm-setup-opnsense >> $L 2>&1
+mkdir -p /var/log/qubes "$R"
+echo "start $(date '+%F %T')" > "$L"
+
+stop_pid() {
+    _pidfile=$1
+    _proc=$2
+    [ ! -f "$_pidfile" ] || pkill -U 0 -F "$_pidfile"
+    [ -z "$_proc" ] || pkill -U 0 -x "$_proc"
+    _i=0
+    while { [ -f "$_pidfile" ] && pgrep -U 0 -F "$_pidfile" >/dev/null 2>&1; } ||
+          { [ -n "$_proc" ] && pgrep -U 0 -x "$_proc" >/dev/null 2>&1; }; do
+        [ "$_i" -lt 15 ] || { echo "50-qubes: $_pidfile did not stop" >> "$L"; return 1; }
+        sleep 1
+        _i=$((_i + 1))
+    done
+    rm -f "$_pidfile"
+}
+
+valid_ip4() {
+    awk -v a="$1" 'BEGIN {
+        if (split(a, o, /[.]/) != 4) exit 1
+        for (i = 1; i <= 4; i++)
+            if (o[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || o[i] > 255) exit 1
+        exit 0
+    }'
+}
+valid_ip6() {
+    printf '%s\n' "$1" | grep -Eqx '[0-9a-fA-F:]{2,39}' || return 1
+    case "$1" in *:*) return 0 ;; *) return 1 ;; esac
+}
+
+pgrep -U 0 -x qubesdb-daemon >/dev/null || (nohup "$P/qubesdb-daemon" 0 > /var/log/qubes/qubesdb.log 2>&1 < /dev/null &)
+if stop_pid "$R/qubesdb-sup.pid" ""; then
+    /usr/sbin/daemon -f -P "$R/qubesdb-sup.pid" -o /var/log/qubes/qubesdb-sup.log \
+        /bin/sh -c 'export XENSTORED_PATH=/dev/xen/xenstore; while sleep 2; do pgrep -U 0 -x qubesdb-daemon >/dev/null && continue; echo "$(date): qubesdb-daemon gone, starting it"; '"$P"'/qubesdb-daemon 0 >> /var/log/qubes/qubesdb.log 2>&1; done'
+fi
+
+# Supervise qrexec-agent under daemon(8) so a crash never permanently breaks dom0 qrexec.
+if stop_pid "$R/qrexec-agent.pid" "qrexec-agent"; then
+    /usr/sbin/daemon -f -r -R 5 -P "$R/qrexec-agent.pid" -o /var/log/qubes/qrexec-agent.log \
+        $P/qrexec-agent --no-fork-server
+fi
+
+q() { timeout 3 "$P/qubesdb-read" "$@" 2>/dev/null; }
+# Match 30-qubes WAN selection: query --wan-if and pin gateway ARP/NDP only when WAN is an available Xen NIC.
+IF=$(/usr/local/bin/php "$P/qubes-opnsense-wan" --wan-if 2>> "$L") || IF="__err__"
+if [ "$IF" != "__err__" ]; then
+    cards=$(ifconfig -l | tr ' ' '\n' | grep -E '^xn[0-9]+$')
+    if [ -z "$IF" ]; then
+        IF=$(printf '%s\n' "$cards" | head -1)
+    elif ! printf '%s\n' "$cards" | grep -Fxq -- "$IF"; then
+        echo "uplink $IF is not an available Xen NIC: skipping Qubes gateway ARP pin" >> "$L"
+        IF=""
+    fi
+    if [ -n "$IF" ]; then
+        mac=$(ifconfig "$IF" ether 2>/dev/null | awk '/ether/ {print $2; exit}')
+        custom=0
+        [ -n "$mac" ] && q "/net-config/$mac/custom" >/dev/null && custom=1
+        gw=$(q /qubes-gateway) || gw=""
+        if [ -n "$gw" ] && valid_ip4 "$gw"; then
+            [ "$custom" = 1 ] || arp -S "$gw" fe:ff:ff:ff:ff:ff >> "$L" 2>&1
+            echo "uplink $IF gateway $gw" >> "$L"
+        fi
+        gw6=$(q /qubes-gateway6) || gw6=""
+        if [ -n "$gw6" ] && valid_ip6 "$gw6"; then
+            [ "$custom" = 1 ] || ndp -s "$gw6" fe:ff:ff:ff:ff:ff >> "$L" 2>&1
+            echo "uplink $IF gateway6 $gw6" >> "$L"
+        fi
+    fi
+fi
+
+"$P/qubes-netvm-setup-opnsense" >> "$L" 2>&1

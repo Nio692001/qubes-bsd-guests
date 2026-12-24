@@ -27,6 +27,9 @@ printf '%s %s\n' "$cmd" "$*" >> "$T/log"
 case "$cmd" in
     lockf) shift 3; exec "$@" ;;
     qubesdb-read)
+        if [ "${DB_ERROR_DNS:-0}" = 1 ]; then
+            case "$1" in /qubes-primary-dns|/qubes-secondary-dns) exit 1 ;; esac
+        fi
         [ "$DB_ERROR" = 0 ] || exit 1
         [ -f "$T/db$1" ] || exit 2
         cat "$T/db$1" ;;
@@ -37,7 +40,12 @@ case "$cmd" in
         case "$1" in
             -l) echo "$CARDS" ;;
             '') cat "$T/local" "$T/addr" ;;
-            *) case " $CARDS " in *" $1 "*) [ "$#" != 1 ] || cat "$T/addr" ;; *) exit 1 ;; esac ;;
+            *) case " $CARDS " in *" $1 "*)
+                if [ "$#" = 2 ] && [ "$2" = ether ]; then
+                    printf '\tether 02:00:00:00:00:01\n'
+                elif [ "$#" = 1 ]; then
+                    cat "$T/addr"
+                fi ;; *) exit 1 ;; esac ;;
         esac ;;
     route)
         case "$*" in
@@ -81,7 +89,7 @@ esac
 MOCK
 chmod +x "$B/mock"
 for cmd in qubesdb-read qubesdb-write qubesdb-daemon qrexec-agent qubes-updates-proxy \
-    ifconfig route pfctl sysctl pgrep pkill daemon lockf ldconfig sleep arp php; do
+    ifconfig route pfctl sysctl pgrep pkill daemon lockf ldconfig sleep arp ndp php; do
     ln -s mock "$B/$cmd"
 done
 PHP_XML=
@@ -121,7 +129,7 @@ reset_case() {
     put qubes-netvm-gateway 10.137.0.1
     put qubes-netvm-primary-dns 10.139.1.1
     put qubes-netvm-secondary-dns 10.139.1.2
-    export CARDS='lo0 lo1 xn0 xn1 igc0 wlan0 pppoe0' DEFAULT=igc0 DEFAULT6='' DB_ERROR=0 FAIL_LOAD='' \
+    export CARDS='lo0 lo1 xn0 xn1 igc0 wlan0 pppoe0' DEFAULT=igc0 DEFAULT6='' DB_ERROR=0 DB_ERROR_DNS=0 FAIL_LOAD='' \
         FAIL_DAEMON=never RUNNING='' PHP_STATUS=0
     wan igc0
     printf '%s\n' 'inet 127.0.0.1 netmask 0xff000000' 'inet 10.137.0.1 netmask 0xffffffff' > "$T/local"
@@ -165,7 +173,7 @@ reset_case
 DEFAULT=xn1
 wan xn1
 put qubes-primary-dns 203.0.113.53
-put qubes-secondary-dns '10.0.0.1 pass all'
+put qubes-secondary-dns '198.51.100.1 pass all'
 put qubes-service/qubes-firewall ''
 put qubes-service/qubes-updates-proxy 1
 echo 'nameserver 127.0.0.1' > "$T/etc/resolv.conf"
@@ -401,8 +409,86 @@ put qubes-gateway 10.137.0.2
 run 30-qubes
 check 'unassigned WAN may use first Xen NIC' has wan-write 'qubes-opnsense-wan xn0 10.137.0.1 10.137.0.2'
 check 'start hook supervises QubesDB' has bin/50-qubes 'qubesdb-sup.pid'
+check 'start hook supervises qrexec-agent under daemon' has bin/50-qubes 'qrexec-agent.pid'
 check 'start hook runs qrexec without fork server' has bin/50-qubes 'qrexec-agent --no-fork-server'
 check 'start hook looks for root daemon' has bin/50-qubes 'pgrep -U 0 -x qubesdb-daemon'
 check 'start hook kills supervisor root-only' has bin/50-qubes 'pkill -U 0 -F'
+check 'netvm setup uses lockf -k' has bin/qubes-netvm-setup-opnsense 'lockf -k'
+
+# Wave 4C regressions: T-077, T-079, T-090, T-096, T-097
+reset_case
+put qubes-netvm-gateway6 fd09::1
+setup
+check 'T-077 inbound IPv4 client-to-downstream block in 0base (before qubes-firewall)' has qubes-vif 'block drop in quick on qubes_vif inet to <qubes_downstream>'
+check 'T-077 inbound IPv6 client-to-downstream6 block in 0base (before qubes-firewall)' has qubes-vif 'block drop in quick on qubes_vif inet6 to <qubes_downstream6>'
+check 'T-090 UDP 68/546 anti-spoof drop in 0base (before qubes-firewall)' has qubes-vif 'block drop in quick on qubes_vif proto udp to port { 68, 546 }'
+check 'T-090 unreachable port 68 rule removed from tail' lacks qubes-tail 'port 68'
+check 'T-079 broadcast and IPv4 multicast blocked in 0base' has qubes-vif 'block drop in quick on qubes_vif inet to { 224.0.0.0/4, 255.255.255.255/32 }'
+check 'T-079 IPv6 non-ICMPv6 multicast ff00::/8 blocked in 0base' has qubes-vif 'block drop in quick on qubes_vif inet6 proto ! icmp6 to ff00::/8'
+
+# T-096: 50-qubes uses --wan-if (no arp on spare xn0 for physical WAN; uses xn1 when WAN=xn1)
+reset_case
+wan igc0
+put qubes-gateway 10.137.0.2
+run 50-qubes
+check 'T-096 50-qubes skips arp -S when WAN is physical igc0 with spare xn0' lacks log 'arp -S'
+check 'T-096 50-qubes launches supervised qrexec-agent' has log 'qrexec-agent.pid'
+reset_case
+wan xn1
+put qubes-gateway 10.137.0.2
+run 50-qubes
+check 'T-096 50-qubes pins gateway ARP for configured Xen WAN xn1' has log 'arp -S 10.137.0.2'
+check 'T-096 50-qubes logs selected xn1 not xn0' has var/log/qubes/start.log 'uplink xn1 gateway 10.137.0.2'
+
+# T-096: 30-qubes preserves saved DNS on transient QubesDB DNS read failure
+reset_case
+wan xn1
+put qubes-ip 10.137.0.1
+put qubes-gateway 10.137.0.2
+DB_ERROR_DNS=1
+run 30-qubes
+check 'T-096 30-qubes defers config write on transient DNS read error' test "$rc" != 0
+check 'T-096 30-qubes does not overwrite saved DNS on timeout' test ! -s "$T/wan-write"
+
+# T-096: qubes-opnsense-wan preserves non-placeholder LAN and skips non-IPv4 DNS (static check when php absent)
+check 'T-096 qubes-opnsense-wan skips non-IPv4 DNS instead of exiting 2' has bin/qubes-opnsense-wan 'skipping non-IPv4 DNS entry'
+check 'T-096 qubes-opnsense-wan guards empty ifconfig -l before LAN check' has bin/qubes-opnsense-wan 'keeping non-placeholder LAN'
+
+# T-097: qubes-opn-netvm POSIX sed [[:blank:]], live-root QUBES_TEST_ROOT gate, boot failure exit code
+NROOT="$T/opn-root"
+mkdir -p "$NROOT/boot/netvm" "$NROOT/boot/kernel.test" "$NROOT/etc/xen/scripts" \
+    "$NROOT/usr/local/share/qubes/netvm" "$NROOT/var/backups/qubes-opn-netvm" "$NROOT/var/run"
+printf 'hotplug_wait\n' > "$NROOT/boot/netvm/kernel"
+printf 'hotplug_wait\n' > "$NROOT/boot/kernel.test/kernel"
+cat > "$B/strings" <<'STR'
+#!/bin/sh
+cat "$1"
+STR
+chmod +x "$B/strings"
+printf 'kernel="netvm"\n' > "$NROOT/boot/loader.conf.local"
+OPN_NETVM="$PWD/pkg/qubes-vm-agent/flavor/opnsense/usr/local/sbin/qubes-opn-netvm"
+st_netvm=$(QUBES_ROOT="$NROOT" sh "$OPN_NETVM" status)
+check 'T-097 POSIX sed preserves kernel name containing t (netvm)' \
+    sh -c 'printf "%s\n" "$1" | grep -q "next kernel: /boot/netvm/kernel tunable: yes"' _ "$st_netvm"
+printf '\tkernel="kernel.test"\n' > "$NROOT/boot/loader.conf.local"
+st_tab=$(QUBES_ROOT="$NROOT" sh "$OPN_NETVM" status)
+check 'T-097 POSIX sed handles tab-indented kernel= line' \
+    sh -c 'printf "%s\n" "$1" | grep -q "next kernel: /boot/kernel.test/kernel tunable: yes"' _ "$st_tab"
+: > "$NROOT/.qubes-test-hooks"
+st_live=$(QUBES_ROOT="" QUBES_TEST_ROOT="$NROOT" QUBES_NETVM_KERNEL="$NROOT/boot/netvm/kernel" sh "$OPN_NETVM" status)
+check 'T-097 QUBES_TEST_ROOT ignored on live root (QUBES_ROOT empty)' \
+    sh -c '! printf "%s\n" "$1" | grep -q "$2"' _ "$st_live" "$NROOT/boot/netvm/kernel"
+# T-097 boot reconciliation returns nonzero when shipped script is missing/mismatched
+printf '# >>> qubes-opn-netvm (Qubes net qube: vif-route-qubes v4 + hotplug wait; remove with qubes-opn-netvm disable)\nhw.xnb.hotplug_wait="1"\n# <<< qubes-opn-netvm\n' > "$NROOT/boot/loader.conf.local"
+printf 'corrupt\n' > "$NROOT/usr/local/share/qubes/netvm/vif-route-qubes"
+cat > "$B/sysctl" <<'SYS'
+#!/bin/sh
+[ "$2" = hw.xnb.hotplug_wait ] && echo 1
+SYS
+chmod +x "$B/sysctl"
+brc=0
+QUBES_ROOT="$NROOT" QUBES_TEST_ROOT="$NROOT" sh "$OPN_NETVM" boot >/dev/null 2>&1 || brc=$?
+check 'T-097 qubes-opn-netvm boot returns nonzero on checksum mismatch' test "$brc" != 0
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -117,17 +117,35 @@ class FirewallWorker(object):
         entries = self.qdb.multiread('/qubes-firewall/{}/'.format(target))
         assert isinstance(entries, dict)
         # drop full path
-        entries = dict(((k.split('/')[3], v.decode())
-                        for k, v in entries.items()))
+        parsed = {}
+        for k, v in entries.items():
+            parts = k.split('/')
+            if len(parts) < 4 or not parts[3]:
+                raise RuleParseError('Malformed rule key: {!r}'.format(k))
+            try:
+                val = v.decode('utf-8')
+            except UnicodeDecodeError as e:
+                raise RuleParseError('Invalid UTF-8 in {}: {}'.format(k, e))
+            parsed[parts[3]] = val
+        entries = parsed
         if 'policy' not in entries:
             raise RuleParseError('No \'policy\' defined')
         policy = entries.pop('policy')
         rules = []
         for ruleno, rule in sorted(entries.items()):
-            if len(ruleno) != 4 or not ruleno.isdigit():
+            if len(ruleno) != 4 or not (ruleno.isascii() and ruleno.isdigit()):
                 raise RuleParseError(
                     'Unexpected non-rule found: {}={}'.format(ruleno, rule))
-            rule_dict = dict(elem.split('=') for elem in rule.split(' '))
+            rule_dict = {}
+            for elem in rule.split(' '):
+                if '=' not in elem:
+                    raise RuleParseError(
+                        'Malformed rule element {!r} in {!r}'.format(elem, rule))
+                rk, rv = elem.split('=', 1)
+                if not rk or '=' in rv or rk in rule_dict:
+                    raise RuleParseError(
+                        'Malformed rule element {!r} in {!r}'.format(elem, rule))
+                rule_dict[rk] = rv
             if 'action' not in rule_dict:
                 raise RuleParseError('Rule \'{}\' lack action'.format(rule))
             rules.append(rule_dict)
@@ -246,14 +264,17 @@ class FirewallWorker(object):
                 continue
 
             if rule.get('dstports'):
-                if '-' in rule['dstports']:
-                    rule_port_range = rule['dstports'].split('-')
-                    if not (rule_port_range[0] <= con_dport and \
-                            con_dport <= rule_port_range[1]):
-                        continue
-                else:
-                    if con_dport != rule['dstports']:
-                        continue
+                try:
+                    con_port = int(con_dport)
+                    if '-' in rule['dstports']:
+                        lo_s, hi_s = rule['dstports'].split('-', 1)
+                        if not (int(lo_s) <= con_port <= int(hi_s)):
+                            continue
+                    else:
+                        if con_port != int(rule['dstports']):
+                            continue
+                except ValueError:
+                    continue
 
             if family == 4 and rule.get('dst6') or \
                family == 6 and rule.get('dst4'):
@@ -306,29 +327,42 @@ class FirewallWorker(object):
                     msg, str(e)
                 ))
 
+    def _apply_fallback_drop(self, addr):
+        try:
+            self.apply_rules(addr, [{'action': 'drop'}])
+        except Exception as e:
+            self.log.error(
+                'Failed to block traffic for {} ({})'.format(addr, str(e)))
+
     def handle_addr(self, addr):
         try:
             rules = self.read_rules(addr)
             self.apply_rules(addr, rules)
         except RuleParseError as e:
+            self._apply_fallback_drop(addr)
             self.log_error(
                 'Failed to parse rules for {} ({}), blocking traffic'.format(
                     addr, str(e)
                 ))
-            self.apply_rules(addr, [{'action': 'drop'}])
         except RuleApplyError as e:
+            self._apply_fallback_drop(addr)
             self.log_error(
                 'Failed to apply rules for {} ({}), blocking traffic'.format(
                     addr, str(e))
             )
-            # retry with fallback rules
-            try:
-                self.apply_rules(addr, [{'action': 'drop'}])
-            except RuleApplyError:
-                self.log_error(
-                    'Failed to block traffic for {}'.format(addr))
+        except Exception as e:
+            self._apply_fallback_drop(addr)
+            self.log_error(
+                'Unexpected error for {} ({}), blocking traffic'.format(
+                    addr, str(e))
+            )
 
-        self.update_handled(addr)
+        try:
+            self.update_handled(addr)
+        except Exception as e:
+            self.log.error(
+                'Failed to update handled count for {} ({})'.format(
+                    addr, str(e)))
 
     @staticmethod
     def dns_addresses(family=None):
@@ -347,62 +381,76 @@ class FirewallWorker(object):
         # Block SIGHUP and SIGTERM during all qdb operations to prevent interrupting request-response pairs which corrupts protocol state.
         # Signals are only unblocked during read_watch() which is safe to interrupt as it's just waiting, not mid-operation.
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
-        self.init()
-        self.run_firewall_dir()
-        if not self.is_custom_persist_enabled():
-            self.run_user_script()
-        self.sd_notify('READY=1')
-        self.qdb.watch('/qubes-firewall/')
-        self.qdb.watch('/connected-ips')
-        self.qdb.watch('/connected-ips6')
-        # initial load
-        for source_addr in self.list_targets():
-            self.handle_addr(source_addr)
-        self.update_connected_ips(4)
-        self.update_connected_ips(6)
-        while not self.terminate_requested:
-            if self.reload_requested:
-                clock_monotonic = time.clock_gettime(time.CLOCK_MONOTONIC)
-                clock_monotonic = int(clock_monotonic * 1_000_000)
-                self.sd_notify(f'RELOADING=1\nMONOTONIC_USEC={clock_monotonic}')
-                for source_addr in self.list_targets():
-                    self.handle_addr(source_addr)
-                self.reload_requested = False
-                self.sd_notify('READY=1')
-            # Unblock signals only during read_watch()
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP, signal.SIGTERM})
-
-            # Re-check flags after unblocking, in case signal arrived
-            if self.terminate_requested or self.reload_requested:
-                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
-                continue
-            try:
-                watch_path = self.qdb.read_watch()
-            except OSError:  # EINTR
-                # signal received, block signals again and re-check loop condition
-                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
-                continue
-            
-            #Block signals again before doing any qdb work
-            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
-
-            if watch_path is None:
-                break
-
-            if watch_path == '/connected-ips':
-                self.update_connected_ips(4)
-
-            if watch_path == '/connected-ips6':
-                self.update_connected_ips(6)
-
-            # ignore writing rules itself - wait for final write at
-            # source_addr level empty write (/qubes-firewall/SOURCE_ADDR)
-            if watch_path.startswith('/qubes-firewall/') and watch_path.count('/') == 2:
-                source_addr = watch_path.split('/')[2]
+        try:
+            self.init()
+            self.run_firewall_dir()
+            if not self.is_custom_persist_enabled():
+                self.run_user_script()
+            self.sd_notify('READY=1')
+            self.qdb.watch('/qubes-firewall/')
+            self.qdb.watch('/connected-ips')
+            self.qdb.watch('/connected-ips6')
+            # initial load
+            for source_addr in self.list_targets():
                 self.handle_addr(source_addr)
+            self.update_connected_ips(4)
+            self.update_connected_ips(6)
+            # One post-registration catch-up pass covers any update that landed
+            # while the external qubesdb-watch child was still registering.
+            catchup_done = False
+            catchup_at = time.monotonic() + 0.75
+            while not self.terminate_requested:
+                if self.reload_requested:
+                    clock_monotonic = time.clock_gettime(time.CLOCK_MONOTONIC)
+                    clock_monotonic = int(clock_monotonic * 1_000_000)
+                    self.sd_notify(f'RELOADING=1\nMONOTONIC_USEC={clock_monotonic}')
+                    for source_addr in self.list_targets():
+                        self.handle_addr(source_addr)
+                    self.reload_requested = False
+                    catchup_done = True
+                    self.sd_notify('READY=1')
+                if not catchup_done and time.monotonic() >= catchup_at:
+                    for source_addr in self.list_targets():
+                        self.handle_addr(source_addr)
+                    self.update_connected_ips(4)
+                    self.update_connected_ips(6)
+                    catchup_done = True
+                # Unblock signals only during read_watch()
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP, signal.SIGTERM})
 
+                # Re-check flags after unblocking, in case signal arrived
+                if self.terminate_requested or self.reload_requested:
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
+                    continue
+                try:
+                    watch_path = self.qdb.read_watch()
+                except OSError:  # EINTR
+                    # signal received, block signals again and re-check loop condition
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
+                    continue
+                
+                #Block signals again before doing any qdb work
+                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
 
-        self.cleanup()
+                if watch_path is None:
+                    break
+
+                if watch_path == '/connected-ips':
+                    self.update_connected_ips(4)
+
+                if watch_path == '/connected-ips6':
+                    self.update_connected_ips(6)
+
+                # ignore writing rules itself - wait for final write at
+                # source_addr level empty write (/qubes-firewall/SOURCE_ADDR)
+                if watch_path.startswith('/qubes-firewall/') and watch_path.count('/') == 2:
+                    source_addr = watch_path.split('/')[2]
+                    self.handle_addr(source_addr)
+
+            self.cleanup()
+        finally:
+            if hasattr(self.qdb, 'close'):
+                self.qdb.close()
 
     def terminate(self):
         self.terminate_requested = True

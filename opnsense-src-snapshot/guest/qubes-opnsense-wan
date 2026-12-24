@@ -5,8 +5,9 @@
  * (called by the early hook 30-qubes). Uses OPNsense's own config API (OPNsense\Core\Config and the Gateways
  * model) and saves only when something differs, so OPNsense's config history shows each change.
  * WAN: interface IF, static ADDRESS/32, gateway QUBES_GW; blockpriv and blockbogons off (Qubes addresses are
- * private). A LAN assigned to the same card (the image's default) is removed. QUBES_GW: GATEWAY on wan, far
- * gateway (it is outside the /32), default, no monitoring. DNS servers: as given.
+ * private). A LAN assigned to the uplink card itself or the image's placeholder (mismatch*) is removed;
+ * valid early-absent interfaces (VLAN, LAGG, bridge, late USB) are preserved. Non-IPv4 DNS entries are
+ * skipped with a notice instead of aborting WAN setup.
  */
 
 use OPNsense\Core\Config;
@@ -34,15 +35,23 @@ if (count($argv) < 4) {
 $if = $argv[1];
 $ip = $argv[2];
 $gw = $argv[3];
-$dns = array_slice($argv, 4);
+$raw_dns = array_slice($argv, 4);
 if (!preg_match('/^xn[0-9]+$/D', $if)) {
     fwrite(STDERR, "bad interface name\n");
     exit(2);
 }
-foreach (array_merge([$ip, $gw], $dns) as $a) {
+foreach ([$ip, $gw] as $a) {
     if (filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
         fwrite(STDERR, "bad address: $a\n");
         exit(2);
+    }
+}
+$dns = [];
+foreach ($raw_dns as $a) {
+    if (filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+        $dns[] = $a;
+    } else {
+        fwrite(STDERR, "qubes-opnsense-wan: skipping non-IPv4 DNS entry: $a\n");
     }
 }
 
@@ -87,14 +96,20 @@ foreach ($values as $k => $v) {
 }
 
 $x = $cfg->object();
-// A LAN on the uplink card, or on a card this qube does not have (the nano image's placeholder "mismatch0"),
-// goes: otherwise OPNsense's boot sees an interface mismatch and assigns the only card to LAN again.
-$present = preg_split('/\s+/', trim((string)shell_exec('/sbin/ifconfig -l')));
+// Remove LAN only when it sits on the uplink card itself or the image's known placeholder
+// (mismatch*). Guard against empty/failed ifconfig -l so valid VLAN/LAGG/bridge/USB LANs
+// that do not exist yet at early boot are preserved.
+$raw_if = shell_exec('/sbin/ifconfig -l');
+$present = ($raw_if !== null && trim($raw_if) !== '') ? preg_split('/\s+/', trim($raw_if)) : null;
 if (isset($x->interfaces->lan)) {
-    $lanif = (string)$x->interfaces->lan->if;
-    if ($lanif === $if || !in_array($lanif, $present)) {
+    $lanif = trim((string)$x->interfaces->lan->if);
+    if ($lanif === $if || $lanif === '' || preg_match('/^mismatch[0-9]*$/D', $lanif)) {
         unset($x->interfaces->lan);
         $changes[] = "lan removed (it was on $lanif)";
+    } elseif ($present === null) {
+        fwrite(STDERR, "qubes-opnsense-wan: /sbin/ifconfig -l empty or failed; keeping LAN $lanif\n");
+    } elseif (!in_array($lanif, $present, true)) {
+        echo "qubes-opnsense-wan: keeping non-placeholder LAN $lanif (not yet present at early boot)\n";
     }
 }
 if (!isset($x->interfaces->wan)) {

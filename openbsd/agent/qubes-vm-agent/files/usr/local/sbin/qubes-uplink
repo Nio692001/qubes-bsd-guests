@@ -1,18 +1,9 @@
 #!/bin/sh
-# qubes-uplink v1 (branch net/nic, 2026-12-11): the sys-net part for OpenBSD. When this qube has no netvm
-# of its own (no /qubes-ip in qubesdb) its physical network cards, passed through by dom0, are the uplink, as
-# NetworkManager makes them in a Linux sys-net:
-#  - a card with a file /rw/config/qubes-uplink/hostname.<card> (kept per qube on its private disk; the owner
-#    writes it, e.g. a Wi-Fi "join <ssid> wpakey <key>" line followed by "inet autoconf" and "inet6 autoconf")
-#    gets that file as /etc/hostname.<card> (mode 600) and is started with netstart (wired); a Wi-Fi card's file is
-#    applied by wifi_from_conf below, the name and key only on stdin to qubes-wifi-key (v2, 2026-12-14);
-#  - a wired card without such a file gets DHCP (inet autoconf: dhcpleased) and IPv6 autoconf (slaacd), and
-#    resolvd writes /etc/resolv.conf from what they learn;
-#  - a Wi-Fi card without such a file is only brought up (a scan works; no network is joined, as a fresh
-#    Linux sys-net before the user picks a network).
-# qubes-xnb-net (v6.3+) then finds the uplink by the default route, NATs the clients out of it, redirects their
-# virtual DNS addresses to the resolvers in /etc/resolv.conf (v6.4), and starts itself again whenever the
-# uplink or those resolvers change. qubesdb not answering: nothing changed, exit 1 (the role can't be told).
+# qubes-uplink v3: the sys-net part for OpenBSD. When this qube has no netvm
+# of its own (no /qubes-ip in qubesdb) its physical network cards, passed through by dom0, are the uplink.
+# v3: disable globbing (set -f), parse quotes before '#' comments, reject unterminated quotes and wpapsk/nwkey,
+# reset _key per join line, set+verify private MAC before bringing Wi-Fi up, and abort join on MAC failure.
+set -f
 PATH=/sbin:/usr/sbin:/bin:/usr/bin
 QDB=${QDB:-/usr/local/bin/qubesdb-read}
 CONF=${QUBES_UPLINK_CONF:-/rw/config/qubes-uplink}
@@ -32,31 +23,84 @@ for c in $(ifconfig -a | awk -F: '/^[a-z][a-z0-9]*[0-9]: flags=/{print $1}'); do
 	cards="$cards $c"
 done
 [ -n "$cards" ] || { L "no network card passed through: no uplink"; exit 0; }
-# v2 (2026-12-14): a Wi-Fi card's hostname.<card> is NOT given to netstart (netstart evals "ifconfig <card> join <name>
-# wpakey <key>", so the key and name would be in ps at every boot) and is never copied to /etc (where the boot's own
-# netstart would do the same). The file is read here with ksh builtins only (read, pattern expansion; no external
-# command sees a line): the join/nwid name and the wpakey go on stdin to qubes-wifi-key (the stdin-only helper); every
-# other word is not secret and goes to ifconfig as it is (inet autoconf, inet6 autoconf, up, lladdr ...). "dhcp" is
-# inet autoconf, as in netstart; "!command" lines are not run. Without qubes-wifi-key: refused, logged, card left down.
-toks() {	# the words of $1 into the array T, honouring "double quotes", builtins only
+
+# Quote-aware tokenizer using ksh builtins only (no external process sees SSID/passphrase).
+# Strips '#' comments only outside double quotes; rejects unterminated quotes (returns 1).
+toks() {
 	set -A T; _s=$1; _n=0
 	while :; do
-		_s=${_s##+([[:space:]])}; [[ -z $_s ]] && break
-		if [[ $_s == \"* ]]; then _s=${_s#\"}; _t=${_s%%\"*}; _s=${_s#"$_t"}; _s=${_s#\"}
-		else _t=${_s%%[[:space:]]*}; _s=${_s#"$_t"}; fi
+		_s=${_s##+([[:space:]])}
+		[[ -z $_s ]] && break
+		[[ $_s == \#* ]] && break
+		if [[ $_s == \"* ]]; then
+			_s=${_s#\"}
+			_t=""
+			_closed=0
+			while [[ -n $_s ]]; do
+				_ch=${_s%"${_s#?}"}
+				_s=${_s#?}
+				if [[ $_ch == \\ && -n $_s ]]; then
+					_nx=${_s%"${_s#?}"}
+					_s=${_s#?}
+					_t=$_t$_nx
+				elif [[ $_ch == \" ]]; then
+					_closed=1
+					break
+				else
+					_t=$_t$_ch
+				fi
+			done
+			[[ $_closed = 1 ]] || return 1
+		else
+			_t=""
+			while [[ -n $_s ]]; do
+				_ch=${_s%"${_s#?}"}
+				case $_ch in
+				[[:space:]]|\#) break ;;
+				\") return 1 ;;
+				esac
+				_t=$_t$_ch
+				_s=${_s#?}
+			done
+		fi
 		T[_n]=$_t; _n=$((_n + 1))
 	done
+	return 0
 }
+
 wifi_from_conf() {	# CARD FILE
-	_c=$1; _name=""; _key=""; set -A _rest
+	_c=$1; _name=""; _key=""; _want_key=0; set -A _rest
 	_k=/usr/local/sbin/qubes-wifi-key; [[ -n ${QUBES_WIFI_KEY:-} ]] && _k=$QUBES_WIFI_KEY
 	while IFS= read -r _l || [[ -n $_l ]]; do
-		_l=${_l%%#*}; [[ $_l == !* ]] && { L "$_c: '!' line in $2 not run"; continue; }
-		toks "$_l"; _i=0; _w=""
+		_trim=${_l##+([[:space:]])}
+		[[ -z $_trim || $_trim == \#* ]] && continue
+		[[ $_trim == !* ]] && { L "$_c: '!' line in $2 not run"; continue; }
+		if ! toks "$_trim"; then
+			_name=""; _key=""
+			L "$_c: malformed or unterminated quote in $2: refusing Wi-Fi config"
+			return 1
+		fi
+		_i=0; _w=""; _line_join=0; _line_key_set=0
 		while [ $_i -lt ${#T[*]} ]; do
 			case ${T[_i]} in
-			join|nwid) _name=${T[_i+1]}; _i=$((_i + 2)) ;;
-			wpakey) _key=${T[_i+1]}; _i=$((_i + 2)) ;;
+			join|nwid)
+				if [ $((_i + 1)) -ge ${#T[*]} ] || [[ -z ${T[_i+1]} ]]; then
+					_name=""; _key=""
+					L "$_c: empty network name in $2: refusing Wi-Fi config"
+					return 1
+				fi
+				_name=${T[_i+1]}; _key=""; _want_key=0; _line_join=1; _i=$((_i + 2)) ;;
+			wpakey)
+				if [ $((_i + 1)) -ge ${#T[*]} ] || [[ -z ${T[_i+1]} ]]; then
+					_name=""; _key=""
+					L "$_c: wpakey with empty value in $2: refusing Wi-Fi config"
+					return 1
+				fi
+				_key=${T[_i+1]}; _want_key=1; _line_key_set=1; _i=$((_i + 2)) ;;
+			wpapsk|nwkey)
+				_name=""; _key=""
+				L "$_c: wpapsk/nwkey in $2 refused (never pass secrets to ifconfig; use wpakey)"
+				return 1 ;;
 			dhcp) _w="$_w inet autoconf"; _i=$((_i + 1)) ;;
 			*) _w="$_w ${T[_i]}"; _i=$((_i + 1)) ;;
 			esac
@@ -66,18 +110,28 @@ wifi_from_conf() {	# CARD FILE
 	set -A T
 	if [[ -n $_name ]]; then
 		[[ -x $_k ]] || { _name=""; _key=""; L "$_c: $2 names a network but $_k is missing: not joined (the key is never given to ifconfig)"; return 1; }
-		# net/uplink-privacy: a MAC of its own for this network and boot, the name on stdin
-		[[ -x /usr/local/sbin/qubes-wifi-mac ]] && print -r -- "$_name" | /usr/local/sbin/qubes-wifi-mac join "$_c" >/dev/null && L "$_c: stable MAC for its network set"
+		# Set and verify private MAC BEFORE joining or bringing radio up; abort if it fails.
+		if [[ ! -x /usr/local/sbin/qubes-wifi-mac ]] || ! print -r -- "$_name" | /usr/local/sbin/qubes-wifi-mac join "$_c" >/dev/null; then
+			_name=""; _key=""
+			ifconfig "$_c" down >/dev/null 2>&1
+			L "$_c: qubes-wifi-mac join failed: aborting join to protect hardware MAC"
+			return 1
+		fi
+		L "$_c: stable MAC for its network set"
 		_o=$({ print -r -- "$_name"; print -r -- "$_key"; } | $_k "$_c" 2>&1); _r=$?
 		_name=""; _key=""
 		_o=$(print -r -- "$_o" | head -1)
-		[[ $_r = 0 ]] || { L "$_c: qubes-wifi-key failed (rc $_r): $_o"; return 1; }
+		[[ $_r = 0 ]] || { ifconfig "$_c" down >/dev/null 2>&1; L "$_c: qubes-wifi-key failed (rc $_r): $_o"; return 1; }
 		L "$_c: $_o"
 	fi
-	for _w in "${_rest[@]}"; do ifconfig "$_c" $_w >/dev/null 2>&1 || L "$_c: ifconfig $_w failed"; done
+	for _w in "${_rest[@]}"; do
+		# set -f is active globally, so word-splitting here cannot expand globs.
+		ifconfig "$_c" $_w >/dev/null 2>&1 || L "$_c: ifconfig failed"
+	done
 	ifconfig "$_c" up >/dev/null 2>&1
 	L "$_c: started from $2 (${#_rest[*]} plain lines; network name and key through qubes-wifi-key)"
 }
+
 for c in $cards; do
 	if [ -f "$CONF/hostname.$c" ] && ifconfig "$c" | grep -q "ieee80211"; then
 		wifi_from_conf "$c" "$CONF/hostname.$c"
@@ -85,9 +139,13 @@ for c in $cards; do
 		install -m 600 -o root -g wheel "$CONF/hostname.$c" "/etc/hostname.$c" &&
 		    sh /etc/netstart "$c" && L "$c: started from $CONF/hostname.$c"
 	elif ifconfig "$c" | grep -q "ieee80211"; then
-		ifconfig "$c" up && L "$c: Wi-Fi, no $CONF/hostname.$c: brought up only, no network joined"
-		# not joined: a random MAC while it only scans (NetworkManager wifi.scan-rand-mac-address=yes)
-		[ -x /usr/local/sbin/qubes-wifi-mac ] && /usr/local/sbin/qubes-wifi-mac scan "$c" >/dev/null 2>&1
+		# Set random scan MAC BEFORE bringing the card up so probe requests never carry hardware MAC.
+		if [ -x /usr/local/sbin/qubes-wifi-mac ] && /usr/local/sbin/qubes-wifi-mac scan "$c" >/dev/null 2>&1; then
+			L "$c: Wi-Fi, no $CONF/hostname.$c: random scan MAC set, no network joined"
+		else
+			ifconfig "$c" down >/dev/null 2>&1
+			L "$c: Wi-Fi scan MAC randomization failed: card left down"
+		fi
 	else
 		ifconfig "$c" inet autoconf up && ifconfig "$c" inet6 autoconf && L "$c: wired, DHCP and IPv6 autoconf"
 		[ -x /usr/local/sbin/qubes-ipv6-privacy ] && L "$(/usr/local/sbin/qubes-ipv6-privacy "$c" | tail -1)"

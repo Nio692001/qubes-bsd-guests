@@ -9,15 +9,28 @@ PY=/usr/local/bin/python3
 export XENSTORED_PATH=/dev/xen/xenstore
 mkdir -p "$R" /var/log/qubes || exit 1
 # Serialize boot and lease events, including service changes and PF loads.
-if [ "$1" != --locked ]; then
-    exec lockf -t 60 "$R/netvm.lock" "$0" --locked "$@"
+# Keep lock file (-k) so concurrent waiters never hold distinct inodes.
+if [ "${1:-}" != --locked ]; then
+    exec lockf -k -t60 "$R/netvm.lock" "$0" --locked "$@"
 fi
 shift
-refresh=$1
+refresh=${1:-}
 
 fw_pat="^$PY $P/qubes-firewall-pf([[:space:]]|\$)"
 up_pat="^$PY $P/qubes-updates-proxy([[:space:]]|\$)"
 q() { timeout 3 "$P/qubesdb-read" "$@" 2>/dev/null; }
+valid_ip4() {
+    awk -v a="$1" 'BEGIN {
+        if (split(a, o, /[.]/) != 4) exit 1
+        for (i = 1; i <= 4; i++)
+            if (o[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || o[i] > 255) exit 1
+        exit 0
+    }'
+}
+valid_ip6() {
+    printf '%s\n' "$1" | grep -Eqx '[0-9a-fA-F:]{2,39}' || return 1
+    case "$1" in *:*) return 0 ;; *) return 1 ;; esac
+}
 sup_alive() {
     [ -f "$R/$1.pid" ] && pgrep -U 0 -F "$R/$1.pid" >/dev/null 2>&1
 }
@@ -66,8 +79,10 @@ elif [ "$rc" != 0 ]; then
     echo "qubes-netvm-setup-opnsense: qubesdb did not answer (exit code $rc): nothing changed"
     exit 1
 fi
+valid_ip4 "$gw" || { echo "qubes-netvm-setup-opnsense: invalid /qubes-netvm-gateway" >&2; exit 1; }
 
 gw6=$(q /qubes-netvm-gateway6) || gw6=
+[ -z "$gw6" ] || valid_ip6 "$gw6" || gw6=
 # Only a currently present, named WAN can enter a PF rule. A spare Xen
 # adapter is not evidence of an upstream NetVM. A routed or explicitly
 # assigned Xen WAN wins, then the default route, then WAN before DHCP.
@@ -171,15 +186,23 @@ rdr_rules() {
     done
 }
 base_rules() {
+    # Inter-client isolation MUST fire inbound BEFORE qubes-firewall/* can create PF states.
+    echo "block drop in quick on qubes_vif inet to <qubes_downstream>"
     if [ -n "$gw6" ]; then
+        echo "block drop in quick on qubes_vif inet6 to <qubes_downstream6>"
         echo "block drop in quick on qubes_vif inet6 proto icmp6 icmp6-type { routeradv, redir }"
         echo "block drop in quick on qubes_vif inet6 to ::1"
         echo "block drop in quick on qubes_vif inet6 proto ! icmp6 to fe80::/10"
+        echo "block drop in quick on qubes_vif inet6 proto ! icmp6 to ff00::/8"
         echo "block drop in quick on ! qubes_vif inet6 from <qubes_downstream6>"
         echo "block drop out quick on ! qubes_vif inet6 to <qubes_downstream6>"
     else
         echo "block drop quick on qubes_vif inet6"
     fi
+    # DHCPv4/DHCPv6 client-spoofing drops MUST precede qubes-firewall/* (pass in quick).
+    echo "block drop in quick on qubes_vif proto udp to port { 68, 546 }"
+    # Block broadcast and IPv4 multicast from clients before qubes-firewall/*.
+    echo "block drop in quick on qubes_vif inet to { 224.0.0.0/4, 255.255.255.255/32 }"
     echo "block drop in quick on ! qubes_vif from <qubes_downstream>"
     echo "block drop out quick on ! qubes_vif to <qubes_downstream>"
     echo "block drop in quick on qubes_vif inet to 127.0.0.0/8 ! tagged QUBES_DNS"
@@ -195,7 +218,6 @@ tail_rules() {
         # With the service on, only a per-client policy may pass this traffic.
         echo "pass in quick on qubes_vif inet proto { tcp udp } from <qubes_downstream> to 127.0.0.1 port 53 tagged QUBES_DNS keep state"
     fi
-    echo "block drop in quick on qubes_vif proto udp to port 68"
     echo "pass in quick on qubes_vif inet proto icmp to (self) keep state"
     [ -z "$gw6" ] || echo "pass in quick on qubes_vif inet6 proto icmp6 to (self) keep state"
     echo "block return in quick on qubes_vif to (self)"

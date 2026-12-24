@@ -2,15 +2,22 @@
 # OPNsense early hook (rc.syshook.d/early, before OPNsense configures the system): start qubesdb-daemon and, when
 # qubesdb has an address for this qube, make OPNsense's WAN the Qubes uplink (qubes-opnsense-wan): static
 # address /32 on the configured Xen card (first if unassigned), far gateway and Qubes DNS. Writes config only
-# when something differs. The Xen libraries are private in /opt/qubes/lib (libdata/ldconfig/qubes).
+# when something differs. Preserves saved DNS on transient QubesDB read errors.
+set -f
 P=/opt/qubes/bin; L=/var/log/qubes/early.log
 mkdir -p /var/log/qubes /var/run/qubes
 ldconfig -m /opt/qubes/lib
 export XENSTORED_PATH=/dev/xen/xenstore
-echo "early $(date '+%F %T')" > $L
-pkill -U 0 -x qubesdb-daemon; (nohup $P/qubesdb-daemon 0 > /var/log/qubes/qubesdb.log 2>&1 < /dev/null &)
-q() { timeout 3 $P/qubesdb-read "$@" 2>/dev/null; }
-i=0; until q /name >/dev/null; do i=$((i+1)); [ $i -ge 10 ] && { echo "no qubesdb: OPNsense config left alone" >> $L; exit 0; }; sleep 1; done
+echo "early $(date '+%F %T')" > "$L"
+pkill -U 0 -x qubesdb-daemon
+i=0
+while pgrep -U 0 -x qubesdb-daemon >/dev/null 2>&1 && [ "$i" -lt 10 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+(nohup "$P/qubesdb-daemon" 0 > /var/log/qubes/qubesdb.log 2>&1 < /dev/null &)
+q() { timeout 3 "$P/qubesdb-read" "$@" 2>/dev/null; }
+i=0; until q /name >/dev/null; do i=$((i+1)); [ "$i" -ge 10 ] && { echo "no qubesdb: OPNsense config left alone" >> "$L"; exit 0; }; sleep 1; done
 ip=$(q /qubes-ip) && gw=$(q /qubes-gateway) && [ -n "$ip" ] && [ -n "$gw" ] || {
     echo "no upstream address or gateway: OPNsense config left alone" >> "$L"
     exit 0
@@ -27,7 +34,14 @@ fi
 [ -n "$IF" ] || exit 0
 set -- "$IF" "$ip" "$gw"
 for key in /qubes-primary-dns /qubes-secondary-dns; do
-    dns=$(q "$key") && [ -n "$dns" ] && set -- "$@" "$dns"
+    dns=$(q "$key")
+    rc=$?
+    if [ "$rc" = 0 ]; then
+        [ -n "$dns" ] && set -- "$@" "$dns"
+    elif [ "$rc" != 2 ]; then
+        echo "transient QubesDB error reading $key (exit $rc): deferring config write to preserve saved DNS" >> "$L"
+        exit 1
+    fi
 done
 wan "$@" >> "$L" 2>&1 || exit 1
-echo "interfaces in config.xml after the hook:" >> $L; sed -n '/<interfaces>/,/<\/interfaces>/p' /conf/config.xml | grep -E '<(wan|lan|opt[0-9]*)>|<if>|<ipaddr>|<subnet>|<gateway>' >> $L
+echo "interfaces in config.xml after the hook:" >> "$L"; sed -n '/<interfaces>/,/<\/interfaces>/p' /conf/config.xml | grep -E '<(wan|lan|opt[0-9]*)>|<if>|<ipaddr>|<subnet>|<gateway>' >> "$L"

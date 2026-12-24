@@ -1,50 +1,86 @@
 #!/bin/sh
-# Qubes client network for FreeBSD: the client part of upstream
-# qubes-core-agent-linux network/setup-ip, IPv4 only so far. Reads qubesdb and sets the address,
-# a permanent ARP entry for the gateway (the netvm side of a Qubes vif is always fe:ff:ff:ff:ff:ff),
-# a host route to the gateway, the default route and /etc/resolv.conf.
-# Qubes services honoured as upstream: disable-default-route, disable-dns-server.
-# IPv6 (2026-12-11), as upstream's setup-ip: with the Qubes feature ipv6 qubesdb has ip6 and
-# gateway6; the address goes on as /128 (upstream's netmask6 default), the gateway gets a host route and a permanent
-# neighbour entry fe:ff:ff:ff:ff:ff (the netvm side of every vif), then the IPv6 default route. Router
-# advertisements are not accepted on the Qubes vif (rc.conf's DEFAULT has accept_rtadv for real cards). Without ip6
-# the card's IPv6 stays off.
-P=/opt/qubes/bin
-q() { timeout 3 $P/qubesdb-read "$@" 2>/dev/null; }
-qsvc() { [ "$(q /qubes-service/$1)" = 1 ]; }
+# Qubes client network for FreeBSD: reads qubesdb and sets the address, permanent ARP entry
+# for the gateway (fe:ff:ff:ff:ff:ff), host route, default route, IPv6 (when configured), and /etc/resolv.conf.
+# Honours disable-default-route and disable-dns-server.
+# v2: match /net-config/<mac>/ip first across candidates, restrict /qubes-ip fallback to xn* unless
+# interface explicitly specified, use root-only anchored pkill, and write /etc/resolv.conf atomically.
+set -f
+P=${QUBES_BIN:-/opt/qubes/bin}
+RESOLV=${QUBES_RESOLV:-/etc/resolv.conf}
+q() { timeout 3 "$P/qubesdb-read" "$@" 2>/dev/null; }
+qsvc() { [ "$(q "/qubes-service/$1")" = 1 ]; }
+
 IF=${1:-}
-[ -n "$IF" ] || IF=$(ifconfig -l | tr ' ' '\n' | grep -E '^(xn|vtnet|em|re)[0-9]' | head -1)
-[ -n "$IF" ] || { echo "qubes-setup-network: no network card"; exit 0; }
-mac=$(ifconfig "$IF" ether | awk '/ether/ {print $2}')
-pfx=/net-config/$mac/
-ip=$(q ${pfx}ip) || { pfx=/qubes-; ip=$(q ${pfx}ip); } || { echo "qubes-setup-network: no address in qubesdb (no netvm)"; exit 0; }
-mask=$(q ${pfx}netmask) || mask=255.255.255.255
-gw=$(q ${pfx}gateway) || gw=
-custom=false; q ${pfx}custom >/dev/null && custom=true
+pfx=""
+ip=""
+if [ -n "$IF" ]; then
+    case "$IF" in ''|[!a-zA-Z]*|*[!a-zA-Z0-9]*) echo "qubes-setup-network: invalid interface"; exit 2 ;; esac
+    mac=$(ifconfig "$IF" ether 2>/dev/null | awk '/ether/ {print $2; exit}')
+    if [ -n "$mac" ] && ip=$(q "/net-config/$mac/ip") && [ -n "$ip" ]; then
+        pfx="/net-config/$mac/"
+    elif ip=$(q /qubes-ip) && [ -n "$ip" ]; then
+        pfx="/qubes-"
+    else
+        echo "qubes-setup-network: no address in qubesdb (no netvm)"
+        exit 0
+    fi
+else
+    cands=$(ifconfig -l | tr ' ' '\n' | grep -E '^(xn|vtnet|em|re)[0-9]+$')
+    [ -n "$cands" ] || { echo "qubes-setup-network: no network card"; exit 0; }
+    # Prefer the card whose MAC has a /net-config/<mac>/ip entry in QubesDB.
+    for c in $cands; do
+        mac=$(ifconfig "$c" ether 2>/dev/null | awk '/ether/ {print $2; exit}')
+        [ -n "$mac" ] || continue
+        if ip=$(q "/net-config/$mac/ip") && [ -n "$ip" ]; then
+            IF=$c
+            pfx="/net-config/$mac/"
+            break
+        fi
+    done
+    # Restrict /qubes-ip fallback to Xen xn* interfaces so physical NICs are never misconfigured.
+    if [ -z "$IF" ]; then
+        for c in $cands; do
+            case "$c" in
+            xn[0-9]*)
+                if ip=$(q /qubes-ip) && [ -n "$ip" ]; then
+                    IF=$c
+                    pfx="/qubes-"
+                fi
+                break ;;
+            esac
+        done
+    fi
+    [ -n "$IF" ] && [ -n "$ip" ] || { echo "qubes-setup-network: no address in qubesdb (no netvm)"; exit 0; }
+fi
+
+mask=$(q "${pfx}netmask") || mask=255.255.255.255
+[ -n "$mask" ] || mask=255.255.255.255
+gw=$(q "${pfx}gateway") || gw=
+custom=false; q "${pfx}custom" >/dev/null && custom=true
 dns1=$(q /qubes-primary-dns) || dns1=
 dns2=$(q /qubes-secondary-dns) || dns2=
-# Do not leave dhclient running on a Qubes vif (an rc.conf DHCP line would otherwise overwrite this address later)
-pkill -f "dhclient: $IF" 2>/dev/null
+
+# Do not leave dhclient running on a Qubes vif (root-only, anchored).
+pkill -U 0 -f "^dhclient: $IF([[:space:]]|\$)" 2>/dev/null
 ifconfig "$IF" inet "$ip" netmask "$mask" up
 if [ -n "$gw" ]; then
     route -q delete -host "$gw" >/dev/null 2>&1
     route -q add -host "$gw" -iface "$IF"
-    # after the host route: with a /32 address FreeBSD refuses an ARP entry for an address it has no route to
-    [ $custom = false ] && arp -S "$gw" fe:ff:ff:ff:ff:ff >/dev/null
+    [ "$custom" = false ] && arp -S "$gw" fe:ff:ff:ff:ff:ff >/dev/null
     if ! qsvc disable-default-route; then
         route -q delete default >/dev/null 2>&1
         route -q add default "$gw"
     fi
 fi
-ip6=$(q ${pfx}ip6) || ip6=
-gw6=$(q ${pfx}gateway6) || gw6=
+ip6=$(q "${pfx}ip6") || ip6=
+gw6=$(q "${pfx}gateway6") || gw6=
 if [ -n "$ip6" ]; then
     ifconfig "$IF" inet6 -ifdisabled -accept_rtadv
     ifconfig "$IF" inet6 "$ip6" prefixlen 128
     if [ -n "$gw6" ]; then
         route -q delete -inet6 -host "$gw6" >/dev/null 2>&1
         route -q add -inet6 -host "$gw6" -iface "$IF"
-        [ $custom = false ] && ndp -s "$gw6" fe:ff:ff:ff:ff:ff >/dev/null
+        [ "$custom" = false ] && ndp -s "$gw6" fe:ff:ff:ff:ff:ff >/dev/null
         if ! qsvc disable-default-route; then
             route -q delete -inet6 default >/dev/null 2>&1
             route -q add -inet6 default "$gw6"
@@ -55,6 +91,8 @@ else
 fi
 [ -n "$dns1" ] || dns1=$gw
 if ! qsvc disable-dns-server; then
-    { [ -n "$dns1" ] && echo "nameserver $dns1"; [ -n "$dns2" ] && echo "nameserver $dns2"; } > /etc/resolv.conf
+    _rtmp="${RESOLV}.tmp.$$"
+    { [ -n "$dns1" ] && printf 'nameserver %s\n' "$dns1"; [ -n "$dns2" ] && printf 'nameserver %s\n' "$dns2"; } > "$_rtmp" &&
+        chmod 644 "$_rtmp" && mv -f "$_rtmp" "$RESOLV" || rm -f "$_rtmp"
 fi
 echo "qubes-setup-network: $IF $ip/$mask gateway ${gw:-none} ip6 ${ip6:-none} gateway6 ${gw6:-none} dns ${dns1:-none} ${dns2}"

@@ -1,22 +1,84 @@
 #!/bin/sh
-# qubes-dns-watch REASON IF (2026-12-11): run by dhclient's exit hook
-# (/etc/dhclient-exit-hooks, detached with daemon -f). A FreeBSD network qube's pf rules NAT out of the uplink and
-# redirect the clients' DNS (10.139.1.1/2) to the resolvers this qube had when qubes-netvm-setup last ran
-# (/var/run/qubes/dns-real: "uplink|resolvers"). When a lease brings other resolvers or another uplink (a late lease,
-# a cable plugged in, a Wi-Fi join after boot, a renew from another network), qubes-netvm-setup runs again, one at a
-# time, after any run already going (the boot one). Not a network qube, or nothing changed: nothing happens.
-P=${QUBES_BIN:-/opt/qubes/bin}; R=${QUBES_RUN:-/var/run/qubes}; RESOLV=${QUBES_RESOLV:-/etc/resolv.conf}
+# qubes-dns-watch [--] REASON IF: run by dhclient's exit hook (/etc/dhclient-exit-hooks).
+# Tracks uplink interface, IPv4/IPv6 addresses+prefixes, and validated IPv4 resolvers; handles lease
+# expiry/release/failure as well as renewal; serializes with blocking lockf -k -t60 and calls
+# qubes-netvm-setup --refresh without globbing /etc/resolv.conf.
+set -f
+P=${QUBES_BIN:-/opt/qubes/bin}
+R=${QUBES_RUN:-/var/run/qubes}
+RESOLV=${QUBES_RESOLV:-/etc/resolv.conf}
 L() { logger -t qubes-dns-watch "$*"; }
-case $1 in BOUND|RENEW|REBIND|REBOOT) ;; *) exit 0;; esac
-timeout 3 $P/qubesdb-read /qubes-netvm-gateway >/dev/null 2>&1 || exit 0
-# v2 (2026-12-13): avoid a fixed sleep; dhclient-script has written resolv.conf and the routes before its exit hook runs; wait only while there
-# is no default route yet, up to 2 s in 0.1 s steps.
-i=0; while ! route -n get default >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
-i=0; while pgrep -U 0 -qf '/qubes-netvm-setup' && [ $i -lt 450 ]; do sleep 0.2; i=$((i + 1)); done
-now="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')|$(echo $(awk '$1 == "nameserver" {print $2}' $RESOLV 2>/dev/null))"
-have=$(cat $R/dns-real 2>/dev/null)
+
+[ "${1:-}" = -- ] && shift
+reason=${1:-}
+iface=${2:-}
+case "$reason" in
+BOUND|RENEW|REBIND|REBOOT|EXPIRE|FAIL|RELEASE|STOP|TIMEOUT) ;;
+*) exit 0 ;;
+esac
+
+timeout 3 "$P/qubesdb-read" /qubes-netvm-gateway >/dev/null 2>&1 || exit 0
+mkdir -p "$R" || exit 1
+
+if [ "${QUBES_DNS_WATCH_LOCKED:-0}" != 1 ]; then
+    export QUBES_DNS_WATCH_LOCKED=1
+    exec lockf -k -t60 "$R/dns-watch.lock" "$0" -- "$reason" "$iface"
+fi
+
+# Wait briefly for route on lease acquisition only; never spin on expiry/release.
+case "$reason" in
+BOUND|RENEW|REBIND|REBOOT)
+    i=0
+    while ! route -n get default >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done ;;
+esac
+
+up=$(route -n get default 2>/dev/null | awk '$1 == "interface:" {print $2; exit}')
+if [ -z "$up" ]; then
+    up=$(route -n get -inet6 default 2>/dev/null | awk '$1 == "interface:" {print $2; exit}')
+fi
+ext=""
+if [ -n "$up" ]; then
+    ext=$(ifconfig "$up" 2>/dev/null | awk '
+        $1 == "inet" && $2 != "0.0.0.0" {
+            m = ""
+            for (j = 3; j < NF; j++) if ($j == "netmask") { m = tolower($(j + 1)); break }
+            if (m == "") next
+            sub(/^0x/, "", m); n = 0
+            for (i = 1; i <= length(m); i++) {
+                d = index("0123456789abcdef", substr(m, i, 1)) - 1
+                while (d > 0) { n += d % 2; d = int(d / 2) }
+            }
+            printf "inet %s/%d\n", $2, n
+        }
+        $1 == "inet6" && $2 !~ /^fe[89ab]/ && !/temporary|deprecated|tentative|detached/ {
+            pl = ""
+            for (j = 3; j < NF; j++) if ($j == "prefixlen") { pl = $(j + 1); break }
+            if (pl == "") next
+            a = $2; sub(/%.*/, "", a)
+            printf "inet6 %s/%s\n", a, pl
+        }')
+fi
+real=""
+if [ -r "$RESOLV" ]; then
+    real=$(awk '
+        $1 == "nameserver" && (NF == 2 || $3 ~ /^[#;]/) {
+            if (split($2, o, /[.]/) != 4) next
+            for (i = 1; i <= 4; i++)
+                if (o[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || o[i] > 255) next
+            if (!o[1] || o[1] == 127 || o[1] >= 224) next
+            if (!seen[$2]++) print $2
+        }' "$RESOLV" 2>/dev/null)
+fi
+ext_sig=$(printf '%s' "$ext" | tr '\n' ',' | sed 's/,$//')
+real_sig=$(printf '%s' "$real" | tr '\n' ' ' | sed 's/ *$//')
+now="${up}|${ext_sig}|${real_sig}"
+have=$(cat "$R/dns-real" 2>/dev/null || echo "")
 [ "$now" = "$have" ] && exit 0
-L "$1 on $2: uplink|resolvers '${have:-none}' -> '$now': qubes-netvm-setup again"
+
+L "$reason on $iface: '${have:-none}' -> '$now': refreshing qubes-netvm-setup"
 t0=$(date +%s)
-lockf -k -t 0 $R/dns-watch.lock $P/qubes-netvm-setup > /dev/null 2>&1 || L "qubes-netvm-setup again: exit $?"
-L "qubes-netvm-setup again took $(( $(date +%s) - t0 )) s"
+"$P/qubes-netvm-setup" --refresh >/dev/null 2>&1 || L "qubes-netvm-setup --refresh: exit $?"
+L "qubes-netvm-setup --refresh took $(( $(date +%s) - t0 )) s"

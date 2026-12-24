@@ -1,79 +1,72 @@
 #!/bin/sh
-# qubes-setup-network v9: the client part of Qubes' setup-ip for OpenBSD. Sets the uplink xnf0 from
+# qubes-setup-network v10: the client part of Qubes' setup-ip for OpenBSD. Sets the uplink xnf0 from
 # qubesdb: address, a host route and a permanent ARP entry for the gateway (the netvm side of a Qubes vif
 # is always fe:ff:ff:ff:ff:ff), the default route and /etc/resolv.conf. Honours the Qubes services
 # disable-default-route and disable-dns-server, as upstream.
-# v2 (branch net/ipv6, 2026-12-11): IPv6 from qubesdb, as upstream setup-ip with the Qubes feature ipv6:
-# /qubes-ip6 as a /128 on xnf0, the gateway /qubes-gateway6 reached through the netvm side's EUI-64
-# link-local fe80::fcff:ffff:feff:ffff (from fe:ff:ff:ff:ff:ff) with a permanent neighbour entry, and the
-# default route through it. Upstream pins gateway6 itself as a permanent neighbour; OpenBSD makes neighbour
-# entries only for on-link addresses and gateway6 is not on-link next to a /128, so the link-local stands in
-# (shown 2026-11-22). No router
-# advertisements are taken on xnf0 (autoconf off) while qubesdb gives a static address.
-# v3 (branch net/ra6, 2026-12-11): without /qubes-ip6, xnf0 takes router advertisements (inet6 autoconf, slaacd),
-# as a Linux client does (accept_ra=1): behind a net qube that advertises a prefix (a test stand-in router
-# or any real IPv6 router) the qube gets a SLAAC address and a default
-# route. A Qubes net qube sends no advertisements and drops its clients' IPv6 when the feature is off, so nothing
-# changes there. v2 removed every global address here instead, which made r10 fail.
-# v4 (branch net/ra6, 2026-12-11, probe v0.7.3 run 20261211T133809Z r10: address and route, but no ping, no
-# neighbour on the router): a Linux net qube's antispoof chain (table ip6 qubes) drops every client packet whose
-# source is not in its allowed set, link-local included, and OpenBSD sends the neighbour solicitation for an
-# on-link global target from its link-local address (nd6_ns_output picks the source by the route to the
-# solicited-node group). So OpenBSD never resolved the router's global address and the router never saw the guest; a Linux client
-# solicits from its global address and passes. Fix, in the Qubes routed model (the net qube side of a vif is
-# always fe:ff:ff:ff:ff:ff and answers for everything): the gateway's link-local is a permanent neighbour, and each
-# advertised prefix goes through it (priority 3, ahead of the connected route) with the stable SLAAC address as
-# the interface address, so neighbour advertisements for our address also leave from it. pf: the stock ruleset
-# passes everything; with RAs taken, IPv6 into xnf0 is closed except neighbour discovery, router advertisements
-# from link-local, echo replies and ICMPv6 errors, and established traffic (out passes with state), as a Linux
-# Qubes client's input chain. If that ruleset does not load, autoconf goes off again (fail closed for IPv6).
-# v5 (net-ra6-obsd-v2 run 063559: the router's neighbour entry for us FAILED, ping 0/3): the router solicits us
-# from its link-local, and v4 broke both halves of the answer. (a) nd6_ns_input takes an NS only from a source whose
-# route is cloned (nd6_isneighbor), and v4's early "ndp -s" made a fresh static host route for the gateway, so every
-# NS from fe80::fcff:ffff:feff:ffff was counted as bad and dropped. (b) nd6_na_output takes the source from the route
-# to the solicitor, so the NA left from our link-local, which the antispoof chain drops. v5 waits for the SLAAC
-# address, makes the gateway entry permanent on top of the cloned entry the router advertisement made (made by a
-# ping6 if missing; a non-cloned entry is deleted first), and gives that route the stable SLAAC address as its
-# interface address (route change -ifa), so the NA leaves from it. Shown with pair(4) and an rdomain on
-# an OpenBSD build host (tests/unit/ra6-pair-test.sh): no packet leaves the guest from a link-local source.
-# v6 (live debug, 2026-12-11): the router (Linux) solicits us from its global
-# address, not its link-local; the guest counted all 12 of them as bad NS. nd6_isneighbor() looks up the
-# solicitor's route and wants a cloning/cloned (on-link) one, and v4's priority-3 prefix route through the gateway
-# made the router's global address an off-link gateway route. v6 drops that prefix route (the connected /64 stays on-link) and gets
-# the same effect where it is needed: the route to the link-scope multicast groups (ff02::%IF/32), from which
-# nd6_ns_output takes the source of our own solicitations, gets the stable SLAAC address as its interface address,
-# so our NS leave from it (a Linux net qube's antispoof drops them from link-local). Shown with pair(4) and a
-# Linux-like router in rdomain 71 (its NS from its global address): v5 0 replies and +3 bad NS, v6 both ways, 0 bad.
+# v10: serialized runs, atomic resolv.conf/ra6_pf writes, owner-checked marker cleanup, and single ra6_routes worker.
+set -f
 PATH=/sbin:/usr/sbin:/bin:/usr/bin
 QDB=${QDB:-/usr/local/bin/qubesdb-read}
 [ -x "$QDB" ] || QDB=/usr/local/bin/qubesdb-read
 q() { $QDB "$1" 2>/dev/null; }
 IF=${QUBES_IF:-xnf0}
+case "$IF" in ''|[!a-zA-Z]*|*[!a-zA-Z0-9]*) logger -t qubes-setup-network "invalid interface name: $IF"; exit 2 ;; esac
 GWLL=fe80::fcff:ffff:feff:ffff
-ra6_pf() {	# v4: stock /etc/pf.conf plus IPv6-in rules for xnf0 while it takes RAs; prints nothing, 0 if loaded
-	# v9 (release review finding 1, "ra6_pf ruleset race"): in a net qube qubes-xnb-net owns pf (default block, NAT,
-	# antispoof, the clients' anchors and firewall rules; its ruleset passes ICMPv6 and RAs in on the uplink). Before v9 an
-	# uplink re-attach ran this after xnb-net and replaced that ruleset with stock /etc/pf.conf + these rules, and xnb-net
-	# did not load its own again: the clients were forwarded with no firewall until it next restarted. Now, while xnb-net's
-	# ruleset exists, pf is not touched at all (no window); elsewhere the one "pfctl -f" below swaps the whole ruleset
-	# atomically and each run loads the same text, so a re-attach ends with the boot ruleset.
+RESOLV=${QUBES_RESOLV:-/etc/resolv.conf}
+MK=${QUBES_SN_MARK:-/var/run/qubes-setup-network.running}
+LOCKDIR=${QUBES_SN_LOCK:-/var/run/qubes-setup-network.lock}
+RA6_PID=${QUBES_RA6_PID:-/var/run/qubes-ra6-routes.pid}
+
+acquire_lock() {
+	_w=0
+	while ! mkdir "$LOCKDIR" 2>/dev/null; do
+		_lpid=$(cat "$LOCKDIR/pid" 2>/dev/null || echo "")
+		if [ -n "$_lpid" ] && ! kill -0 "$_lpid" 2>/dev/null; then
+			rm -rf "$LOCKDIR"
+			continue
+		fi
+		[ $_w -ge 60 ] && return 1
+		sleep 0.5
+		_w=$((_w + 1))
+	done
+	printf '%s\n' "$$" > "$LOCKDIR/pid"
+	return 0
+}
+acquire_lock || { logger -t qubes-setup-network "timed out waiting for lock $LOCKDIR"; exit 1; }
+cleanup() {
+	[ "$(cat "$MK" 2>/dev/null)" = "$$" ] && rm -f "$MK"
+	[ "$(cat "$LOCKDIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCKDIR"
+}
+trap cleanup EXIT INT TERM HUP
+printf '%s\n' "$$" > "$MK" 2>/dev/null
+
+stop_ra6_routes() {
+	if [ -f "$RA6_PID" ]; then
+		_rpid=$(cat "$RA6_PID" 2>/dev/null || echo "")
+		case "$_rpid" in ''|*[!0-9]*) ;; *) kill "$_rpid" 2>/dev/null ;; esac
+		rm -f "$RA6_PID"
+	fi
+}
+
+ra6_pf() {
 	[ -s "${QUBES_XNB_PF:-/var/run/qubes-pf.conf}" ] && { logger -t qubes-setup-network "$IF: pf left to qubes-xnb-net (net qube ruleset kept)"; return 0; }
 	R6=${QUBES_RA6_PF:-/var/run/qubes-ra6-pf.conf}
+	R6_TMP="${R6}.tmp.$$"
 	{ cat /etc/pf.conf 2>/dev/null || echo pass
-	  echo "# qubes-setup-network v4: $IF takes router advertisements"
+	  echo "# qubes-setup-network v10: $IF takes router advertisements"
 	  echo "block drop in on $IF inet6"
 	  echo "pass in on $IF inet6 proto icmp6 icmp6-type { neighbrsol, neighbradv }"
 	  echo "pass in on $IF inet6 proto icmp6 from fe80::/10 icmp6-type routeradv"
 	  echo "pass in on $IF inet6 proto icmp6 icmp6-type { echorep, unreach, toobig, timex, paramprob }"
-	} > $R6
-	pfctl -q -f $R6 || return 1
+	} > "$R6_TMP" && mv -f "$R6_TMP" "$R6" || { rm -f "$R6_TMP"; return 1; }
+	pfctl -q -f "$R6" || return 1
 	pfctl -s info 2>/dev/null | grep -q "Status: Enabled" || pfctl -q -e
 }
-ra6_gw() {	# v5: the gateway link-local as a permanent but cloned neighbour whose route's interface address is $1
+ra6_gw() {
 	case $(route -n get -inet6 "$GWLL%$IF" 2>/dev/null | awk '$1 == "flags:" { print $2 }') in
 	*LLINFO*CLONED*) ;;
-	*)	ndp -d "$GWLL%$IF" > /dev/null 2>&1	# a static host route from ndp -s alone is not a neighbour to nd6
-		ping6 -c1 -w1 "$GWLL%$IF" > /dev/null 2>&1 ;;	# the kernel clones the entry while it resolves
+	*)	ndp -d "$GWLL%$IF" > /dev/null 2>&1
+		ping6 -c1 -w1 "$GWLL%$IF" > /dev/null 2>&1 ;;
 	esac
 	ndp -s "$GWLL%$IF" fe:ff:ff:ff:ff:ff > /dev/null 2>&1
 	route -q change -inet6 -host "$GWLL%$IF" -ifa "$1" > /dev/null 2>&1
@@ -84,7 +77,7 @@ ra6_gw() {	# v5: the gateway link-local as a permanent but cloned neighbour whos
 		logger -t qubes-setup-network "$IF: gateway $GWLL entry not cloned or not on $1: the net qube may not reach us"
 	fi
 }
-ra6_routes() {	# v4-v6: wait up to 180 s for slaacd, then the gateway neighbour (v5), prefixes on-link and NS from the stable address (v6)
+ra6_routes() {
 	for i in $(jot 90); do
 		set -- $(ifconfig "$IF" | awk '$1 == "inet6" && $2 !~ /^fe80/ && /autoconf/ && !/temporary|deprecated|tentative/ { print $2, $4 }')
 		[ $# -ge 2 ] && break; sleep 2
@@ -94,25 +87,15 @@ ra6_routes() {	# v4-v6: wait up to 180 s for slaacd, then the gateway neighbour 
 	while [ $# -ge 2 ]; do
 		a=$1; l=$2; shift 2
 		[ "$l" = 64 ] || { logger -t qubes-setup-network "$IF: $a/$l not a /64, left on-link"; continue; }
-		# the prefix as the kernel's connected route for this address names it
 		p=$(route -n show -inet6 | awk -v a="$a" '$2 == a && $3 ~ /C/ && $1 ~ /\/64$/ { print $1; exit }')
 		[ -n "$p" ] || { logger -t qubes-setup-network "$IF: no connected /64 for $a"; continue; }
-		# v6: the /64 stays on-link (a v4/v5 prefix route through the gateway made the router's NS "bad")
 		route -q delete -inet6 -priority 3 "$p" "$GWLL%$IF" > /dev/null 2>&1
 		logger -t qubes-setup-network "$IF: $p on-link (interface address $a)"
 	done
-	# v6: our own neighbour solicitations leave from the stable SLAAC address, not link-local
 	route -q change -inet6 "ff02::%$IF/32" -ifa "$st" > /dev/null 2>&1 &&
 	    logger -t qubes-setup-network "$IF: link-scope multicast from $st (our NS pass the net qube's antispoof)"
 }
-# v8 (Development, 2026-12-14, packaging's 0.1.6.15 gate v3.1): "arp -s gw ... permanent" on the static host route
-# that "route add -host gw -link -iface" makes fails with "File exists", so every earlier version left the gateway
-# (incomplete) and depended on the netvm answering ARP for it. An OpenBSD net qube behind an OpenBSD up qube that
-# did not answer forwarded nothing. qubes-gw-arp (guest/qubes-gw-arp.c) now makes the permanent entry directly, as
-# upstream's "ip neigh ... nud permanent"; shown on the builder with pair(4) and rdomains (old way 0/2, new 2/2).
-# v7 (net/obsd-combined): a marker for the foreground run (its pid), removed when this script ends, so hotplug's
-# attach waits for this run but not for the background ra6_routes it may leave (which waits up to 180 s for RAs)
-MK=${QUBES_SN_MARK:-/var/run/qubes-setup-network.running}; echo $$ > "$MK" 2>/dev/null; trap 'rm -f "$MK"' EXIT
+
 ifconfig "$IF" > /dev/null 2>&1 || { logger -t qubes-setup-network "no $IF: no netvm"; exit 0; }
 ip=""
 for i in $(jot 15); do ip=$(q /qubes-ip) && [ -n "$ip" ] && break; sleep 2; done
@@ -121,15 +104,10 @@ gw=$(q /qubes-gateway); mask=$(q /qubes-netmask); [ -n "$mask" ] || mask=255.255
 for a in $(ifconfig "$IF" | awk '$1 == "inet" { print $2 }'); do ifconfig "$IF" inet "$a" delete; done
 ifconfig "$IF" inet "$ip" netmask "$mask" up
 if [ -n "$gw" ]; then
-	# v8: the gateway as a permanent ARP entry made by qubes-gw-arp (the v1-v7 host route + "arp -s" failed with
-	# "File exists" and left the gateway to ARP); without the helper: the old host route, the gateway left to ARP
-	# v8.1: first the default route through the gateway: while a gateway route uses it, OpenBSD only invalidates the
-	# gateway's host route on delete (it stays, "(incomplete) permanent") and qubes-gw-arp then finds it in place; seen
-	# after "arp -d" (hotplug detach, packaging's kern3510 row) and on any re-run with the default route up
 	[ "$(route -n get -inet default 2>/dev/null | awk '$1 == "gateway:" { print $2 }')" = "$gw" ] && route -q delete -inet default > /dev/null 2>&1
 	route -q delete -inet -host "$gw" > /dev/null 2>&1
 	GA=/usr/local/sbin/qubes-gw-arp
-	if [ -x $GA ] && $GA "$gw" "$IF" fe:ff:ff:ff:ff:ff > /dev/null; then :; else
+	if [ -x "$GA" ] && "$GA" "$gw" "$IF" fe:ff:ff:ff:ff:ff > /dev/null; then :; else
 		route -q add -inet -host "$gw" -link -iface "$IF"
 		logger -t qubes-setup-network "$IF: $GA missing or failed: gateway $gw left to ARP (needs the netvm to answer)"
 	fi
@@ -138,16 +116,17 @@ if [ -n "$gw" ]; then
 		route -q add -inet default "$gw"
 	fi
 fi
-# IPv6 (v2)
+# IPv6
+stop_ra6_routes
 ip6=$(q /qubes-ip6); gw6=$(q /qubes-gateway6)
-echo "$ip6" | grep -Eqx '[0-9a-fA-F:]{2,39}' || ip6=""
-echo "$gw6" | grep -Eqx '[0-9a-fA-F:]{2,39}' || gw6=""
+printf '%s\n' "$ip6" | grep -Eqx '[0-9a-fA-F:]{2,39}' || ip6=""
+printf '%s\n' "$gw6" | grep -Eqx '[0-9a-fA-F:]{2,39}' || gw6=""
 if [ -z "$ip6" ]; then
-	# no Qubes IPv6: take router advertisements (slaacd), as a Linux client (v4: pf first, then the routes)
 	if ra6_pf; then
 		ifconfig "$IF" inet6 autoconf > /dev/null 2>&1
-		pgrep -xq slaacd || /usr/sbin/slaacd > /dev/null 2>&1
-		( trap - EXIT; ra6_routes ) &
+		pgrep -U 0 -xq slaacd || /usr/sbin/slaacd > /dev/null 2>&1
+		( trap - EXIT INT TERM HUP; ra6_routes ) &
+		printf '%s\n' "$!" > "$RA6_PID" 2>/dev/null
 	else
 		ifconfig "$IF" inet6 -autoconf > /dev/null 2>&1
 		logger -t qubes-setup-network "IPv6 pf rules did not load: router advertisements stay off on $IF"
@@ -171,6 +150,8 @@ else
 fi
 d1=$(q /qubes-primary-dns); d2=$(q /qubes-secondary-dns)
 if [ "$(q /qubes-service/disable-dns-server)" != 1 ] && [ -n "$d1$d2" ]; then
-	{ [ -n "$d1" ] && echo "nameserver $d1"; [ -n "$d2" ] && echo "nameserver $d2"; } > /etc/resolv.conf
+	_rtmp="${RESOLV}.tmp.$$"
+	{ [ -n "$d1" ] && printf 'nameserver %s\n' "$d1"; [ -n "$d2" ] && printf 'nameserver %s\n' "$d2"; } > "$_rtmp" &&
+		chmod 644 "$_rtmp" && mv -f "$_rtmp" "$RESOLV" || rm -f "$_rtmp"
 fi
-logger -t qubes-setup-network "$IF $ip/$mask gateway ${gw:-none} ipv6 ${ip6:-autoconf (v7)} gateway6 ${gw6:-none} dns ${d1:-none} ${d2}"
+logger -t qubes-setup-network "$IF $ip/$mask gateway ${gw:-none} ipv6 ${ip6:-autoconf (v10)} gateway6 ${gw6:-none} dns ${d1:-none} ${d2}"

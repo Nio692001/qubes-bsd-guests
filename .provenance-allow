@@ -4,3 +4,6 @@
 ^02:00:00:00:00:01$
 # The project's public no-reply maintainer identity, used in package manifests such as freebsd-src-snapshot/build/gui/pkg/build-pkg-freebsd.sh (reviewed 2026-12-19).
 ^qubes-bsd-guests@users\.noreply\.invalid$
+
+# Standard Xen / Qubes OS netback vif peer MAC constant used for proxy-ARP and NDP (reviewed 2026-12-23).
+^fe:ff:ff:ff:ff:ff$

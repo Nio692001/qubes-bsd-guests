@@ -1,14 +1,21 @@
 #!/bin/sh
-# qubes-ipv6-privacy IF (net/uplink-privacy, 2026-12-13): RFC 8981 temporary IPv6 addresses on a network qube's
-# physical uplink, as Linux sys-net has them (NetworkManager nm-31-randomize-mac.conf ipv6.ip6-privacy=2: make
-# temporary addresses and prefer them as the source). OpenBSD's slaacd makes them by default ("temporary" is on
-# unless -temporary); this makes sure the flag is on, autoconf too, and reports. NAT66 for clients keeps the stable
-# address (qubes-xnb-net). Called by qubes-uplink. Last line: "QUBES-IPV6-PRIVACY <if> temporary=<addr|none>".
+# qubes-ipv6-privacy IF: RFC 8981 temporary IPv6 addresses on an OpenBSD network qube's physical uplink.
+# NAT66 for clients keeps the stable address (qubes-xnb-net). Called by qubes-uplink.
+# Last line: "QUBES-IPV6-PRIVACY <if> temporary=<addr|none>".
+set -f
 IF=${1:?usage: qubes-ipv6-privacy IF}
+case "$IF" in ''|[!a-zA-Z]*|*[!a-zA-Z0-9]*) echo "QUBES-IPV6-PRIVACY invalid-interface"; exit 2 ;; esac
 ifconfig "$IF" inet6 autoconf temporary || { echo "QUBES-IPV6-PRIVACY $IF ifconfig-failed"; exit 1; }
-t=; i=0
-while [ $i -lt 20 ]; do
-	t=$(ifconfig "$IF" 2>/dev/null | awk '$1 == "inet6" && / temporary/ && !/deprecated|tentative|detached/ {sub(/%.*/, "", $2); print $2; exit}')
-	[ -n "$t" ] && break; sleep 0.5; i=$((i + 1))
+t=; i=0; limit=2
+while [ $i -lt $limit ]; do
+	_out=$(ifconfig "$IF" 2>/dev/null)
+	t=$(printf '%s\n' "$_out" | awk '$1 == "inet6" && / temporary/ && !/deprecated|tentative|detached/ {sub(/%.*/, "", $2); print $2; exit}')
+	[ -n "$t" ] && break
+	# Only wait the full 10 s when a global (non-link-local) IPv6 address is present; avoid blocking IPv4-only boot.
+	if [ $limit -eq 2 ] && printf '%s\n' "$_out" | awk '$1 == "inet6" && $2 !~ /^fe[89ab]/ { found = 1 } END { exit !found }'; then
+		limit=20
+	fi
+	i=$((i + 1))
+	[ $i -lt $limit ] && sleep 0.5
 done
 echo "QUBES-IPV6-PRIVACY $IF temporary=${t:-none}"
