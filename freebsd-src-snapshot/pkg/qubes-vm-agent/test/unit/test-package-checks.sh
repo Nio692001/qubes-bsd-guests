@@ -26,14 +26,17 @@ tar -cf "$W/raw.pkg" -C "$W" +MANIFEST
 extract_post "$W/raw.pkg" "$W/post"
 [ "$(cat "$W/post")" = 'echo fallback' ]
 ok "raw UCL fallback"
-for line in 'pkill -HUP -U 0 -f "$fw_pat"' 'pgrep -a -U 0 -x foo' 'pkill -9 -F /run/f'; do
+for line in 'pkill -HUP -U 0 -f "$fw_pat"' 'pgrep -a -U 0 -x foo' 'pkill -U 0 -9 -F /run/f' 'pkill -U _sndio -xf foo'; do
 	[ -z "$(echo "$line" | unscoped)" ]
 	ok "scoped $line"
 done
-for line in 'pkill -HUP -f foo' 'pgrep -x foo' 'pkill -U 01 foo' 'pgrep -U 0 foo && pkill foo'; do
+for line in 'pkill -HUP -f foo' 'pgrep -x foo' 'pkill -9 -F /run/f' 'pkill -U 01 foo' 'pkill -U _sndio1 -xf foo' 'pkill -U 0,_sndio -xf foo' 'pgrep -U 0 foo && pkill foo'; do
 	[ -n "$(echo "$line" | unscoped)" ]
 	ok "rejected $line"
 done
+[ -f "$D/../../../guest/audio/rc/freebsd/qubes_audio" ]
+[ -z "$(unscoped < "$D/../../../guest/audio/rc/freebsd/qubes_audio")" ]
+ok "qubes_audio rc script passes unscoped audit"
 T=$W/installed; X=$W/archive; NV=9.2
 mkdir "$T" "$X"
 c() { [ "$*" = 'pkg which -q /file' ] && echo "qubes-vm-agent-$owner"; }

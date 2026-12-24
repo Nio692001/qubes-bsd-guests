@@ -156,7 +156,7 @@ if [ -n "${AUDIO:-}" ]; then
 	done
 	a=$S/usr/local/etc/rc.d/qubes_audio
 	install -m 555 "$REPO/guest/audio/rc/freebsd/qubes_audio" "$a" || die "audio rc"
-	[ "$(sha256 -q "$a")" = b621817e625ad8d8d3d7dedf4f85f1ea35b7c3102fabb9d3b017fa52458d22d1 ] || die "audio rc pin mismatch"
+	[ "$(sha256 -q "$a")" = 66b1970c947d45ea33de37b5c8067b42e863c0f64a478267b4984d73caf95c72 ] || die "audio rc pin mismatch"
 	audiopost='rc="$R/etc/rc.conf"
 for kv in qubes_audio_enable=YES qubes_audio_mic=YES qubes_audio_oss_mic=NO; do grep -q "^${kv%%=*}=" "$rc" || sysrc -f "$rc" "$kv" >/dev/null; done
 grep -qE "^kld_list=.*cuse" "$rc" || sysrc -f "$rc" kld_list+=cuse >/dev/null

@@ -20,7 +20,7 @@ sup_is_root() {
 	_sp=$(cat "$sup_pid" 2>/dev/null)
 	case "$_sp" in ''|0*|*[!0-9]*) return 1 ;; esac
 	kill -0 "$_sp" 2>/dev/null || return 1
-	_info=$(ps -o uid=,args= -p "$_sp" 2>/dev/null)
+	_info=$(ps -ww -o uid=,args= -p "$_sp" 2>/dev/null)
 	_uid=$(printf '%s\n' "$_info" | awk '{print $1}')
 	[ "$_uid" = 0 ] || return 1
 	case " $_info " in *" qubes-audio-supervise "*) ;; *) return 1 ;; esac
@@ -37,7 +37,7 @@ rc_pre() {
 }
 
 rc_start() {
-	[ ! -L "$sup_pid" ] || return 1
+	[ ! -L "$sup_pid" ] && [ ! -L "$audio_log" ] || return 1
 	mkdir -p /var/log/qubes /var/run || return 1
 	if sup_is_root >/dev/null 2>&1; then
 		return 0
@@ -48,11 +48,15 @@ rc_start() {
 		stop_loop() {
 			[ -z "$child" ] || kill "$child" 2>/dev/null
 			[ -z "$child" ] || wait "$child" 2>/dev/null
-			rm -f "$p"
+			[ -L "$p" ] || rm -f "$p"
 			exit 0
 		}
 		trap stop_loop TERM INT HUP
 		while :; do
+			if [ -L "$l" ]; then
+				[ -L "$p" ] || rm -f "$p"
+				exit 1
+			fi
 			"$d" -d "$@" >> "$l" 2>&1 &
 			child=$!
 			wait "$child"
@@ -85,6 +89,6 @@ rc_stop() {
 		[ "$i" -lt 10 ] || return 1
 		sleep 1; i=$((i+1))
 	done
-	rm -f "$sup_pid"
+	[ -L "$sup_pid" ] || rm -f "$sup_pid"
 }
 rc_cmd "$1"

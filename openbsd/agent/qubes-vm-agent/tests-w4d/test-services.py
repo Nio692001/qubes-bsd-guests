@@ -336,8 +336,15 @@ esac''')
         args = (self.t/"fbsd-daemon.log").read_text()
         self.assertIn("-f -r -R 2 -P", args)
         self.assertIn("-d -f qubes/mic", args)
-        # OpenBSD qubes_audio restarts a disconnecting agent and stops cleanly on rc_stop
-        self.stub("ps", "echo '0 ksh -c loop qubes-audio-supervise'")
+        # OpenBSD qubes_audio restarts a disconnecting agent, matches ps -ww past 79 cols, and stops cleanly on rc_stop
+        long_ps = (
+            r'0 ksh -c \n\td=$1; p=$2; l=$3; shift 3\n\tchild=""\n\tstop_loop() {\n\t\t'
+            r'[ -z "$child" ] || kill "$child" 2>/dev/null\n\t\t[ -z "$child" ] || wait "$child" 2>/dev/null\n\t\t'
+            r'rm -f "$p"\n\t\texit 0\n\t}\n\ttrap stop_loop TERM INT HUP\n\twhile :; do\n\t\t'
+            r'"$d" -d "$@" >> "$l" 2>&1 &\n\t\tchild=$!\n\t\twait "$child"\n\t\tchild=""\n\t\tsleep 2\n\tdone\n '
+            r'qubes-audio-supervise /usr/local/libexec/qubes/qubes-audio-agent -f qubes/mic'
+        )
+        self.stub("ps", f"line='{long_ps}'\n" + 'if [ "${1:-}" = -ww ]; then printf "%s\\n" "$line"; else printf "%s\\n" "$line" | cut -c1-79; fi')
         self.stub("pkill", "exit 1")
         self.stub("fake-audio", 'echo x >> "$T/audio.runs"; exit 1')
         (self.t/"obsd-rc.subr").write_text('rc_cmd() { eval "rc_$1"; }\n')
@@ -351,6 +358,8 @@ esac''')
                       .replace("sleep 1;", "/bin/sleep 0.1;"))
         self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "start"],
                                         env=self.env, capture_output=True, timeout=4).returncode, 0)
+        self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "check"],
+                                        env=self.env, capture_output=True, timeout=4).returncode, 0)
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             if (self.t/"audio.runs").exists() and len((self.t/"audio.runs").read_text().splitlines()) >= 2:
@@ -361,6 +370,8 @@ esac''')
         self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "stop"],
                                         env=self.env, capture_output=True, timeout=4).returncode, 0)
         self.assertFalse((self.t/"qubes-audio-sup.pid").exists())
+        self.assertNotEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "check"],
+                                           env=self.env, capture_output=True, timeout=4).returncode, 0)
         # PID-reuse safety: stale PID pointing to an unrelated root process must not report running or be signaled.
         decoy = subprocess.Popen(["/bin/sleep", "10"])
         try:
@@ -371,10 +382,23 @@ esac''')
             self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "stop"],
                                             env=self.env, capture_output=True, timeout=4).returncode, 0)
             self.assertFalse((self.t/"qubes-audio-sup.pid").exists())
-            os.kill(decoy.pid, 0)
+            time.sleep(0.1)
+            self.assertIsNone(decoy.poll())
         finally:
             decoy.terminate()
             decoy.wait(timeout=4)
+        # Symlink safety: rc_start must refuse to follow a symlinked audio_log.
+        log_dir = self.t/"log"
+        log_dir.mkdir(exist_ok=True)
+        log_link = log_dir/"qubes-audio.log"
+        log_target = self.t/"log-target"
+        if log_link.exists() or log_link.is_symlink():
+            log_link.unlink()
+        log_link.symlink_to(log_target)
+        self.assertNotEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "start"],
+                                           env=self.env, capture_output=True, timeout=4).returncode, 0)
+        self.assertFalse(log_target.exists())
+        self.assertFalse((self.t/"qubes-audio-sup.pid").exists())
 
 
 if __name__ == "__main__":
