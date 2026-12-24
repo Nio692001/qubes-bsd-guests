@@ -227,7 +227,19 @@ esac""")
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertNotEqual(self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash"), 0)
         self.assertFalse((self.t/"qrexec-agent.pid").exists())
+        # Directory PID file must be refused before launching any daemon.
+        (self.t/"qrexec-agent.pid").mkdir()
+        self.stub("pgrep", "exit 1")
+        self.stub("qubesdb-daemon", 'touch "$T/db-started"')
+        self.stub("qrexec-agent", 'touch "$T/qa-started"')
+        self.assertNotEqual(self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash",
+                                        changes=[("$S/qubesdb-daemon", f"{self.t}/qubesdb-daemon"),
+                                                 ("$X/qrexec-agent", f"{self.t}/qrexec-agent")]), 0)
+        self.assertFalse((self.t/"db-started").exists())
+        self.assertFalse((self.t/"qa-started").exists())
+        (self.t/"qrexec-agent.pid").rmdir()
         # Normal launch writes PID and releases the lock immediately on SIGTERM even with a bg child.
+        self.stub("ps", 'case "$2:$4" in state=*) echo S ;; ppid=*) echo 1 ;; pgid=*) echo "$4" ;; esac')
         self.stub("pgrep", 'case "$*" in *qubesdb-daemon*) exit 1 ;; *) echo 99 ;; esac')
         self.stub("sleep", '[ "${1:-}" = 5 ] && kill -TERM $PPID || :')
         self.stub("qubesdb-daemon", '(/bin/sleep 5 >/dev/null 2>&1 & echo $! > "$T/sup-bg.pid")')
@@ -285,12 +297,16 @@ esac""")
         def reset_state():
             cleanup_launches()
             for name in ("qrexec-agent.pid", "tick", "launches", "snaps",
-                         "qubes-supervise.lock", "mode", "qa-exit"):
+                         "lsnaps", "zcheck", "qubes-supervise.lock", "mode",
+                         "qa-exit", "qa-exit-all"):
                 (self.t / name).unlink(missing_ok=True)
             (self.t / "log").mkdir(exist_ok=True)
 
         self.stub("qrexec-agent", r'''
 echo "$$" >> "$T/launches"
+if [ -f "$T/qa-exit-all" ]; then
+    exit 0
+fi
 if [ -f "$T/qa-exit" ]; then
     n=$(wc -l < "$T/launches" | tr -d ' ')
     [ "$n" -eq 1 ] && exit 0
@@ -304,6 +320,19 @@ if [ "${1:-}" = 5 ]; then
         printf '%s:%s\n' "$t" "$(cat "$T/qrexec-agent.pid")" >> "$T/snaps"
     else
         printf '%s:MISSING\n' "$t" >> "$T/snaps"
+    fi
+    if [ -f "$T/launches" ]; then
+        printf '%s:%s\n' "$t" "$(wc -l < "$T/launches" | tr -d ' ')" >> "$T/lsnaps"
+    else
+        printf '%s:0\n' "$t" >> "$T/lsnaps"
+    fi
+    if [ -n "${ZOMBIE_CHECK_TICK:-}" ] && [ "$t" -eq "$ZOMBIE_CHECK_TICK" ]; then
+        m1=$(head -n 1 "$T/launches")
+        if [ -r "/proc/$m1/stat" ]; then
+            awk -F') ' '{split($2,a," "); print a[1]}' "/proc/$m1/stat" > "$T/zcheck"
+        else
+            echo REAPED > "$T/zcheck"
+        fi
     fi
     max=${MAX_TICKS:-2}
     if [ "$t" -ge "$max" ]; then
@@ -545,6 +574,179 @@ esac
             self.assertEqual((self.t / "qrexec-agent.pid").read_text(), f"{m_new}\n")
         finally:
             cleanup_launches()
+
+        # 1f. Saved orphan in pidfile is refused even when a genuine leader is available.
+        reset_state()
+        (self.t / "qrexec-agent.pid").write_text("6601\n")
+        self.env["MAX_TICKS"] = "2"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+printf '6601\n20400\n'
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+case "$opt:$p" in
+state=*) echo S ;;
+ppid=*) echo 1 ;;
+pgid=:6601) echo 10393 ;;
+pgid=:20400) echo 20400 ;;
+pgid=:*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            self.assertFalse((self.t / "launches").exists())
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), "20400\n")
+            self.assertEqual((self.t / "snaps").read_text().splitlines(), ["1:20400", "2:20400"])
+        finally:
+            cleanup_launches()
+
+        # 1g. Saved orphan alone in pidfile is refused and replaced by a new master.
+        reset_state()
+        (self.t / "qrexec-agent.pid").write_text("6601\n")
+        self.env["MAX_TICKS"] = "1"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+printf '6601\n'
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+case "$opt:$p" in
+state=*) echo S ;;
+ppid=*) echo 1 ;;
+pgid=:6601) echo 10393 ;;
+pgid=:*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            launches = (self.t / "launches").read_text().splitlines()
+            self.assertEqual(len(launches), 1, launches)
+            m_new = launches[0]
+            self.assertNotEqual(m_new, "6601")
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), f"{m_new}\n")
+        finally:
+            cleanup_launches()
+
+        # 1h. Saved-PID priority prefers the saved leader over an older leader.
+        reset_state()
+        (self.t / "qrexec-agent.pid").write_text("20400\n")
+        self.env["MAX_TICKS"] = "1"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+printf '20400\n10393\n'
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+case "$opt:$p" in
+state=*) echo S ;;
+ppid=*) echo 1 ;;
+pgid=*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            self.assertFalse((self.t / "launches").exists())
+            self.assertEqual((self.t / "qrexec-agent.pid").read_text(), "20400\n")
+        finally:
+            cleanup_launches()
+
+        # 1i. Child wait() reaps an exited master rather than leaving a zombie.
+        reset_state()
+        (self.t / "qa-exit").touch()
+        self.env["MAX_TICKS"] = "2"
+        self.env["ZOMBIE_CHECK_TICK"] = "2"
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+if [ "$t" -eq 2 ]; then
+    /bin/sleep 0.1
+fi
+exit 1
+''')
+        self.stub("ps", r'''
+opt="$2"
+p="$4"
+m1=$(head -n 1 "$T/launches" 2>/dev/null || true)
+case "$opt:$p" in
+state=:"$m1") echo Z ;;
+state=*) echo S ;;
+ppid=*) echo 1 ;;
+pgid=*) echo "$p" ;;
+esac
+''')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            zstate = (self.t / "zcheck").read_text().strip()
+            self.assertNotEqual(zstate, "Z", f"exited master remained zombie: {zstate}")
+        finally:
+            cleanup_launches()
+            self.env.pop("ZOMBIE_CHECK_TICK", None)
+
+        # 1j. Restart backoff waits 60s after 3 quick exits in a row.
+        reset_state()
+        (self.t / "qa-exit-all").touch()
+        self.env["MAX_TICKS"] = "7"
+        self.stub("date", r'''
+if [ "${1:-}" = "+%s" ]; then
+    t=$(cat "$T/tick" 2>/dev/null || echo 0)
+    if [ "$t" -ge 7 ]; then
+        echo 1700000060
+    else
+        echo 1700000000
+    fi
+else
+    exec /bin/date "$@"
+fi
+''')
+        self.stub("pgrep", r'''
+case "$*" in
+*qubesdb-daemon*) exit 0 ;;
+esac
+t=$(cat "$T/tick" 2>/dev/null || echo 0)
+t=$((t + 1))
+echo "$t" > "$T/tick"
+exit 1
+''')
+        self.stub("ps", 'case "$2:$4" in state=*) echo S ;; ppid=*) echo 1 ;; pgid=*) echo "$4" ;; esac')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+            self.assertEqual(rc, 0)
+            lsnaps = (self.t / "lsnaps").read_text().splitlines()
+            self.assertEqual(lsnaps, ["1:1", "2:2", "3:3", "4:4", "5:4", "6:4", "7:5"])
+        finally:
+            cleanup_launches()
             self.env.pop("MAX_TICKS", None)
             time.sleep(0.05)
 
@@ -678,6 +880,27 @@ qubes_dep_miss_only() { return 1; }
                     os.kill(p, 15)
                 except OSError:
                     pass
+        # Every remaining external command (rm, mktemp, cat, uname, wc) must not see fd 9 open.
+        import shutil
+        (self.t/"fd9-leaks").unlink(missing_ok=True)
+        (self.t/"fd9-seen").unlink(missing_ok=True)
+        (self.t/"backup/old").mkdir(parents=True, exist_ok=True)
+        (self.t/"backup/old/MANIFEST").touch()
+        (self.t/"backup/old/PENDING").touch()
+        for tool in ("rm", "mktemp", "cat", "uname", "wc"):
+            real = shutil.which(tool, path="/usr/bin:/bin")
+            self.assertIsNotNone(real, tool)
+            self.stub(tool, f'echo {tool} >> "$T/fd9-seen"\nif [ -e /proc/self/fd/9 ]; then echo {tool} >> "$T/fd9-leaks"; fi\nexec {real} "$@"')
+        self.stub("grep", "exec /usr/bin/grep \"$@\"")
+        self.stub("syspatch", '[ "${1:-}" = -l ] && exit 0; exit 2')
+        (self.t/"qubes-update-env").write_text(
+            "QUBES_PKG_REPO=\nqubes_theirs() { echo pkg-a; }\n")
+        rc = self.invoke(LIB/"qubes-update-run", changes=[("/usr/local/bin/qubesdb-read", "qubesdb-read")])
+        self.assertEqual(rc, 100)
+        self.assertFalse((self.t/"fd9-leaks").exists(),
+                         (self.t/"fd9-leaks").read_text() if (self.t/"fd9-leaks").exists() else "")
+        seen = set((self.t/"fd9-seen").read_text().splitlines())
+        self.assertEqual(seen, {"rm", "mktemp", "cat", "uname", "wc"})
 
     def test_restore_ownership(self):
         (self.t/"qubes-update-env").touch()

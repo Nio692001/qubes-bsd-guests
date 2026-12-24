@@ -71,7 +71,6 @@ lockfile=$R/qubes-supervise.lock
 		_pm_nl='
 '
 		_pm_roots=
-		_pm_fallback=
 		case $- in *f*) _pm_noglob=1 ;; *) _pm_noglob=0; set -f ;; esac
 		_pm_ifs_set=0
 		if [ "${IFS+x}" = x ]; then _pm_ifs_set=1; _pm_oldifs=$IFS; fi
@@ -87,31 +86,35 @@ lockfile=$R/qubes-supervise.lock
 			fi
 			_pm_roots="${_pm_roots}${_pm_roots:+$_pm_nl}${_pm_p}"
 		done
-		if [ -n "$_pm_saved" ] && in_list "$_pm_saved" "$_pm_roots"; then
-			master=$_pm_saved
-		fi
-		if [ -z "$master" ]; then
-			for _pm_p in $_pm_roots; do
-				_pm_pg=$(ps -o pgid= -p "$_pm_p" 9>&- 2>/dev/null)
-				_pm_pg=${_pm_pg#"${_pm_pg%%[! 	]*}"}
-				_pm_pg=${_pm_pg%"${_pm_pg##*[! 	]}"}
-				if [ "$_pm_pg" = "$_pm_p" ]; then
-					master=$_pm_p
-					break
-				fi
-				if [ -n "$_pm_pg" ]; then
-					continue
-				fi
-				_pm_fallback=$_pm_p
-			done
-		fi
-		if [ -z "$master" ]; then
-			master=$_pm_fallback
+		_pm_leaders=
+		_pm_unknown=
+		for _pm_p in $_pm_roots; do
+			_pm_pg=$(ps -o pgid= -p "$_pm_p" 9>&- 2>/dev/null)
+			_pm_pg=${_pm_pg#"${_pm_pg%%[! 	]*}"}
+			_pm_pg=${_pm_pg%"${_pm_pg##*[! 	]}"}
+			if [ "$_pm_pg" = "$_pm_p" ]; then
+				_pm_leaders="${_pm_leaders}${_pm_leaders:+$_pm_nl}${_pm_p}"
+			elif [ -z "$_pm_pg" ]; then
+				_pm_unknown="${_pm_unknown}${_pm_unknown:+$_pm_nl}${_pm_p}"
+			fi
+		done
+		if [ -n "$_pm_leaders" ]; then
+			if [ -n "$_pm_saved" ] && in_list "$_pm_saved" "$_pm_leaders"; then
+				master=$_pm_saved
+			else
+				for _pm_p in $_pm_leaders; do master=$_pm_p; done
+			fi
+		elif [ -n "$_pm_unknown" ]; then
+			if [ -n "$_pm_saved" ] && in_list "$_pm_saved" "$_pm_unknown"; then
+				master=$_pm_saved
+			else
+				for _pm_p in $_pm_unknown; do master=$_pm_p; done
+			fi
 		fi
 		if [ "$_pm_ifs_set" = 1 ]; then IFS=$_pm_oldifs; else unset IFS; fi
 		[ "$_pm_noglob" = 1 ] || set +f
 	}
-	[ ! -L "$pidfile" ] || exit 1
+	[ ! -L "$pidfile" ] && [ ! -d "$pidfile" ] || exit 1
 	child= dbchild= adopt_done=0
 	while :; do
 		if [ -n "$dbchild" ]; then

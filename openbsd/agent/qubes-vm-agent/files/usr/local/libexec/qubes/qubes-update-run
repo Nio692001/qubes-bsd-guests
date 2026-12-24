@@ -37,16 +37,16 @@ unadopt() {
 	pa=
 	for pending in /var/backups/qubes-adopt/*/PENDING; do
 		[ -f "$pending" ] || continue
-		"$P/qubes-preadopt" restore "${pending%/*}" 9>&- >> "$LOG" 2>&1 && rm -f "$pending" || return 1
+		"$P/qubes-preadopt" restore "${pending%/*}" 9>&- >> "$LOG" 2>&1 && rm -f "$pending" 9>&- || return 1
 	done
 }
 finish() {
 	code=$?
 	trap - EXIT
 	trap '' HUP INT TERM
-	[ -z "$rcfile" ] || rm -f "$rcfile"
+	[ -z "$rcfile" ] || rm -f "$rcfile" 9>&-
 	case $code in
-	0|100) [ -z "$pa" ] || rm -f "$pa/PENDING" || code=24 ;;
+	0|100) [ -z "$pa" ] || rm -f "$pa/PENDING" 9>&- || code=24 ;;
 	*) unadopt || code=24 ;;
 	esac
 	exit "$code"
@@ -62,25 +62,25 @@ fi
 log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S' 9>&-) $*" >> $LOG; [ $quiet = 1 ] || echo "$*"; }
 run() {
 	log "run: $*"
-	rcfile=$(mktemp "$LOGDIR/.rc.XXXXXXXX") || return 1
+	rcfile=$(mktemp "$LOGDIR/.rc.XXXXXXXX" 9>&-) || return 1
 	if [ "$show" = 1 ] && [ "$quiet" = 0 ]; then
-		{ "$@" 9>&- 2>&1; echo "$?" > "$rcfile"; } 9>&- | tee -a "$LOG" 9>&- || { rm -f "$rcfile"; rcfile=; return 1; }
+		{ "$@" 9>&- 2>&1; echo "$?" > "$rcfile"; } 9>&- | tee -a "$LOG" 9>&- || { rm -f "$rcfile" 9>&-; rcfile=; return 1; }
 	else
 		{ "$@" 9>&- >> "$LOG" 2>&1; echo "$?" > "$rcfile"; } 9>&-
 	fi
-	r=$(cat "$rcfile") || r=1
-	rm -f "$rcfile"; rcfile=
+	r=$(cat "$rcfile" 9>&-) || r=1
+	rm -f "$rcfile" 9>&-; rcfile=
 	case $r in ''|*[!0-9]*|????*) return 1 ;; esac
 	[ "$r" -le 255 ] || return 1
 	return "$r"
 }
 . $P/qubes-update-env 9>&-
-log "qubes-update-run: OpenBSD $(uname -r), proxy ${QUBES_UPDATES_PROXY:-none}"
+log "qubes-update-run: OpenBSD $(uname -r 9>&-), proxy ${QUBES_UPDATES_PROXY:-none}"
 state() { { syspatch -l 2>/dev/null; pkg_info -q 2>/dev/null; } 9>&- | sort 9>&- | sha256 9>&-; }
 before=$(state)
 log "our repository: ${QUBES_PKG_REPO:-off}"
 $P/qubes-kernel-errata snapshot 9>&-
-s0=$(wc -l < $LOG)
+s0=$(wc -l < $LOG 9>&-)
 run syspatch; sr=$?
 # 0.1.6.11: syspatch exits 2 when there is no patch to install: nothing to do, not a failure.
 # A failed KARL relink ("Relinking to create unique kernel... failed!", exit 1 after the patches are installed) only
@@ -101,7 +101,7 @@ fi
 kmsg=$($P/qubes-kernel-errata check 9>&-); [ -n "$kmsg" ] && log "$kmsg"
 th=$(qubes_theirs 9>&-)
 if [ -n "$th" ]; then
-	m0=$(wc -l < $LOG)
+	m0=$(wc -l < $LOG 9>&-)
 	run pkg_add -u -I $th || { log "pkg_add -u failed"; exit 24; }
 	# 0.1.6.9 (r18 L3): pkg_add skips a mirror package that fails its signature and still exits 0: a failure, not "no updates"
 	if sed "1,${m0}d" $LOG 9>&- | grep -qE 'unsigned package|signify: |signature mismatch|[Cc]orrupt' 9>&-; then
@@ -115,7 +115,7 @@ if [ -n "$QUBES_PKG_REPO" ]; then
 	# the repository pass fails. (Until 0.1.6.8: only an identical /usr/local/sbin/qubes-rw-setup.)
 	if ! pa=$($P/qubes-preadopt move 9>&- 2>>$LOG); then log "pre-adopt failed (files put back)"; exit 24; fi
 	[ -n "$pa" ] && log "pre-adopt: moved to $pa: $(tr '\n' ' ' < $pa/MANIFEST 9>&-)"
-	n0=$(wc -l < $LOG)
+	n0=$(wc -l < $LOG 9>&-)
 	# every qubes-vm-* must be in our repository: a miss for any of them is exit 24
 	rn=$(qubes_repo_names 9>&-); miss=; for p in $(qubes_ours 9>&-); do echo "$rn" 9>&- | grep -qx "$p" 9>&- || miss="$miss $p"; done
 	[ -z "$miss" ] || { log "not in our repository:$miss"; exit 24; }
