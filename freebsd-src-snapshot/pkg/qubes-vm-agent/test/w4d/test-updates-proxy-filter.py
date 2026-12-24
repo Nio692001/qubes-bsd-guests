@@ -107,19 +107,36 @@ class Filters(unittest.IsolatedAsyncioTestCase):
             class FakeChannel:
                 def __init__(self, result):
                     self.result = result
+                    self.calls = []
 
-                def recvmsg(self, *_args):
+                def recvmsg(self, bufsize, ancbuf=0, flags=0):
+                    self.calls.append((bufsize, ancbuf, flags))
                     return self.result
 
+            itemsize = array.array("i").itemsize
+            cmsg_space = socket.CMSG_SPACE(itemsize)
+            cmsg_len = socket.CMSG_LEN(itemsize)
+            expected_flags = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
+
+            empty_chan = FakeChannel((b".", [], 0, None))
             with self.assertRaises(OSError):
-                recv_fd(FakeChannel((b".", [], 0, None)))
+                recv_fd(empty_chan)
+            self.assertEqual(len(empty_chan.calls), 1)
+            bufsize, ancbuf, rflags = empty_chan.calls[0]
+            self.assertEqual(bufsize, 1)
+            self.assertGreaterEqual(ancbuf, cmsg_space)
+            if cmsg_space > cmsg_len:
+                self.assertGreater(ancbuf, cmsg_len)
+            self.assertEqual(rflags, expected_flags)
 
             r, w = os.pipe()
             os.close(w)
             ctrunc = getattr(socket, "MSG_CTRUNC", 0) or 1
             anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [r]).tobytes())]
+            trunc_chan = FakeChannel((b".", anc, ctrunc, None))
             with self.assertRaises(OSError):
-                recv_fd(FakeChannel((b".", anc, ctrunc, None)))
+                recv_fd(trunc_chan)
+            self.assertEqual(trunc_chan.calls, [(1, cmsg_space, expected_flags)])
             with self.assertRaises(OSError):
                 os.fstat(r)
 
