@@ -648,7 +648,7 @@ def fuzz_rw_setup(rng, tmp_root, findings):
             SCRIPTS["rw_obsd"].read_text(encoding="utf-8"),
             [
                 ("PATH=/bin:/sbin:/usr/bin:/usr/sbin", f"PATH={fakebin}:/usr/bin:/bin"),
-                ("M=/rw;", f"M={d}/rw;"),
+                ("M=/rw;", f"M={d}/rw_obsd;"),
                 ("/etc/qubes-root-trim", f"{d}/root-trim"),
                 ("/home.tmpl", f"{d}/home.tmpl"),
                 ("/dev/r${D}c", f"{dev_dir}/rsd1c"),
@@ -694,7 +694,7 @@ def fuzz_rw_setup(rng, tmp_root, findings):
             SCRIPTS["rw_fbsd"].read_text(encoding="utf-8"),
             [
                 ("PATH=/bin:/sbin:/usr/bin:/usr/sbin", f"PATH={fakebin}:/usr/bin:/bin"),
-                ("[ -c /dev/$D ]", f"[ -f {dev_dir}/$D ]"),
+                ('[ -c "/dev/$D" ]', f'[ -f "{dev_dir}/$D" ]'),
                 ("/dev/$D", f"{dev_dir}/$D"),
             ],
             d / "qubes-rw-setup-fbsd",
@@ -703,7 +703,14 @@ def fuzz_rw_setup(rng, tmp_root, findings):
         rw_dir = d / "rw fbsd" if rng.random() < 0.3 else d / "rw_fbsd"
         h_dir = d / "home_fbsd"
         h_dir.mkdir()
-        env_fb = {"PATH": f"{fakebin}:/usr/bin:/bin", "D": "xbd1", "M": str(rw_dir), "H": str(h_dir)}
+        (d / ".qubes-test-hooks").write_text("", encoding="utf-8")
+        env_fb = {
+            "PATH": f"{fakebin}:/usr/bin:/bin",
+            "D": "xbd1",
+            "M": str(rw_dir),
+            "H": str(h_dir),
+            "QUBES_TEST_ROOT": str(d),
+        }
         r2 = run_sh(["sh", str(fbsd_sb)], env=env_fb)
         ops2 = ops_log.read_text(encoding="utf-8")
         if not is_zero and "newfs" in ops2:
@@ -793,6 +800,7 @@ def fuzz_update_run(rng, tmp_root, findings):
 
         scenario = rng.choice(["sig_reject_ours", "pkg_fail_ours", "missing_ours", "clean_ok"])
         write_exec(fakebin / "syspatch", "#!/bin/sh\n[ \"$1\" = -l ] && exit 0\nexit 2\n")
+        write_exec(fakebin / "qubesdb-read", "#!/bin/sh\nexit 2\n")
         write_exec(fakebin / "pkg_info", "#!/bin/sh\necho qubes-vm-agent-0.1.6.15\n")
         write_exec(fakebin / "pkg_delete", "#!/bin/sh\nexit 0\n")
         write_exec(fakebin / "sha256", "#!/bin/sh\nsha256sum 2>/dev/null || cksum\n")
@@ -847,6 +855,10 @@ def fuzz_update_run(rng, tmp_root, findings):
             [
                 ("P=/usr/local/libexec/qubes", f"P={pdir}"),
                 ("LOGDIR=/var/log/qubes/qubes-update", f"LOGDIR={logdir}"),
+                ("/usr/local/bin/qubesdb-read", f"{fakebin}/qubesdb-read"),
+                ("/var/run/qubes", f"{d}/run"),
+                ("/etc/qubes", f"{d}/etc"),
+                ("/var/backups/qubes-adopt", f"{d}/adopt"),
             ],
             d / "qubes-update-run",
         )

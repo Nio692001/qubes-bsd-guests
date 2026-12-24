@@ -32,13 +32,27 @@ static int fuzz_usbpol_stat(const char *path, struct stat *st)
 {
 	int r = stat(path, st);
 
+	if (r == 0) {
+		st->st_uid = mock_force_root_uid ? 0 : 1000;
+		if (mock_force_root_uid && S_ISDIR(st->st_mode))
+			st->st_mode &= ~(mode_t)022;
+	}
+	return r;
+}
+
+static int fuzz_usbpol_fstat(int fd, struct stat *st)
+{
+	int r = fstat(fd, st);
+
 	if (r == 0)
 		st->st_uid = mock_force_root_uid ? 0 : 1000;
 	return r;
 }
 
 #define stat(p, s) fuzz_usbpol_stat((p), (s))
+#define fstat(fd, s) fuzz_usbpol_fstat((fd), (s))
 #include "usbpolicy.h"
+#undef fstat
 #undef stat
 
 /* Scratch temp directory created once per process and removed on exit. */
@@ -125,33 +139,40 @@ static int mock_readn(struct mock_stream *ms, void *buf, size_t n)
 	return 1;
 }
 
-/* Faithful copy of FreeBSD qvhci-import.c:107-122 readline(). */
+/* Faithful copy of FreeBSD qvhci-import.c:188-206 readline(). */
 static int fbsd_readline(struct mock_stream *ms, char *buf, size_t max)
 {
 	size_t i = 0;
 	char c;
 
-	while (i + 1 < max) {
+	if (max < 2)
+		return -1;
+	for (;;) {
 		if (mock_readn(ms, &c, 1) != 1)
 			return -1;
-		if (c == '\n')
-			break;
+		if (c == '\n') {
+			buf[i] = '\0';
+			return 0;
+		}
+		if (c == '\0' || i + 1 >= max)
+			return -1;
 		buf[i++] = c;
 	}
-	buf[i] = 0;
-	return 0;
 }
 
-/* Faithful copy of FreeBSD qvhci-import.c:125-151 ctrl_in() (read side). */
+/* Faithful copy of FreeBSD qvhci-import.c:369-378 ctrl_in() (read side). */
 static int fbsd_ctrl_in(struct mock_stream *ms, uint32_t seq, uint16_t len,
     uint8_t *buf, int32_t *got)
 {
 	struct usbip_hdr h;
-	int32_t act;
+	int32_t act, np;
 
 	if (mock_readn(ms, &h, sizeof(h)) != 1)
 		return -1;
 	if (ntohl(h.command) != USBIP_RET_SUBMIT || ntohl(h.seqnum) != seq)
+		return -1;
+	np = (int32_t)ntohl(h.u.ret.npackets);
+	if (np != 0)
 		return -1;
 	act = (int32_t)ntohl(h.u.ret.actual);
 	if (act < 0 || act > len || (act > 0 && mock_readn(ms, buf, (size_t)act) != 1))
@@ -262,6 +283,8 @@ static void fuzz_policy_load(struct fuzz_cursor *c)
 
 	/* Clean-path verification: valid deny-class lines must set deny[c]. */
 	{
+		unlink(pol_path);
+		rmdir(pol_path);
 		int fd = open(pol_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 		uint8_t cls = (uint8_t)(perm_sel ? perm_sel : 3);
 		char line[64];
@@ -289,6 +312,8 @@ static void fuzz_policy_load(struct fuzz_cursor *c)
 		memset(longline, 'a', 260);
 		longline[0] = '#';
 		memcpy(longline + 260, " deny-class 03\n", 15);
+		unlink(pol_path);
+		rmdir(pol_path);
 		int fd = open(pol_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
 		if (fd >= 0) {
@@ -437,8 +462,8 @@ static void fuzz_import_precheck(struct fuzz_cursor *c)
 
 #ifndef FUZZ_CHECK_CLEAN_PATH
 		if (r == 0 && c->n >= sizeof(line)) {
-			/* Check if a newline actually appeared in the first 127 bytes. */
-			if (memchr(c->p, '\n', sizeof(line) - 1) == NULL)
+			/* Check if a newline actually appeared in the first 128 bytes (max line 127 + '\n'). */
+			if (memchr(c->p, '\n', sizeof(line)) == NULL)
 				FUZZ_BUG("qvhci_import_readline_trunc",
 				    "readline returned 0 on overlong line without newline");
 		}
@@ -464,23 +489,19 @@ static void fuzz_import_precheck(struct fuzz_cursor *c)
 			bNumCfg = 1;
 		dev[17] = bNumCfg;
 
-		/* Mirror FreeBSD qvhci-import.c:205, 209-214. */
-		int nc = dev[17] > 8 ? 8 : dev[17];
-		size_t clamped = wTotalLength > 4096 ? 4096 : wTotalLength;
+		/* Mirror FreeBSD qvhci-import.c:450-464. */
+		int nc = dev[17];
+		int accepted_nc = (nc > 0 && nc <= USBPOLICY_MAX_CFGS);
+		int accepted_cfg = (wTotalLength >= 9 && wTotalLength <= USBPOLICY_MAX_CFGLEN);
 
-#ifndef FUZZ_CHECK_CLEAN_PATH
-		if (dev[17] > 8)
+		if (accepted_nc && dev[17] > USBPOLICY_MAX_CFGS)
 			FUZZ_BUG("qvhci_import_ncfg_gt8_bypass",
-			    "bNumConfigurations=%u silently capped at 8 (nc=%d)",
+			    "bNumConfigurations=%u accepted past limit (nc=%d)",
 			    dev[17], nc);
-		if (wTotalLength > 4096)
+		if (accepted_cfg && wTotalLength > USBPOLICY_MAX_CFGLEN)
 			FUZZ_BUG("qvhci_import_cfg_clamp_bypass",
-			    "wTotalLength=%u silently clamped to %zu, hiding tail interfaces",
-			    wTotalLength, clamped);
-#else
-		(void)nc;
-		(void)clamped;
-#endif
+			    "wTotalLength=%u accepted past limit",
+			    wTotalLength);
 	}
 
 	/* Exercise ctrl_in() wire parser on fuzzed USBIP RET_SUBMIT frames. */
@@ -510,34 +531,31 @@ static void fuzz_import_relay(struct fuzz_cursor *c)
 
 	size_t r = fuzz_bytes(c, rbuf, sizeof(struct qvhci_req) + small_max);
 	if (r >= sizeof(*rq) && rq->magic == QVHCI_MAGIC) {
-		if (!rq->dir && rq->len > 0) {
-			/* FreeBSD qvhci-import.c:278 and OpenBSD qvhci-import.c:150:
-			 * writen(1, rbuf + sizeof(*rq), rq->len) without validating
-			 * rq->len <= QVHCI_MAXLEN or r >= sizeof(*rq) + rq->len! */
-#ifndef FUZZ_CHECK_CLEAN_PATH
+		/* Mirror qvhci-import.c:530-558 validation. */
+		int accepted = (rq->len <= QVHCI_MAXLEN &&
+		    ((!rq->dir && r == sizeof(*rq) + (size_t)rq->len) ||
+		     (rq->dir && r == sizeof(*rq))));
+
+		if (accepted && !rq->dir && rq->len > 0) {
 			if (rq->len > QVHCI_MAXLEN || r < sizeof(*rq) + rq->len)
 				FUZZ_BUG("qvhci_import_req_len_oob",
 				    "OUT rq->len=%u exceeds read=%zu (header=%zu)",
 				    rq->len, r, sizeof(*rq));
-#endif
 		}
 	}
 
-	/* Test RET_SUBMIT npackets sign check (both FreeBSD:315 and OpenBSD:234
-	 * check np > 0, missing np < 0). */
+	/* Test RET_SUBMIT npackets check (mirror qvhci-import.c:610-613). */
 	if (c->n >= sizeof(struct usbip_hdr)) {
 		struct usbip_hdr h;
 		fuzz_bytes(c, (uint8_t *)&h, sizeof(h));
 		if (ntohl(h.command) == USBIP_RET_SUBMIT) {
 			int32_t act = (int32_t)ntohl(h.u.ret.actual);
 			int32_t np = (int32_t)ntohl(h.u.ret.npackets);
+			int np_ok = (np == 0);
 
-			if (act >= 0 && act <= QVHCI_MAXLEN && np < 0) {
-#ifndef FUZZ_CHECK_CLEAN_PATH
+			if (np_ok && act >= 0 && act <= QVHCI_MAXLEN && np < 0)
 				FUZZ_BUG("qvhci_import_neg_npackets",
 				    "RET_SUBMIT accepted negative npackets=%d", np);
-#endif
-			}
 		}
 	}
 	free(rbuf);

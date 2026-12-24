@@ -158,11 +158,13 @@ static int
 physical(const char *name, int type)
 {
 	static const char *skip[] = {
-		"xn", "vtnet", "epair", "lagg", "tun", "ng", "netmap", "wlanmon",
+		"xn", "vtnet", "epair", "lagg", "tun", "netmap", "wlanmon",
 		"xnf", "xnb", "vio", "vmx", "vether", "vlan", "svlan",
 		"bridge", "veb", "trunk", "aggr", "tap", "pair", "carp",
 		"vxlan", "etherip", "egre", "nvgre", "tpmr", "mpw", "vport"
 	};
+	if (!strncmp(name, "ng", 2) && name[2] >= '0' && name[2] <= '9')
+		return 0;
 	if (type != IFM_ETHER && type != IFM_IEEE80211)
 		return 0;
 	for (size_t i = 0; i < sizeof(skip)/sizeof(skip[0]); i++)
@@ -215,8 +217,11 @@ allowed(const struct request *q, int type)
 		return q->op == AUTO;
 	if (q->op == DISCOVER)
 		return 1;
+	for (size_t i = 0; i < sizeof(q->ssid) && q->ssid[i]; i++)
+		if ((unsigned char)q->ssid[i] < 0x20 || (unsigned char)q->ssid[i] > 0x7e)
+			return 0;
 	return q->op == JOIN && q->ssid[0] && !q->ssid[32] && !q->pass[63] &&
-	    !strpbrk(q->ssid, "\r\n") && !strpbrk(q->pass, "\r\n") &&
+	    !strpbrk(q->pass, "\r\n") &&
 	    (!q->pass[0] || strlen(q->pass) >= 8);
 }
 
@@ -494,7 +499,7 @@ tray_answer_ready_buf(const uint8_t *raw, size_t raw_len, int exit_ok)
 		return;
 	}
 	if (n > 0 && buf[n - 1] == '\n') n--;
-	if (n < 8 || n > 63 || memchr(buf, 0, n) || memchr(buf, '\n', n)) {
+	if (n < 8 || n > 63 || memchr(buf, 0, n) || memchr(buf, '\n', n) || memchr(buf, '\r', n)) {
 		explicit_bzero(buf, sizeof(buf));
 		tray_finish("A protected network requires 8 to 63 characters");
 		return;
@@ -775,9 +780,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		for (int i = 0; i < r_in.count; i++) {
 			fuzz_bytes(&c, (uint8_t *)r_in.nets[i].ssid, sizeof(r_in.nets[i].ssid));
 			r_in.nets[i].locked = fuzz_u8(&c) & 1;
-#ifdef FUZZ_CHECK_CLEAN_PATH
 			r_in.nets[i].ssid[32] = '\0';
-#endif
 		}
 		mock_ipc_rx_ptr = (const uint8_t *)&r_in;
 		mock_ipc_rx_len = sizeof(r_in);

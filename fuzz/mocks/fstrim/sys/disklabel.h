@@ -6,10 +6,12 @@
 #include <stdint.h>
 
 #define MAXPARTITIONS 16
+#define FS_BSDFFS     7
 
 struct partition {
 	uint64_t p_size;
 	uint64_t p_offset;
+	uint8_t  p_fstype;
 };
 
 struct disklabel {

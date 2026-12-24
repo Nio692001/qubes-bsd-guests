@@ -147,8 +147,8 @@ mutant vmexec-nul fuzz_vmexec \
 # 2. fuzz_usbpolicy_import: break device descriptor type check in real usbpolicy.h
 mutant usbpol-devtype fuzz_usbpolicy_import \
 	freebsd-src-snapshot/pkg/qubes-vm-agent/src/usb/usbpolicy.h \
-	'if (dlen < 18 || dev[0] < 18 || dev[1] != 1) {' \
-	'if (dlen < 18 || dev[0] < 18 || dev[1] == 99) {' \
+	'if (dev == NULL || dlen < 18 || dev[0] < 18 || dev[1] != 1) {' \
+	'if (dev == NULL || dlen < 18 || dev[0] < 18 || dev[1] == 99) {' \
 	'FUZZ_BUG\[usbpol_bad_devdesc_accepted\]'
 
 # 3. fuzz_xnb_ring_obsd: allow undersized Ethernet frame (< 14 bytes) on TX

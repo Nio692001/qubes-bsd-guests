@@ -265,6 +265,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 #endif
 	mock_dl.d_partitions[0].p_offset = poff;
 	mock_dl.d_partitions[0].p_size = psize;
+	mock_dl.d_partitions[0].p_fstype = FS_BSDFFS;
+#ifndef FUZZ_CHECK_CLEAN_PATH
+	if (flags & 64)
+		mock_dl.d_partitions[0].p_fstype = 0;
+#endif
 
 	/* Configure mount table */
 	int is_rw_mounted = 0;
@@ -435,6 +440,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		FUZZ_BUG("fstrim_invalid_4th_arg_accepted",
 		    "invalid 4th arg '%s' silently ran trim (rc=%d unmaps=%zu)",
 		    argv_buf[3], rc, mock_unmap_total);
+
+	if (mock_dl.d_partitions[0].p_fstype != FS_BSDFFS && (rc == 0 || mock_unmap_total > 0))
+		FUZZ_BUG("fstrim_nonffs_trimmed",
+		    "non-FFS partition (p_fstype=%u) was trimmed (rc=%d unmaps=%zu)",
+		    mock_dl.d_partitions[0].p_fstype, rc, mock_unmap_total);
 
 	if (chosen_secsize > 0) {
 		for (size_t i = 0; i < mock_unmap_count; i++) {

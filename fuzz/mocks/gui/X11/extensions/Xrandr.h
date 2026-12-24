@@ -47,6 +47,10 @@ typedef struct _XRROutputInfo {
 typedef struct _XRRCrtcInfo {
 	int x, y;
 	unsigned int width, height;
+	RRMode mode;
+	Rotation rotation;
+	RROutput *outputs;
+	int noutput;
 } XRRCrtcInfo;
 
 XRRScreenResources *XRRGetScreenResources(Display *d, Window w);

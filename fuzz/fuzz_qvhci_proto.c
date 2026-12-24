@@ -166,7 +166,17 @@ again:
 	}
 }
 
-/* FreeBSD qvhci.c:129-169 */
+static uint32_t fbsd_newid(struct fbsd_softc *sc)
+{
+	uint32_t id;
+
+	do {
+		id = ++sc->sc_nextid;
+	} while (id == 0 || fbsd_find(sc, id) != NULL);
+	return id;
+}
+
+/* FreeBSD qvhci.c:129-189 */
 static void fbsd_start(struct fbsd_softc *sc, struct fbsd_xfer *x)
 {
 	struct fbsd_td *td = x->td_transfer_first;
@@ -192,7 +202,7 @@ static void fbsd_start(struct fbsd_softc *sc, struct fbsd_xfer *x)
 			return;
 		}
 	}
-	td->id = ++sc->sc_nextid;
+	td->id = fbsd_newid(sc);
 	td->sent = 0;
 	if (!x->in_queue) {
 		TAILQ_INSERT_TAIL(&sc->intr_q, x, wait_entry);
@@ -205,13 +215,13 @@ static void fbsd_start(struct fbsd_softc *sc, struct fbsd_xfer *x)
 #endif
 }
 
-/* FreeBSD qvhci.c:594-656 */
+/* FreeBSD qvhci.c:651-731 */
 static int fbsd_cdev_read(struct fbsd_softc *sc, struct mock_uio *uio)
 {
 	struct qvhci_req *rq = (struct qvhci_req *)sc->sc_rbuf;
 	struct fbsd_xfer *x;
 	struct fbsd_td *td;
-	uint32_t len, n, off;
+	uint32_t len, n, off, id;
 	int error = 0;
 
 	pthread_mutex_lock(&sc->rlock);
@@ -247,6 +257,11 @@ static int fbsd_cdev_read(struct fbsd_softc *sc, struct mock_uio *uio)
 		return EAGAIN;
 	}
 	rq->len = len;
+	if (uio->uio_resid < sizeof(*rq) + (rq->dir ? 0 : len)) {
+		pthread_mutex_unlock(&sc->bus_mtx);
+		pthread_mutex_unlock(&sc->rlock);
+		return EMSGSIZE;
+	}
 	off = (uint32_t)sizeof(*rq);
 	if (!rq->dir) {
 		for (; n < x->nframes; n++) {
@@ -254,25 +269,29 @@ static int fbsd_cdev_read(struct fbsd_softc *sc, struct mock_uio *uio)
 			off += x->frlengths[n];
 		}
 	}
+	id = td->id;
 	td->sent = 1;
 	pthread_mutex_unlock(&sc->bus_mtx);
-	if (uio->uio_resid < off)
-		error = EMSGSIZE;
-	else
-		error = mock_uiomove_out(sc->sc_rbuf, off, uio);
+	error = mock_uiomove_out(sc->sc_rbuf, off, uio);
+	if (error) {
+		pthread_mutex_lock(&sc->bus_mtx);
+		if ((x = fbsd_find(sc, id)) != NULL)
+			x->td_transfer_first->sent = 0;
+		pthread_mutex_unlock(&sc->bus_mtx);
+	}
 	pthread_mutex_unlock(&sc->rlock);
 
 #ifndef FUZZ_CHECK_CLEAN_PATH
-	/* Invariant: on EMSGSIZE or EFAULT, the transfer must not stay stuck
-	 * in intr_q with sent == 1 (unreadable forever until timeout). */
 	if (error == EMSGSIZE || error == EFAULT) {
 		pthread_mutex_lock(&sc->bus_mtx);
-		int stuck = (x->in_queue && td->sent == 1);
-		pthread_mutex_unlock(&sc->bus_mtx);
-		if (stuck)
+		if ((x = fbsd_find(sc, id)) != NULL && x->td_transfer_first->sent == 1) {
+			pthread_mutex_unlock(&sc->bus_mtx);
 			FUZZ_BUG("qvhci_fbsd_sent_not_restored",
 			    "FreeBSD qvhci_cdev_read left td->sent=1 after error=%d",
 			    error);
+		} else {
+			pthread_mutex_unlock(&sc->bus_mtx);
+		}
 	}
 #endif
 	return error;
@@ -354,20 +373,24 @@ static void fbsd_unplug(struct fbsd_softc *sc)
 	pthread_mutex_unlock(&sc->bus_mtx);
 }
 
-/* FreeBSD qvhci.c:727-746 (note: reads sc->p_connected before lock!) */
+/* FreeBSD qvhci.c:572-591 */
 static int fbsd_cdev_ioctl_attach(struct fbsd_softc *sc, int speed)
 {
+	int error = 0;
+
 	if (speed < QVHCI_SPEED_LOW || speed > QVHCI_SPEED_HIGH)
 		return EINVAL;
-	if (sc->p_connected)
-		return EBUSY;
 	pthread_mutex_lock(&sc->bus_mtx);
-	sc->p_connected = 1;
-	sc->p_enabled = 1;
-	sc->p_speed = (uint8_t)speed;
-	sc->c_connect = 1;
+	if (sc->p_connected) {
+		error = EBUSY;
+	} else {
+		sc->p_connected = 1;
+		sc->p_enabled = 1;
+		sc->p_speed = (uint8_t)speed;
+		sc->c_connect = 1;
+	}
 	pthread_mutex_unlock(&sc->bus_mtx);
-	return 0;
+	return error;
 }
 
 /* =========================================================================
@@ -395,6 +418,8 @@ struct obsd_xfer {
 
 struct obsd_softc {
 	pthread_mutex_t spl_mtx; /* models splusb()/splx() */
+	pthread_mutex_t rlock;
+	pthread_mutex_t wlock;
 	uint8_t  p_connected, p_enabled, p_speed, c_connect;
 	int      sc_open;
 	uint32_t sc_nextid;
@@ -403,40 +428,53 @@ struct obsd_softc {
 	uint8_t  sc_wbuf[OBSD_BUF_MAX];
 };
 
-/* OpenBSD qvhci.c:468-481 */
-static void obsd_complete(struct obsd_softc *sc, struct obsd_xfer *qx, int st)
+/* OpenBSD qvhci.c:491-513 */
+static void obsd_complete_locked(struct obsd_softc *sc, struct obsd_xfer *qx, int st)
 {
-	pthread_mutex_lock(&sc->spl_mtx);
-	if (!qx->in_pend) {
-		pthread_mutex_unlock(&sc->spl_mtx);
+	if (qx->id == 0)
+		return;
+	if (!qx->in_pend)
 		FUZZ_BUG("qvhci_obsd_double_complete",
 		    "OpenBSD qvhci_complete removed xfer not in sc_pend (concurrent race)");
-	}
 	TAILQ_REMOVE(&sc->sc_pend, qx, q);
 	qx->in_pend = 0;
 	qx->id = 0;
 	qx->status = st;
 	qx->done_count++;
+}
+
+static void obsd_complete(struct obsd_softc *sc, struct obsd_xfer *qx, int st)
+{
+	pthread_mutex_lock(&sc->spl_mtx);
+	obsd_complete_locked(sc, qx, st);
 	pthread_mutex_unlock(&sc->spl_mtx);
 }
 
-/* OpenBSD qvhci.c:495-526 */
+/* OpenBSD qvhci.c:518-584 */
 static int obsd_dev_start(struct obsd_softc *sc, struct obsd_xfer *qx)
 {
-	if (!sc->p_connected || !sc->sc_open)
+	struct obsd_xfer *o;
+
+	pthread_mutex_lock(&sc->spl_mtx);
+	if (!sc->p_connected || !sc->sc_open) {
+		pthread_mutex_unlock(&sc->spl_mtx);
 		return USB_ERR_IOERROR;
+	}
 	if ((qx->rqflags & URQ_REQUEST) &&
 	    qx->request[0] == UT_WRITE_DEVICE &&
 	    qx->request[1] == UR_SET_ADDRESS) {
 		qx->actlen = 0;
 		qx->status = USB_ERR_NORMAL_COMPLETION;
 		qx->done_count++;
+		pthread_mutex_unlock(&sc->spl_mtx);
 		return USB_ERR_NORMAL_COMPLETION;
 	}
-	pthread_mutex_lock(&sc->spl_mtx);
-	qx->id = ++sc->sc_nextid;
-	if (qx->id == 0)
+	do {
 		qx->id = ++sc->sc_nextid;
+		TAILQ_FOREACH(o, &sc->sc_pend, q)
+			if (o->id == qx->id)
+				break;
+	} while (qx->id == 0 || o != NULL);
 	qx->sent = 0;
 	TAILQ_INSERT_TAIL(&sc->sc_pend, qx, q);
 	qx->in_pend = 1;
@@ -444,47 +482,46 @@ static int obsd_dev_start(struct obsd_softc *sc, struct obsd_xfer *qx)
 	return 0;
 }
 
-/* OpenBSD qvhci.c:529-535 */
+/* OpenBSD qvhci.c:612-618 */
 static void obsd_timeout(struct obsd_softc *sc, struct obsd_xfer *qx)
 {
-	if (qx->id != 0)
-		obsd_complete(sc, qx, USB_ERR_TIMEOUT);
+	obsd_complete(sc, qx, USB_ERR_TIMEOUT);
 }
 
-/* OpenBSD qvhci.c:564-576 */
+/* OpenBSD qvhci.c:648-663 */
 static void obsd_unplug(struct obsd_softc *sc)
 {
 	struct obsd_xfer *qx;
 
-	if (!sc->p_connected)
+	pthread_mutex_lock(&sc->spl_mtx);
+	if (!sc->p_connected) {
+		pthread_mutex_unlock(&sc->spl_mtx);
 		return;
+	}
 	sc->p_connected = 0;
 	sc->p_enabled = 0;
 	sc->c_connect = 1;
-	for (;;) {
-		pthread_mutex_lock(&sc->spl_mtx);
-		qx = TAILQ_FIRST(&sc->sc_pend);
-		pthread_mutex_unlock(&sc->spl_mtx);
-		if (!qx)
-			break;
-		obsd_complete(sc, qx, USB_ERR_IOERROR);
-	}
+	while ((qx = TAILQ_FIRST(&sc->sc_pend)) != NULL)
+		obsd_complete_locked(sc, qx, USB_ERR_IOERROR);
+	pthread_mutex_unlock(&sc->spl_mtx);
 }
 
-/* OpenBSD qvhci.c:603-657 */
+/* OpenBSD qvhci.c:699-788 */
 static int obsd_read(struct obsd_softc *sc, struct mock_uio *uio)
 {
 	struct qvhci_req *rq = (struct qvhci_req *)sc->sc_rbuf;
 	struct obsd_xfer *qx;
-	uint32_t off;
+	uint32_t off, id;
 	int error;
 
+	pthread_mutex_lock(&sc->rlock);
 	pthread_mutex_lock(&sc->spl_mtx);
 	TAILQ_FOREACH(qx, &sc->sc_pend, q)
 		if (!qx->sent)
 			break;
 	if (!qx) {
 		pthread_mutex_unlock(&sc->spl_mtx);
+		pthread_mutex_unlock(&sc->rlock);
 		return EWOULDBLOCK;
 	}
 	memset(rq, 0, sizeof(*rq));
@@ -502,25 +539,42 @@ static int obsd_read(struct obsd_softc *sc, struct mock_uio *uio)
 	}
 	off = (uint32_t)sizeof(*rq);
 	if (rq->len > OBSD_BUF_MAX) {
+		obsd_complete_locked(sc, qx, USB_ERR_INVAL);
 		pthread_mutex_unlock(&sc->spl_mtx);
-		obsd_complete(sc, qx, USB_ERR_INVAL);
+		pthread_mutex_unlock(&sc->rlock);
 		return EAGAIN;
 	}
-	if (!rq->dir && rq->len) {
-		memcpy(sc->sc_rbuf + off, qx->dmabuf, rq->len);
+	if (!rq->dir)
 		off += rq->len;
+	if (uio->uio_resid < off) {
+		pthread_mutex_unlock(&sc->spl_mtx);
+		pthread_mutex_unlock(&sc->rlock);
+		return EMSGSIZE;
 	}
+	if (!rq->dir && rq->len)
+		memcpy(sc->sc_rbuf + sizeof(*rq), qx->dmabuf, rq->len);
+	id = qx->id;
 	qx->sent = 1;
 	pthread_mutex_unlock(&sc->spl_mtx);
-	if (uio->uio_resid < off)
-		error = EMSGSIZE;
-	else
-		error = mock_uiomove_out(sc->sc_rbuf, off, uio);
+	error = mock_uiomove_out(sc->sc_rbuf, off, uio);
+	if (error) {
+		pthread_mutex_lock(&sc->spl_mtx);
+		TAILQ_FOREACH(qx, &sc->sc_pend, q)
+			if (qx->id == id) {
+				qx->sent = 0;
+				break;
+			}
+		pthread_mutex_unlock(&sc->spl_mtx);
+	}
+	pthread_mutex_unlock(&sc->rlock);
 
 #ifndef FUZZ_CHECK_CLEAN_PATH
 	if (error == EMSGSIZE || error == EFAULT) {
 		pthread_mutex_lock(&sc->spl_mtx);
-		int stuck = (qx->in_pend && qx->sent == 1);
+		TAILQ_FOREACH(qx, &sc->sc_pend, q)
+			if (qx->id == id && qx->sent == 1)
+				break;
+		int stuck = (qx != NULL);
 		pthread_mutex_unlock(&sc->spl_mtx);
 		if (stuck)
 			FUZZ_BUG("qvhci_obsd_sent_not_restored",
@@ -531,8 +585,7 @@ static int obsd_read(struct obsd_softc *sc, struct mock_uio *uio)
 	return error;
 }
 
-/* OpenBSD qvhci.c:672-707 (faithful: unlocks spl_mtx BEFORE qvhci_complete,
- * and uses sc_wbuf without a write mutex!) */
+/* OpenBSD qvhci.c:803-848 */
 static int obsd_write(struct obsd_softc *sc, struct mock_uio *uio, int yield_win)
 {
 	struct qvhci_rsp rs;
@@ -546,28 +599,30 @@ static int obsd_write(struct obsd_softc *sc, struct mock_uio *uio, int yield_win
 	if (rs.magic != QVHCI_MAGIC || rs.actual > OBSD_BUF_MAX ||
 	    rs.actual != uio->uio_resid)
 		return EINVAL;
-	if (rs.actual && (error = mock_uiomove_in(sc->sc_wbuf, rs.actual, uio)) != 0)
+	pthread_mutex_lock(&sc->wlock);
+	if (rs.actual && (error = mock_uiomove_in(sc->sc_wbuf, rs.actual, uio)) != 0) {
+		pthread_mutex_unlock(&sc->wlock);
 		return error;
+	}
+	if (yield_win)
+		sched_yield();
 	pthread_mutex_lock(&sc->spl_mtx);
 	TAILQ_FOREACH(qx, &sc->sc_pend, q)
 		if (qx->id == rs.id && qx->sent)
 			break;
-	if (!qx) {
-		pthread_mutex_unlock(&sc->spl_mtx);
-		return 0;
-	}
-	if ((qx->rqflags & URQ_REQUEST) ? (qx->request[0] & UT_READ) :
-	    UE_GET_DIR(qx->ep_addr) == UE_DIR_IN) {
-		qx->actlen = MIN_U(rs.actual, qx->length);
-		if (qx->actlen)
-			memcpy(qx->dmabuf, sc->sc_wbuf, qx->actlen);
-	} else {
-		qx->actlen = qx->length;
+	if (qx != NULL) {
+		if ((qx->rqflags & URQ_REQUEST) ? (qx->request[0] & UT_READ) :
+		    UE_GET_DIR(qx->ep_addr) == UE_DIR_IN) {
+			qx->actlen = MIN_U(rs.actual, qx->length);
+			if (qx->actlen)
+				memcpy(qx->dmabuf, sc->sc_wbuf, qx->actlen);
+		} else {
+			qx->actlen = qx->length;
+		}
+		obsd_complete_locked(sc, qx, fbsd_status(rs.status));
 	}
 	pthread_mutex_unlock(&sc->spl_mtx);
-	if (yield_win)
-		sched_yield();
-	obsd_complete(sc, qx, fbsd_status(rs.status));
+	pthread_mutex_unlock(&sc->wlock);
 	return 0;
 }
 
@@ -707,6 +762,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	struct obsd_softc osc;
 	memset(&osc, 0, sizeof(osc));
 	pthread_mutex_init(&osc.spl_mtx, NULL);
+	pthread_mutex_init(&osc.rlock, NULL);
+	pthread_mutex_init(&osc.wlock, NULL);
 	TAILQ_INIT(&osc.sc_pend);
 	osc.sc_open = 1;
 	osc.p_connected = 1;
@@ -782,6 +839,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		for (uint32_t f = 0; f < fxfers[i].nframes; f++)
 			free(fxfers[i].frbufs[f]);
 	}
+	pthread_mutex_destroy(&osc.wlock);
+	pthread_mutex_destroy(&osc.rlock);
 	pthread_mutex_destroy(&osc.spl_mtx);
 	pthread_mutex_destroy(&fsc.bus_mtx);
 	pthread_mutex_destroy(&fsc.rlock);

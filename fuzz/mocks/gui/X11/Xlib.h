@@ -67,6 +67,7 @@ typedef struct _XDisplay Display;
 typedef struct _XGC *GC;
 
 typedef struct {
+	Window root;
 	int width;
 	int height;
 	int x;
@@ -97,7 +98,7 @@ typedef struct { int type; Window window; unsigned int state; KeyCode keycode; K
 typedef struct { int type; Window parent; Window window; } XCreateWindowEvent;
 typedef struct { int type; Window event; Window window; } XDestroyWindowEvent;
 typedef struct { int type; Window event; Window window; } XMapEvent;
-typedef struct { int type; Window window; Atom atom; Time time; int state; } XPropertyEvent;
+typedef struct { int type; Window window; Atom atom; Time time; int state; Bool send_event; unsigned long serial; } XPropertyEvent;
 typedef struct { int type; Window window; Atom selection; } XSelectionClearEvent;
 typedef struct { int type; Window requestor; Atom selection; Atom target; Atom property; Time time; } XSelectionEvent;
 typedef struct {
@@ -134,7 +135,10 @@ unsigned long WhitePixel(Display *d, int s);
 Colormap DefaultColormap(Display *d, int s);
 int DisplayWidth(Display *d, int s);
 int DisplayHeight(Display *d, int s);
+int DisplayWidthMM(Display *d, int s);
+int DisplayHeightMM(Display *d, int s);
 int ConnectionNumber(Display *d);
+unsigned long NextRequest(Display *d);
 
 XErrorHandler XSetErrorHandler(XErrorHandler h);
 Atom XInternAtom(Display *d, const char *name, Bool only_if_exists);
@@ -177,6 +181,7 @@ int XUngrabServer(Display *d);
 int XPending(Display *d);
 int XNextEvent(Display *d, XEvent *e);
 int XWindowEvent(Display *d, Window w, long mask, XEvent *e);
+Bool XCheckWindowEvent(Display *d, Window w, long mask, XEvent *e);
 Status XSendEvent(Display *d, Window w, Bool propagate, long mask, XEvent *e);
 Window XGetSelectionOwner(Display *d, Atom sel);
 int XSetSelectionOwner(Display *d, Atom sel, Window owner, Time t);

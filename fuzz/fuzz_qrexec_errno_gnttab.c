@@ -42,10 +42,15 @@
 /* Faithfully extracted from openbsd/user-qrexec/0001-...patch */
 static int errno_to_linux(int code)
 {
+	if (code < 0)
+		return 5;
+	if (code == OBSD_EAGAIN)
+		return 11;
+	if (code == OBSD_EDEADLK)
+		return 35;
 	if (code <= 34 || code == QREXEC_LEGAL_EOF)
 		return code;
 	switch (code) {
-	case OBSD_EAGAIN:       return 11;
 	case OBSD_ENAMETOOLONG: return 36;
 	case OBSD_ENOSYS:       return 38;
 	case OBSD_ENOTEMPTY:    return 39;
@@ -62,10 +67,15 @@ static int errno_to_linux(int code)
 /* Faithfully extracted from openbsd/user-qrexec/0002-...patch */
 static int errno_from_linux(int code)
 {
+	if (code < 0)
+		return OBSD_EIO;
+	if (code == 11)
+		return OBSD_EAGAIN;
+	if (code == 35)
+		return OBSD_EDEADLK;
 	if (code <= 34)
 		return code;
 	switch (code) {
-	case 11:  return OBSD_EAGAIN;
 	case 36:  return OBSD_ENAMETOOLONG;
 	case 38:  return OBSD_ENOSYS;
 	case 39:  return OBSD_ENOTEMPTY;
@@ -154,6 +164,10 @@ static void *osdep_gnttab_grant_map(struct mock_xengnt_handle *xgt,
 	uint32_t i;
 
 	(void)xgt;
+	if (count == 0 || !domids || domids[0] >= XEN_DOMID_FIRST_RESERVED) {
+		errno = EINVAL;
+		return NULL;
+	}
 	if (!(flags & XENGNTTAB_GRANT_MAP_SINGLE_DOMAIN))
 		for (i = 1; i < count; i++)
 			if (domids[i] != domids[0]) {
@@ -166,7 +180,7 @@ static void *osdep_gnttab_grant_map(struct mock_xengnt_handle *xgt,
 	gm.gm_count = count;
 	gm.gm_domid = (uint16_t)domids[0];
 	gm.gm_flags = (prot & PROT_WRITE) ? 0 : XENGNT_F_RO;
-	gm.gm_notify_off = notify_offset < GNT_PAGE * count ?
+	gm.gm_notify_off = notify_offset < (uint64_t)count * GNT_PAGE ?
 	    notify_offset : XENGNT_NONOTIFY;
 	gm.gm_notify_port = notify_port == (evtchn_port_t)-1 ?
 	    XENGNT_NONOTIFY : notify_port;
@@ -179,7 +193,7 @@ static int osdep_gnttab_unmap(struct mock_xengnt_handle *xgt,
     void *start_address, uint32_t count)
 {
 	(void)xgt;
-	return mock_munmap(start_address, count * GNT_PAGE);
+	return mock_munmap(start_address, (size_t)count * GNT_PAGE);
 }
 
 static void *osdep_gntshr_share_pages(struct mock_xengnt_handle *xgs,
@@ -189,7 +203,7 @@ static void *osdep_gntshr_share_pages(struct mock_xengnt_handle *xgs,
 	struct xengnt_alloc ga;
 
 	(void)xgs;
-	if (count <= 0) {
+	if (count <= 0 || domid >= XEN_DOMID_FIRST_RESERVED) {
 		errno = EINVAL;
 		return NULL;
 	}
@@ -198,7 +212,7 @@ static void *osdep_gntshr_share_pages(struct mock_xengnt_handle *xgs,
 	ga.ga_count = (uint32_t)count;
 	ga.ga_domid = (uint16_t)domid;
 	ga.ga_flags = writable ? 0 : XENGNT_F_RO;
-	ga.ga_notify_off = notify_offset < GNT_PAGE * (uint32_t)count ?
+	ga.ga_notify_off = notify_offset < (uint64_t)(uint32_t)count * GNT_PAGE ?
 	    notify_offset : XENGNT_NONOTIFY;
 	ga.ga_notify_port = notify_port == (evtchn_port_t)-1 ?
 	    XENGNT_NONOTIFY : notify_port;
@@ -211,7 +225,7 @@ static int osdep_gntshr_unshare(struct mock_xengnt_handle *xgs,
     void *start_address, uint32_t count)
 {
 	(void)xgs;
-	return mock_munmap(start_address, count * GNT_PAGE);
+	return mock_munmap(start_address, (size_t)count * GNT_PAGE);
 }
 
 /* =========================================================================
@@ -257,24 +271,26 @@ static void extracted_libxenvchan_close(struct mock_vchan_ctrl *ctrl)
 {
 	if (!ctrl)
 		return;
-	if (ctrl->read.buffer && ctrl->read.order >= VCHAN_PAGE_SHIFT) {
+	if (ctrl->read.buffer && ctrl->read.order >= VCHAN_PAGE_SHIFT &&
+	    ctrl->read.order <= 20) {
 		if (ctrl->is_server) {
 			if (ctrl->gntshr)
 				mock_xengntshr_unshare(ctrl->gntshr, ctrl->read.buffer,
-				    (uint32_t)(1 << (ctrl->read.order - VCHAN_PAGE_SHIFT)));
+				    (uint32_t)(1UL << (ctrl->read.order - VCHAN_PAGE_SHIFT)));
 		} else if (ctrl->gnttab) {
 			mock_xengnttab_unmap(ctrl->gnttab, ctrl->read.buffer,
-			    (uint32_t)(1 << (ctrl->read.order - VCHAN_PAGE_SHIFT)));
+			    (uint32_t)(1UL << (ctrl->read.order - VCHAN_PAGE_SHIFT)));
 		}
 	}
-	if (ctrl->write.buffer && ctrl->write.order >= VCHAN_PAGE_SHIFT) {
+	if (ctrl->write.buffer && ctrl->write.order >= VCHAN_PAGE_SHIFT &&
+	    ctrl->write.order <= 20) {
 		if (ctrl->is_server) {
 			if (ctrl->gntshr)
 				mock_xengntshr_unshare(ctrl->gntshr, ctrl->write.buffer,
-				    (uint32_t)(1 << (ctrl->write.order - VCHAN_PAGE_SHIFT)));
+				    (uint32_t)(1UL << (ctrl->write.order - VCHAN_PAGE_SHIFT)));
 		} else if (ctrl->gnttab) {
 			mock_xengnttab_unmap(ctrl->gnttab, ctrl->write.buffer,
-			    (uint32_t)(1 << (ctrl->write.order - VCHAN_PAGE_SHIFT)));
+			    (uint32_t)(1UL << (ctrl->write.order - VCHAN_PAGE_SHIFT)));
 		}
 	}
 }
@@ -389,7 +405,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 #endif
 				}
 				uint64_t full_bytes = (uint64_t)count * (uint64_t)GNT_PAGE;
-				int expect_notify = (uint64_t)notify_off < full_bytes;
+				int expect_notify = (notify_off != XENGNT_NONOTIFY) &&
+				    ((uint64_t)notify_off < full_bytes);
 				int got_notify = mock_last_map.gm_notify_off != XENGNT_NONOTIFY;
 				if (expect_notify != got_notify) {
 #ifndef FUZZ_CHECK_CLEAN_PATH

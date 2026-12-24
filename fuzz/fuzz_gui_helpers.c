@@ -59,6 +59,7 @@ static int mock_xgetwinattr_ok = 1;
 static int mock_prop_events_left;
 static Atom mock_prop_event_atom;
 static Time mock_prop_event_time;
+static unsigned long mock_next_req = 1;
 static int mock_xwinevent_calls;
 
 /* Mock state for Xrandr */
@@ -104,6 +105,11 @@ Window DefaultRootWindow(Display *d) { (void)d; return 1UL; }
 Colormap DefaultColormap(Display *d, int s) { (void)d; (void)s; return 1UL; }
 int DisplayWidth(Display *d, int s) { (void)d; (void)s; return 1920; }
 int DisplayHeight(Display *d, int s) { (void)d; (void)s; return 1080; }
+int DisplayWidthMM(Display *d, int s) { (void)d; (void)s; return 508; }
+int DisplayHeightMM(Display *d, int s) { (void)d; (void)s; return 286; }
+int ConnectionNumber(Display *d) { (void)d; return -1; }
+unsigned long NextRequest(Display *d) { (void)d; return mock_next_req; }
+XErrorHandler XSetErrorHandler(XErrorHandler h) { return h; }
 int XFlush(Display *d) { (void)d; return 0; }
 int XSync(Display *d, Bool discard) { (void)d; (void)discard; return 0; }
 int XGrabServer(Display *d) { (void)d; mock_grab_depth++; return 0; }
@@ -151,6 +157,20 @@ Status XGetWindowAttributes(Display *d, Window w, XWindowAttributes *attr)
 		return 0;
 	*attr = mock_win_attr;
 	return 1;
+}
+
+Bool XTranslateCoordinates(Display *d, Window src, Window dst, int sx, int sy,
+    int *dx, int *dy, Window *child)
+{
+	(void)d; (void)src; (void)dst;
+	int64_t rx = (int64_t)mock_win_attr.x + (int64_t)sx;
+	int64_t ry = (int64_t)mock_win_attr.y + (int64_t)sy;
+	if (rx < INT_MIN || rx > INT_MAX || ry < INT_MIN || ry > INT_MAX)
+		return False;
+	*dx = (int)rx;
+	*dy = (int)ry;
+	if (child) *child = None;
+	return True;
 }
 
 int XChangeProperty(Display *d, Window w, Atom prop, Atom type, int format,
@@ -273,11 +293,23 @@ int XWindowEvent(Display *d, Window w, long mask, XEvent *e)
 		mock_prop_events_left--;
 		e->xproperty.atom = mock_prop_event_atom;
 		e->xproperty.time = mock_prop_event_time;
+		e->xproperty.state = PropertyNewValue;
+		e->xproperty.send_event = False;
+		e->xproperty.serial = mock_next_req;
 	} else {
 		e->xproperty.atom = 999UL; /* non-matching noise */
 		e->xproperty.time = 1;
+		e->xproperty.state = PropertyNewValue;
+		e->xproperty.send_event = False;
+		e->xproperty.serial = mock_next_req;
 	}
 	return 0;
+}
+
+Bool XCheckWindowEvent(Display *d, Window w, long mask, XEvent *e)
+{
+	(void)XWindowEvent(d, w, mask, e);
+	return True;
 }
 
 int XSetSelectionOwner(Display *d, Atom sel, Window owner, Time t)
@@ -328,6 +360,14 @@ XRROutputInfo *XRRGetOutputInfo(Display *d, XRRScreenResources *res, RROutput ou
 }
 
 void XRRFreeOutputInfo(XRROutputInfo *oi) { free(oi); }
+
+XRRCrtcInfo *XRRGetCrtcInfo(Display *d, XRRScreenResources *res, RRCrtc crtc)
+{
+	(void)d; (void)res; (void)crtc;
+	return calloc(1, sizeof(XRRCrtcInfo));
+}
+
+void XRRFreeCrtcInfo(XRRCrtcInfo *ci) { free(ci); }
 
 RRMode XRRCreateMode(Display *d, Window w, XRRModeInfo *mi)
 {
@@ -444,8 +484,8 @@ extracted_read_png(FILE *f, unsigned *w, unsigned *h)
 {
 	png_structp p;
 	png_infop i;
-	uint8_t *buf = NULL;
-	png_bytep *rows = NULL;
+	uint8_t *volatile buf = NULL;
+	png_bytep *volatile rows = NULL;
 	unsigned y;
 
 	if ((p = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL)) == NULL)
@@ -553,13 +593,7 @@ extracted_read_xpm(const char *path, unsigned *w, unsigned *h)
 		return NULL;
 	*w = img.width;
 	*h = img.height;
-	if (*w == 0 || *h == 0 || *w > 8192 || *h > 8192 || img.ncolors == 0) {
-		XpmFreeXpmImage(&img);
-		return NULL;
-	}
-	if (img.ncolors > 65536U) {
-		/* Record unbounded ncolors acceptance before calloc OOMs the host. */
-		mock_xpm_huge_ncolors = 1;
+	if (*w == 0 || *h == 0 || *w > 8192 || *h > 8192 || img.ncolors == 0 || img.ncolors > 65536U) {
 		XpmFreeXpmImage(&img);
 		return NULL;
 	}
@@ -670,6 +704,23 @@ extracted_set_mm(Display *d, RROutput o, const char *prop, int v)
 }
 
 static int
+extracted_parse_monitor(const char *line, struct mon *m)
+{
+	int *fields[] = { &m->w, &m->h, &m->x, &m->y, &m->wmm, &m->hmm };
+	for (int i = 0; i < 6; i++) {
+		char *end;
+		long v = strtol(line, &end, 10);
+		if (line == end) return i >= 4;
+		if (v < 0 || v > INT_MAX || (i < 2 && (!v || v > 16384)) ||
+		    ((i == 2 || i == 3) && v > 32768))
+			return 0;
+		*fields[i] = (int)v;
+		line = end;
+	}
+	return 1;
+}
+
+static int
 extracted_monlayout_run(const char *stdin_text)
 {
 	struct mon m[MAXMON];
@@ -701,23 +752,22 @@ extracted_monlayout_run(const char *stdin_text)
 	}
 	const char *p = stdin_text;
 	while (n < MAXMON && p && *p) {
+		const char *start = p;
 		const char *nl = strchr(p, '\n');
 		size_t ln = nl ? (size_t)(nl - p) : strlen(p);
-		char line[256];
-		if (ln >= sizeof(line))
-			ln = sizeof(line) - 1;
-		memcpy(line, p, ln);
-		line[ln] = '\0';
+		char line[257];
 		p = nl ? nl + 1 : NULL;
+		if (ln >= sizeof(line))
+			continue;
+		memcpy(line, start, ln);
+		line[ln] = '\0';
 
 		struct mon t = { 0, 0, 0, 0, 0, 0 };
-		if (sscanf(line, "%d %d %d %d %d %d", &t.w, &t.h, &t.x, &t.y, &t.wmm, &t.hmm) < 4)
-			continue;
-		if (t.w < 1 || t.h < 1 || t.w > 16384 || t.h > 16384 || t.x < 0 || t.y < 0)
+		if (!extracted_parse_monitor(line, &t))
 			continue;
 		m[n++] = t;
 	}
-	if (n == 0) {
+	if (n == 0 || nouts == 0) {
 		XRRFreeScreenResources(res);
 		XCloseDisplay(d);
 		return 1;
@@ -728,41 +778,76 @@ extracted_monlayout_run(const char *stdin_text)
 		if (m[i].x + m[i].w > sw) sw = m[i].x + m[i].w;
 		if (m[i].y + m[i].h > sh) sh = m[i].y + m[i].h;
 	}
+	RRMode modes[MAXMON];
+	RRCrtc targets[MAXMON];
+	XRRCrtcInfo **old = NULL;
+	int screen = DefaultScreen(d), ok = 0;
+	int ow = DisplayWidth(d, screen), oh = DisplayHeight(d, screen);
+	int omw = DisplayWidthMM(d, screen), omh = DisplayHeightMM(d, screen);
 	XGrabServer(d);
-	for (k = 0; k < res->ncrtc; k++)
-		XRRSetCrtcConfig(d, res, res->crtcs[k], CurrentTime, 0, 0, None, RR_Rotate_0, NULL, 0);
-	XRRSetScreenSize(d, root, sw, sh, (int)(sw * 25.4 / 96), (int)(sh * 25.4 / 96));
 	for (i = 0; i < n; i++) {
-		RRMode mode = extracted_find_or_make_mode(d, root, &res, m[i].w, m[i].h);
-		XRROutputInfo *oi;
-		XRRAddOutputMode(d, outs[i], mode);
-		oi = XRRGetOutputInfo(d, res, outs[i]);
-		if (oi == NULL || oi->ncrtc == 0) {
-			if (oi) XRRFreeOutputInfo(oi);
-			XUngrabServer(d);
-			XRRFreeScreenResources(res);
-			XCloseDisplay(d);
-			return 1;
-		}
-		if (XRRSetCrtcConfig(d, res, oi->crtcs[i < oi->ncrtc ? i : 0], CurrentTime, m[i].x, m[i].y,
-		    mode, RR_Rotate_0, &outs[i], 1) != RRSetConfigSuccess) {
-			XRRFreeOutputInfo(oi);
-			XUngrabServer(d);
-			XRRFreeScreenResources(res);
-			XCloseDisplay(d);
-			return 1;
-		}
+		modes[i] = extracted_find_or_make_mode(d, root, &res, m[i].w, m[i].h);
+		if (modes[i] == None || !res) goto done;
+		XRRAddOutputMode(d, outs[i], modes[i]);
+	}
+	XRRFreeScreenResources(res);
+	res = XRRGetScreenResources(d, root);
+	if (!res || res->ncrtc < n) goto done;
+	for (i = 0; i < n; i++) {
+		XRROutputInfo *oi = XRRGetOutputInfo(d, res, outs[i]);
+		if (!oi) goto done;
+		targets[i] = oi->ncrtc ? oi->crtcs[i < oi->ncrtc ? i : 0] : None;
+		XRRFreeOutputInfo(oi);
+		if (!targets[i]) goto done;
+		for (k = 0; k < i; k++)
+			if (targets[i] == targets[k]) goto done;
+	}
+	old = calloc((size_t)res->ncrtc, sizeof(*old));
+	if (!old) goto done;
+	for (k = 0; k < res->ncrtc; k++) {
+		old[k] = XRRGetCrtcInfo(d, res, res->crtcs[k]);
+		if (!old[k]) goto done;
+	}
+	for (k = 0; k < res->ncrtc; k++)
+		if (old[k]->mode && XRRSetCrtcConfig(d, res, res->crtcs[k], CurrentTime,
+		    0, 0, None, RR_Rotate_0, NULL, 0) != RRSetConfigSuccess) goto rollback;
+	XRRSetScreenSize(d, root, sw, sh, (int)(sw * 25.4 / 96), (int)(sh * 25.4 / 96));
+	XSync(d, False);
+	for (i = 0; i < n; i++) {
+		if (XRRSetCrtcConfig(d, res, targets[i], CurrentTime, m[i].x, m[i].y,
+		    modes[i], RR_Rotate_0, &outs[i], 1) != RRSetConfigSuccess)
+			goto rollback;
+	}
+	for (i = 0; i < n; i++) {
 		if (m[i].wmm > 0 && m[i].hmm > 0) {
 			extracted_set_mm(d, outs[i], "WIDTH_MM", m[i].wmm);
 			extracted_set_mm(d, outs[i], "HEIGHT_MM", m[i].hmm);
 		}
-		XRRFreeOutputInfo(oi);
 	}
+	XSync(d, False);
+	ok = 1;
+	goto done;
+rollback:
+	for (k = 0; k < res->ncrtc; k++)
+		XRRSetCrtcConfig(d, res, res->crtcs[k], CurrentTime, 0, 0, None, RR_Rotate_0, NULL, 0);
+	XRRSetScreenSize(d, root, ow, oh, omw > 0 ? omw : 1, omh > 0 ? omh : 1);
+	for (k = 0; k < res->ncrtc; k++) {
+		XRRCrtcInfo *ci = old[k];
+		if (ci && ci->mode)
+			XRRSetCrtcConfig(d, res, res->crtcs[k], CurrentTime,
+			    ci->x, ci->y, ci->mode, ci->rotation, ci->outputs, ci->noutput);
+	}
+done:
+	if (old && res) {
+		for (k = 0; k < res->ncrtc; k++)
+			if (old[k]) XRRFreeCrtcInfo(old[k]);
+	}
+	free(old);
 	XUngrabServer(d);
 	XSync(d, False);
-	XRRFreeScreenResources(res);
+	if (res) XRRFreeScreenResources(res);
 	XCloseDisplay(d);
-	return 0;
+	return ok ? 0 : 1;
 }
 
 /* =========================================================================
@@ -806,7 +891,7 @@ extracted_net_wm_icon(Display *d, Window w)
 	uint32_t *argb;
 	int steps = 0;
 
-	if (XGetWindowProperty(d, w, 101UL, 0, 64L * 1024 * 1024, False, XA_CARDINAL,
+	if (XGetWindowProperty(d, w, 101UL, 0, 4L * 1024 * 1024, False, XA_CARDINAL,
 	    &t, &f, &n, &after, &raw) != Success || raw == NULL)
 		return 0;
 	if (t != XA_CARDINAL || f != 32 || n < 3) { XFree(raw); return 0; }
@@ -818,8 +903,8 @@ extracted_net_wm_icon(Display *d, Window w)
 				XFree(raw);
 				return 0;
 			}
-			unsigned long iw = (unsigned long)v[i], ih = (unsigned long)v[i + 1];
-			if (iw == 0 || ih == 0 || i + 2 + iw * ih > n) break;
+			unsigned long iw = (uint32_t)v[i], ih = (uint32_t)v[i + 1];
+			if (iw == 0 || ih == 0 || ih > (n - i - 2) / iw) break;
 			if ((int)iw == icon_pref[k][0] && (int)ih == icon_pref[k][1]) { best = i; bw = iw; bh = ih; found = 1; break; }
 			i += 2 + iw * ih;
 		}
@@ -830,8 +915,8 @@ extracted_net_wm_icon(Display *d, Window w)
 				XFree(raw);
 				return 0;
 			}
-			unsigned long iw = (unsigned long)v[i], ih = (unsigned long)v[i + 1];
-			if (iw == 0 || ih == 0 || i + 2 + iw * ih > n) break;
+			unsigned long iw = (uint32_t)v[i], ih = (uint32_t)v[i + 1];
+			if (iw == 0 || ih == 0 || ih > (n - i - 2) / iw) break;
 			if (iw <= ICON_MAX && ih <= ICON_MAX && iw * ih > bw * bh) { best = i; bw = iw; bh = ih; found = 1; }
 			i += 2 + iw * ih;
 		}
@@ -871,8 +956,12 @@ extracted_wm_hints_icon(Display *d, Window w)
 	img = XGetImage(d, h->icon_pixmap, 0, 0, pw, ph, AllPlanes, ZPixmap);
 	if (img == NULL) { XFree(h); return 0; }
 	if ((h->flags & IconMaskHint) && h->icon_mask &&
-	    XGetGeometry(d, h->icon_mask, &r, &x, &y, &mw, &mh, &bw, &mdepth) && mdepth == 1)
-		mimg = XGetImage(d, h->icon_mask, 0, 0, mw, mh, AllPlanes, ZPixmap);
+	    XGetGeometry(d, h->icon_mask, &r, &x, &y, &mw, &mh, &bw, &mdepth) && mdepth == 1) {
+		if (mw > pw) mw = pw;
+		if (mh > ph) mh = ph;
+		if (mw > 0 && mh > 0)
+			mimg = XGetImage(d, h->icon_mask, 0, 0, mw, mh, AllPlanes, ZPixmap);
+	}
 	argb = malloc((size_t)pw * ph * 4);
 	if (argb) {
 		for (j = 0; j < ph; j++)
@@ -916,6 +1005,7 @@ struct mock_ghandles {
 	Atom targets;
 	Atom clipboard;
 	Time time;
+	bool clipboard_req_pending;
 	int empty_clip_replies;
 	int prop_reentries;
 	int xdriver_calls;
@@ -939,7 +1029,7 @@ mock_feed_xdriver(struct mock_ghandles *g, char type, int x, int y)
 	g->last_my = y;
 }
 
-/* Extracted from common/gui-agent-bsd/0001 lines 123-139 */
+/* Extracted from common/gui-agent-bsd/0001 */
 static Time
 extracted_fresh_server_time(struct mock_ghandles *g, int *unbounded)
 {
@@ -948,48 +1038,67 @@ extracted_fresh_server_time(struct mock_ghandles *g, int *unbounded)
 
 	if (ts_atom == None)
 		ts_atom = XInternAtom(g->display, "_QUBES_TIMESTAMP", False);
+	unsigned long serial = NextRequest(g->display);
 	XChangeProperty(g->display, g->stub_win, ts_atom, XA_STRING, 8,
 	    PropModeAppend, (const unsigned char *)"", 0);
 	XFlush(g->display);
 	int iters = 0;
 	for (;;) {
 		if (++iters > 64) {
-			*unbounded = 1;
-			return 0;
+			(void)unbounded;
+			return CurrentTime;
 		}
-		XWindowEvent(g->display, g->stub_win, PropertyChangeMask, &ev);
-		if (ev.xproperty.atom == ts_atom)
-			return ev.xproperty.time;
-		g->prop_reentries++;
+		if (XCheckWindowEvent(g->display, g->stub_win, PropertyChangeMask, &ev)) {
+			if (ev.type == PropertyNotify && ev.xproperty.atom == ts_atom) {
+				if (!ev.xproperty.send_event && ev.xproperty.state == PropertyNewValue &&
+				    ev.xproperty.serial == serial)
+					return ev.xproperty.time;
+			} else if (ev.type == PropertyNotify) {
+				g->prop_reentries++;
+			}
+			continue;
+		}
+		return CurrentTime;
 	}
 }
 
-/* Extracted from common/gui-agent-bsd/0006 lines 21-30 */
+/* Extracted from common/gui-agent-bsd/0006 */
 static int
 extracted_handle_selection_notify(struct mock_ghandles *g, const XSelectionEvent *ev)
 {
-	if (ev->requestor != g->stub_win)
+	if (ev->requestor != g->stub_win || ev->selection != g->clipboard)
 		return 0;
 	if (ev->property == None) {
+		if (!g->clipboard_req_pending)
+			return 0;
+		g->clipboard_req_pending = false;
 		mock_send_clipboard_data(g, g->stub_win, NULL, 0);
 		return 1;
 	}
 	if (ev->property != g->qprop)
 		return 0;
+	if (ev->target != g->targets && ev->target != XA_ATOM)
+		g->clipboard_req_pending = false;
 	return 2;
 }
 
-/* Extracted from common/gui-agent-bsd/0005 lines 11-17 */
+/* Extracted from common/gui-agent-bsd/0005 */
 static void
 extracted_handle_docked_button(struct mock_ghandles *g, Window embeder, int key_x, int key_y)
 {
 	XWindowAttributes attr;
+	Window child;
+	int root_x, root_y;
 	XRaiseWindow(g->display, embeder);
-	if (!XGetWindowAttributes(g->display, embeder, &attr))
+	if (!XGetWindowAttributes(g->display, embeder, &attr) ||
+	    attr.width <= 0 || attr.height <= 0)
 		return;
 	int x = key_x >= 0 && key_x < attr.width ? key_x : attr.width / 2;
 	int y = key_y >= 0 && key_y < attr.height ? key_y : attr.height / 2;
-	mock_feed_xdriver(g, 'M', attr.x + x, attr.y + y);
+	if (!XTranslateCoordinates(g->display, embeder, attr.root, x, y,
+	    &root_x, &root_y, &child))
+		return;
+	mock_feed_xdriver(g, 'M', root_x, root_y);
 }
 
 /* ---- Fuzzer entry point ---- */
@@ -1242,8 +1351,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		memset(&sev, 0, sizeof(sev));
 		uint8_t sfl = fuzz_u8(&c);
 		sev.requestor = (sfl & 1) ? g.stub_win : 99UL;
+		sev.selection = g.clipboard;
 		sev.property = (sfl & 2) ? None : ((sfl & 4) ? g.qprop : 300UL);
+		g.clipboard_req_pending = false;
+		g.empty_clip_replies = 0;
 		int sres = extracted_handle_selection_notify(&g, &sev);
+		if (g.empty_clip_replies != 0)
+			FUZZ_BUG("vmside_spurious_empty_clip_reply",
+			    "unsolicited SelectionNotify sent empty clipboard reply");
+		(void)sres;
+		g.clipboard_req_pending = true;
+		g.empty_clip_replies = 0;
+		sres = extracted_handle_selection_notify(&g, &sev);
 		if (sev.requestor == g.stub_win && sev.property == None) {
 			if (sres != 1 || g.empty_clip_replies != 1)
 				FUZZ_BUG("vmside_refused_clip_no_reply",

@@ -40,6 +40,7 @@
 #define XNB_RING_MASK         (XNB_RING - 1U)
 #define XNB_TX_BATCH          32U
 #define XNB_TX_BUDGET         256U
+#define XNB_TX_MAXERR         256U
 #define XNB_RX_BUDGET         256U
 #define XNB_RX_BATCH          32U
 #define XNB_RX_PKTOPS         32U
@@ -76,35 +77,35 @@ struct xnb_tx_req {
 	uint16_t txq_flags;
 	uint16_t txq_id;
 	uint16_t txq_size;
-} __attribute__((packed));
+};
 
 struct xnb_tx_rsp {
 	uint16_t txp_id;
 	int16_t  txp_status;
-} __attribute__((packed));
+};
 
 union xnb_tx_desc {
 	struct xnb_tx_req txd_req;
 	struct xnb_tx_rsp txd_rsp;
-} __attribute__((packed));
+};
 
 struct xnb_rx_req {
 	uint16_t rxq_id;
 	uint16_t rxq_pad;
 	uint32_t rxq_gref;
-} __attribute__((packed));
+};
 
 struct xnb_rx_rsp {
 	uint16_t rxp_id;
 	uint16_t rxp_offset;
 	uint16_t rxp_flags;
 	int16_t  rxp_status;
-} __attribute__((packed));
+};
 
 union xnb_rx_desc {
 	struct xnb_rx_req rxd_req;
 	struct xnb_rx_rsp rxd_rsp;
-} __attribute__((packed));
+};
 
 struct xnb_ring_hdr {
 	volatile uint32_t r_req_prod;
@@ -238,11 +239,14 @@ struct xnb_softc {
 	domid_t             sc_fedom;
 	volatile unsigned int sc_fatal;
 	const char         *sc_why;
+	int                 sc_closing;
 
 	pthread_mutex_t     sc_txmtx;
 	struct xnb_tx_ring *sc_tx;
 	uint32_t            sc_tx_cons;
 	uint32_t            sc_tx_rsp;
+	uint32_t            sc_tx_pushed;
+	unsigned int        sc_tx_errs;
 	struct gnttab_copy  sc_txops[XNB_TX_BATCH * 2];
 	struct xnb_txpkt    sc_txpkt[XNB_TX_BATCH];
 
@@ -250,6 +254,7 @@ struct xnb_softc {
 	struct xnb_rx_ring *sc_rx;
 	uint32_t            sc_rx_cons;
 	uint32_t            sc_rx_rsp;
+	uint32_t            sc_rx_pushed;
 	struct gnttab_copy  sc_rxops[XNB_RX_OPS];
 	struct xnb_rxpkt    sc_rxpkt[XNB_RX_BATCH];
 
@@ -337,6 +342,63 @@ static inline void membar_consumer(void) { __atomic_thread_fence(__ATOMIC_ACQUIR
 static inline void membar_producer(void) { __atomic_thread_fence(__ATOMIC_RELEASE); }
 static inline void membar_sync(void)     { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+static inline uint32_t ring_load_u32(const volatile uint32_t *p)
+{
+	return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+
+static inline void ring_store_u32(volatile uint32_t *p, uint32_t v)
+{
+	__atomic_store_n(p, v, __ATOMIC_RELAXED);
+}
+
+static inline void ring_store_u16(uint16_t *p, uint16_t v)
+{
+	__atomic_store_n(p, v, __ATOMIC_RELAXED);
+}
+
+static inline struct xnb_tx_req ring_load_txreq(const struct xnb_tx_req *p)
+{
+	struct xnb_tx_req r;
+
+	r.txq_gref = __atomic_load_n(&p->txq_gref, __ATOMIC_RELAXED);
+	r.txq_offset = __atomic_load_n(&p->txq_offset, __ATOMIC_RELAXED);
+	r.txq_flags = __atomic_load_n(&p->txq_flags, __ATOMIC_RELAXED);
+	r.txq_id = __atomic_load_n(&p->txq_id, __ATOMIC_RELAXED);
+	r.txq_size = __atomic_load_n(&p->txq_size, __ATOMIC_RELAXED);
+	return r;
+}
+
+static inline struct xnb_rx_req ring_load_rxreq(const struct xnb_rx_req *p)
+{
+	struct xnb_rx_req r;
+
+	r.rxq_id = __atomic_load_n(&p->rxq_id, __ATOMIC_RELAXED);
+	r.rxq_pad = __atomic_load_n(&p->rxq_pad, __ATOMIC_RELAXED);
+	r.rxq_gref = __atomic_load_n(&p->rxq_gref, __ATOMIC_RELAXED);
+	return r;
+}
+
+static inline void ring_store_txrsp(struct xnb_tx_rsp *p, uint16_t id, int16_t status)
+{
+	__atomic_store_n(&p->txp_id, id, __ATOMIC_RELAXED);
+	__atomic_store_n(&p->txp_status, status, __ATOMIC_RELAXED);
+}
+
+static inline void ring_store_rxrsp(struct xnb_rx_rsp *p, uint16_t id,
+    uint16_t off, uint16_t flags, int16_t status)
+{
+	__atomic_store_n(&p->rxp_id, id, __ATOMIC_RELAXED);
+	__atomic_store_n(&p->rxp_offset, off, __ATOMIC_RELAXED);
+	__atomic_store_n(&p->rxp_flags, flags, __ATOMIC_RELAXED);
+	__atomic_store_n(&p->rxp_status, status, __ATOMIC_RELAXED);
+}
+
+static inline unsigned int load_fatal(const struct xnb_softc *sc)
+{
+	return __atomic_load_n(&sc->sc_fatal, __ATOMIC_ACQUIRE);
+}
+
 static int xnb_kpa(vaddr_t va, paddr_t *pa)
 {
 	*pa = (paddr_t)va;
@@ -408,29 +470,31 @@ static void xnb_txrsp(struct xnb_softc *sc, uint16_t id, int16_t status)
 {
 	union xnb_tx_desc *txd;
 
-	if (sc->sc_fatal)
+	if (load_fatal(sc))
 		sc->ring_writes_after_fatal++;
 	txd = &sc->sc_tx->txr_desc[sc->sc_tx_rsp & XNB_RING_MASK];
-	txd->txd_rsp.txp_id = id;
-	txd->txd_rsp.txp_status = status;
+	ring_store_txrsp(&txd->txd_rsp, id, status);
 	sc->sc_tx_rsp++;
 }
 
 static void xnb_txpush(struct xnb_softc *sc)
 {
 	struct xnb_ring_hdr *h = &sc->sc_tx->txr_hdr;
-	uint32_t old = h->r_rsp_prod, new = sc->sc_tx_rsp;
+	uint32_t old = sc->sc_tx_pushed, new = sc->sc_tx_rsp;
 
-	if (sc->sc_fatal)
+	if (old == new)
+		return;
+	if (load_fatal(sc))
 		sc->ring_writes_after_fatal++;
 	membar_producer();
-	h->r_rsp_prod = new;
+	ring_store_u32(&h->r_rsp_prod, new);
+	sc->sc_tx_pushed = new;
 	membar_sync();
-	if ((uint32_t)(new - h->r_rsp_event) < (uint32_t)(new - old))
+	if ((uint32_t)(new - ring_load_u32(&h->r_rsp_event)) < (uint32_t)(new - old))
 		sc->intr_signals++;
 }
 
-/* OpenBSD if_xnb.c:975-1039 (patch 0016) */
+/* OpenBSD if_xnb.c (patch 0016) */
 static int xnb_csum(struct mock_mbuf *m)
 {
 	struct xnb_ether_header *eh;
@@ -449,7 +513,7 @@ static int xnb_csum(struct mock_mbuf *m)
 		ip = (struct xnb_ip *)(m->m_data + off);
 		hlen = (unsigned int)(ip->ip_vhl & 0x0fU) << 2;
 		plen = ntohs(ip->ip_len);
-		if (hlen < sizeof(*ip) || plen < hlen ||
+		if ((ip->ip_vhl >> 4) != 4 || hlen < sizeof(*ip) || plen < hlen ||
 		    off + plen > m->m_pkthdr.len ||
 		    (ip->ip_off & htons(IP_MF | IP_OFFMASK)))
 			return -1;
@@ -462,30 +526,28 @@ static int xnb_csum(struct mock_mbuf *m)
 		ip6 = (struct xnb_ip6_hdr *)(m->m_data + off);
 		hlen = sizeof(*ip6);
 		plen = ntohs(ip6->ip6_plen);
-		if (off + hlen + plen > m->m_pkthdr.len)
+		if ((((const uint8_t *)&ip6->ip6_flow)[0] & 0xf0U) != 0x60U ||
+		    off + hlen + plen > m->m_pkthdr.len)
 			return -1;
 		proto = ip6->ip6_nxt;
 		break;
 	default:
-		return 0;
+		return -1;
 	}
-	if (proto == IPPROTO_TCP)
+	if (proto == IPPROTO_TCP) {
+		if (plen < sizeof(struct xnb_tcphdr))
+			return -1;
 		csoff = off + hlen + offsetof(struct xnb_tcphdr, th_sum);
-	else if (proto == IPPROTO_UDP)
+	} else if (proto == IPPROTO_UDP) {
+		if (plen < sizeof(struct xnb_udphdr))
+			return -1;
 		csoff = off + hlen + offsetof(struct xnb_udphdr, uh_sum);
-	else
+	} else {
 		return -1;
-	if (csoff + sizeof(sum) > m->m_len)
+	}
+	if (csoff + sizeof(sum) > off + hlen + plen ||
+	    csoff + sizeof(sum) > m->m_len)
 		return -1;
-
-#ifndef FUZZ_CHECK_CLEAN_PATH
-	/* Invariant: checksum field MUST lie within IP payload (off + hlen + plen),
-	 * not in trailing Ethernet frame padding beyond IP total length. */
-	if (csoff + sizeof(sum) > off + hlen + plen)
-		FUZZ_BUG("xnb_csum_past_ip_plen",
-		    "xnb_csum writes csoff=%u..%zu past off+hlen+plen=%u (m_len=%u)",
-		    csoff, csoff + sizeof(sum), off + hlen + plen, m->m_len);
-#endif
 
 	uint16_t zero = 0;
 	memcpy(m->m_data + csoff, &zero, sizeof(zero));
@@ -503,7 +565,7 @@ static int xnb_csum(struct mock_mbuf *m)
 	return 0;
 }
 
-/* OpenBSD if_xnb.c:843-969 (patch 0016) */
+/* OpenBSD if_xnb.c (patches 0016 + 0018) */
 static void xnb_txeof(struct xnb_softc *sc)
 {
 	struct mock_ifnet *ifp = &sc->sc_if;
@@ -514,15 +576,15 @@ static void xnb_txeof(struct xnb_softc *sc)
 	struct mock_mbuf *m;
 	uint32_t prod;
 	paddr_t pa;
-	unsigned int budget = XNB_TX_BUDGET, npkt, nops, i, k, chunk, done;
+	unsigned int budget = XNB_TX_BUDGET, npkt = 0, nops, i, k, chunk, done;
 	int ok, more = 0, rv;
 
 	pthread_mutex_lock(&sc->sc_txmtx);
-	if (sc->sc_tx == NULL || sc->sc_fatal)
+	if (sc->sc_tx == NULL || load_fatal(sc) || sc->sc_closing)
 		goto out;
 
 	for (;;) {
-		prod = sc->sc_tx->txr_hdr.r_req_prod;
+		prod = ring_load_u32(&sc->sc_tx->txr_hdr.r_req_prod);
 		membar_consumer();
 		if ((uint32_t)(prod - sc->sc_tx_cons) > XNB_RING) {
 			xnb_fatal(sc, "transmit ring index out of range");
@@ -531,8 +593,8 @@ static void xnb_txeof(struct xnb_softc *sc)
 		npkt = nops = 0;
 		while (sc->sc_tx_cons != prod && npkt < XNB_TX_BATCH &&
 		    budget > 0) {
-			req = sc->sc_tx->txr_desc[sc->sc_tx_cons &
-			    XNB_RING_MASK].txd_req;
+			req = ring_load_txreq(&sc->sc_tx->txr_desc[sc->sc_tx_cons &
+			    XNB_RING_MASK].txd_req);
 			sc->sc_tx_cons++;
 			budget--;
 			if (req.txq_flags & (NETTXF_more_data |
@@ -540,12 +602,19 @@ static void xnb_txeof(struct xnb_softc *sc)
 				xnb_fatal(sc, "unsupported transmit flags");
 				goto out;
 			}
+			if ((unsigned int)req.txq_offset + req.txq_size > PAGE_SIZE) {
+				xnb_fatal(sc, "transmit request crosses its page");
+				goto out;
+			}
 			if (req.txq_size < ETHER_HDR_LEN ||
 			    req.txq_size > XNB_MTU + ETHER_HDR_LEN +
-			    ETHER_VLAN_ENCAP_LEN ||
-			    (unsigned int)req.txq_offset + req.txq_size > PAGE_SIZE) {
+			    ETHER_VLAN_ENCAP_LEN) {
 				ifp->if_ierrors++;
 				xnb_txrsp(sc, req.txq_id, NETIF_RSP_ERROR);
+				if (++sc->sc_tx_errs >= XNB_TX_MAXERR) {
+					xnb_fatal(sc, "too many bad transmit requests");
+					goto out;
+				}
 				continue;
 			}
 			m = mock_mclgetl(sc, (uint32_t)req.txq_size + ETHER_ALIGN);
@@ -608,25 +677,29 @@ static void xnb_txeof(struct xnb_softc *sc)
 					    "enqueued bad TX size %u", m->m_len);
 				ml_enqueue(&ml, m);
 				xnb_txrsp(sc, tp->tp_id, NETIF_RSP_OKAY);
+				sc->sc_tx_errs = 0;
 			} else {
 				mock_m_freem(m);
 				ifp->if_ierrors++;
 				xnb_txrsp(sc, tp->tp_id, NETIF_RSP_ERROR);
 			}
 		}
+		npkt = 0;
 		if (budget == 0)
 			break;
 	}
 	xnb_txpush(sc);
-	sc->sc_tx->txr_hdr.r_req_event = sc->sc_tx_cons + 1;
+	ring_store_u32(&sc->sc_tx->txr_hdr.r_req_event, sc->sc_tx_cons + 1);
 	membar_sync();
-	if (sc->sc_tx->txr_hdr.r_req_prod != sc->sc_tx_cons)
+	if (ring_load_u32(&sc->sc_tx->txr_hdr.r_req_prod) != sc->sc_tx_cons)
 		more = 1;
 out:
+	for (i = 0; i < npkt; i++)
+		mock_m_freem(sc->sc_txpkt[i].tp_m);
+	if (more && !load_fatal(sc))
+		sc->intr_schedules++;
 	pthread_mutex_unlock(&sc->sc_txmtx);
 	ml_drain_free(&ml);
-	if (more && !sc->sc_fatal)
-		sc->intr_schedules++;
 }
 
 /* OpenBSD if_xnb.c (patch 0018) */
@@ -634,8 +707,9 @@ static void xnb_txkick(struct xnb_softc *sc)
 {
 	struct xnb_tx_ring *tx = sc->sc_tx;
 
-	if (tx != NULL && !sc->sc_fatal &&
-	    tx->txr_hdr.r_req_prod != sc->sc_tx_cons)
+	if (sc->sc_closing || load_fatal(sc) || tx == NULL)
+		return;
+	if (ring_load_u32(&tx->txr_hdr.r_req_prod) != sc->sc_tx_cons)
 		sc->intr_schedules++;
 }
 
@@ -688,17 +762,14 @@ static void xnb_rxflush(struct xnb_softc *sc, unsigned int npkt, unsigned int no
 		for (k = 0; ok && k < rp->rp_nops; k++)
 			if (sc->sc_rxops[rp->rp_op + k].status != GNTST_okay)
 				ok = 0;
-		if (sc->sc_fatal)
+		if (load_fatal(sc))
 			sc->ring_writes_after_fatal++;
 		rxd = &sc->sc_rx->rxr_desc[sc->sc_rx_rsp & XNB_RING_MASK];
-		rxd->rxd_rsp.rxp_id = rp->rp_id;
-		rxd->rxd_rsp.rxp_offset = 0;
-		rxd->rxd_rsp.rxp_flags = 0;
 		if (ok) {
-			rxd->rxd_rsp.rxp_status = (int16_t)rp->rp_len;
+			ring_store_rxrsp(&rxd->rxd_rsp, rp->rp_id, 0, 0, (int16_t)rp->rp_len);
 			ifp->if_opackets++;
 		} else {
-			rxd->rxd_rsp.rxp_status = NETIF_RSP_ERROR;
+			ring_store_rxrsp(&rxd->rxd_rsp, rp->rp_id, 0, 0, NETIF_RSP_ERROR);
 			ifp->if_oerrors++;
 		}
 		sc->sc_rx_rsp++;
@@ -710,16 +781,17 @@ static void xnb_rxflush(struct xnb_softc *sc, unsigned int npkt, unsigned int no
 static void xnb_rxpush(struct xnb_softc *sc)
 {
 	struct xnb_ring_hdr *h = &sc->sc_rx->rxr_hdr;
-	uint32_t old = h->r_rsp_prod, new = sc->sc_rx_rsp;
+	uint32_t old = sc->sc_rx_pushed, new = sc->sc_rx_rsp;
 
 	if (old == new)
 		return;
-	if (sc->sc_fatal)
+	if (load_fatal(sc))
 		sc->ring_writes_after_fatal++;
 	membar_producer();
-	h->r_rsp_prod = new;
+	ring_store_u32(&h->r_rsp_prod, new);
+	sc->sc_rx_pushed = new;
 	membar_sync();
-	if ((uint32_t)(new - h->r_rsp_event) < (uint32_t)(new - old))
+	if ((uint32_t)(new - ring_load_u32(&h->r_rsp_event)) < (uint32_t)(new - old))
 		sc->intr_signals++;
 }
 
@@ -730,26 +802,26 @@ static void xnb_qstart(struct xnb_softc *sc)
 	struct xnb_rxpkt *rp;
 	struct mock_mbuf *m;
 	uint32_t prod;
-	unsigned int budget = XNB_RX_BUDGET, npkt = 0, nops = 0, sent = 0;
+	unsigned int budget = XNB_RX_BUDGET, npkt = 0, nops = 0, sent = 0, i;
 	int len;
 
 	pthread_mutex_lock(&sc->sc_rxmtx);
-	if (sc->sc_rx == NULL || sc->sc_fatal) {
+	if (sc->sc_rx == NULL || load_fatal(sc) || sc->sc_closing) {
 		pthread_mutex_unlock(&sc->sc_rxmtx);
 		ml_drain_free(&sc->sc_ifq);
 		return;
 	}
-	while (budget-- > 0) {
-		prod = sc->sc_rx->rxr_hdr.r_req_prod;
+	for (; budget > 0 && !load_fatal(sc); budget--) {
+		prod = ring_load_u32(&sc->sc_rx->rxr_hdr.r_req_prod);
 		membar_consumer();
 		if ((uint32_t)(prod - sc->sc_rx_cons) > XNB_RING) {
 			xnb_fatal(sc, "receive ring index out of range");
 			break;
 		}
 		if (sc->sc_rx_cons == prod) {
-			sc->sc_rx->rxr_hdr.r_req_event = sc->sc_rx_cons + 1;
+			ring_store_u32(&sc->sc_rx->rxr_hdr.r_req_event, sc->sc_rx_cons + 1);
 			membar_sync();
-			if (sc->sc_rx->rxr_hdr.r_req_prod == sc->sc_rx_cons)
+			if (ring_load_u32(&sc->sc_rx->rxr_hdr.r_req_prod) == sc->sc_rx_cons)
 				break;
 			continue;
 		}
@@ -761,7 +833,7 @@ static void xnb_qstart(struct xnb_softc *sc)
 			ifp->if_oerrors++;
 			continue;
 		}
-		req = sc->sc_rx->rxr_desc[sc->sc_rx_cons & XNB_RING_MASK].rxd_req;
+		req = ring_load_rxreq(&sc->sc_rx->rxr_desc[sc->sc_rx_cons & XNB_RING_MASK].rxd_req);
 		sc->sc_rx_cons++;
 		if (npkt == XNB_RX_BATCH ||
 		    nops + XNB_RX_PKTOPS > XNB_RX_OPS) {
@@ -778,12 +850,21 @@ static void xnb_qstart(struct xnb_softc *sc)
 		if (++sent % XNB_TX_KICK == 0)
 			xnb_txkick(sc);
 	}
+	if (load_fatal(sc)) {
+		for (i = 0; i < npkt; i++) {
+			mock_m_freem(sc->sc_rxpkt[i].rp_m);
+			sc->sc_rxpkt[i].rp_m = NULL;
+		}
+		pthread_mutex_unlock(&sc->sc_rxmtx);
+		ml_drain_free(&sc->sc_ifq);
+		return;
+	}
 	if (npkt > 0)
 		xnb_rxflush(sc, npkt, nops);
 	xnb_rxpush(sc);
-	pthread_mutex_unlock(&sc->sc_rxmtx);
 	if (sent > 0)
 		xnb_txkick(sc);
+	pthread_mutex_unlock(&sc->sc_rxmtx);
 }
 
 /* ---- Concurrent hostile frontend mutator thread (for TSan & threaded ASan) ---- */
@@ -809,23 +890,23 @@ static void *frontend_mutator(void *arg)
 
 		switch ((r >> 8) % 6) {
 		case 0:
-			shared_tx.txr_hdr.r_req_prod = (uint32_t)(r >> 16);
+			ring_store_u32(&shared_tx.txr_hdr.r_req_prod, (uint32_t)(r >> 16));
 			break;
 		case 1:
-			shared_tx.txr_hdr.r_rsp_prod = (uint32_t)(r >> 16);
+			ring_store_u32(&shared_tx.txr_hdr.r_rsp_prod, (uint32_t)(r >> 16));
 			break;
 		case 2:
-			shared_tx.txr_hdr.r_rsp_event = (uint32_t)(r >> 16);
+			ring_store_u32(&shared_tx.txr_hdr.r_rsp_event, (uint32_t)(r >> 16));
 			break;
 		case 3:
-			shared_rx.rxr_hdr.r_req_prod = (uint32_t)(r >> 16);
+			ring_store_u32(&shared_rx.rxr_hdr.r_req_prod, (uint32_t)(r >> 16));
 			break;
 		case 4:
-			shared_rx.rxr_hdr.r_rsp_prod = (uint32_t)(r >> 16);
+			ring_store_u32(&shared_rx.rxr_hdr.r_rsp_prod, (uint32_t)(r >> 16));
 			break;
 		default:
-			shared_tx.txr_desc[idx].txd_req.txq_flags = (uint16_t)(r >> 16);
-			shared_tx.txr_desc[idx].txd_req.txq_size = (uint16_t)(r >> 32);
+			ring_store_u16(&shared_tx.txr_desc[idx].txd_req.txq_flags, (uint16_t)(r >> 16));
+			ring_store_u16(&shared_tx.txr_desc[idx].txd_req.txq_size, (uint16_t)(r >> 32));
 			break;
 		}
 		__atomic_store_n(&peer_busy, 0, __ATOMIC_SEQ_CST);
@@ -1022,9 +1103,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		/* Fine if it updated; check the exact skip case where frontend
 		 * pre-set r_rsp_prod == sc_rx_rsp so xnb_rxpush skipped signaling! */
 	}
-	if (!threaded && !sc.sc_fatal && sc.sc_rx_rsp > 0 && (flags & 8) &&
-	    sc.sc_rx_rsp == nrx && sc.intr_signals == 0 &&
-	    shared_rx.rxr_hdr.r_rsp_event == 0) {
+	if (!threaded && !load_fatal(&sc) && sc.sc_rx_rsp > 0 && (flags & 8) &&
+	    sc.sc_rx_rsp == nrx &&
+	    (sc.sc_rx_pushed != sc.sc_rx_rsp ||
+	     (sc.intr_signals == 0 &&
+	      shared_rx.rxr_hdr.r_rsp_event >= 1 &&
+	      shared_rx.rxr_hdr.r_rsp_event <= sc.sc_rx_rsp))) {
 		FUZZ_BUG("xnb_shared_rsp_prod_trust",
 		    "xnb_rxpush trusted frontend-corrupted shared r_rsp_prod=%u and skipped push/notify",
 		    shared_rx.rxr_hdr.r_rsp_prod);
