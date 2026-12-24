@@ -703,7 +703,7 @@ reject_unsupported "positional parameter indirect command" "$R/root/.profile"
 printf '%s\n' 'set -- fortune; "$1"' > "$W/neg-input"
 reject_unsupported "quoted positional parameter indirect command" "$R/root/.profile"
 printf '%s\n' 'set -- fortune; "$@"' > "$W/neg-input"
-reject_unsupported "quoted special $@ indirect command" "$R/root/.profile"
+reject_unsupported 'quoted special $@ indirect command' "$R/root/.profile"
 printf '%s\n' 'echo `${f}${u}`' > "$W/neg-input"
 reject_unsupported "backtick indirect command" "$R/root/.profile"
 printf '%s\n' 'echo "`${f}${u}`"' > "$W/neg-input"
@@ -738,6 +738,49 @@ printf '%s\n' 'foo () { "${f}${u}"; }; foo' > "$W/neg-input"
 reject_unsupported "spaced single-line function brace indirect command" "$R/root/.profile"
 printf '%s\n' 'foo() if "${f}${u}"; then :; fi; foo' > "$W/neg-input"
 reject_unsupported "single-line function if indirect command" "$R/root/.profile"
+printf '%s\n' 'set -- a; f=fort; u=une; for x do "${f}${u}"; done' > "$W/neg-input"
+reject_unsupported "for x do quoted indirect command" "$R/root/.profile"
+printf '%s\n' 'set -- a; f=fort; u=une; for x do ${f}${u}; done' > "$W/neg-input"
+reject_unsupported "for x do unquoted indirect command" "$R/root/.profile"
+printf '%s\n' 'for do do "${f}${u}"; done' > "$W/neg-input"
+reject_unsupported "for do do indirect command" "$R/root/.profile"
+printf '%s\n' 'f=fort; u=une; s=";"; eval x=1"${s}${f}${u}"' > "$W/neg-input"
+reject_unsupported "eval name= quoted indirect command" "$R/root/.profile"
+printf '%s\n' 'f=fort; u=une; s=";"; eval x=1${s}${f}${u}' > "$W/neg-input"
+reject_unsupported "eval name= unquoted indirect command" "$R/root/.profile"
+printf '%s\n' 'eval x=`printf "1; for"; printf tune`' > "$W/neg-input"
+reject_unsupported "eval name= backtick indirect command" "$R/root/.profile"
+printf '%s\n' 'f=fort; u=une; alias x="${f}${u}"; x' > "$W/neg-input"
+reject_unsupported "dynamic alias indirect command" "$R/root/.profile"
+printf '%s\n' 'f=fort; u=une; trap "${f}${u}" EXIT' > "$W/neg-input"
+reject_unsupported "dynamic trap indirect command" "$R/root/.profile"
+printf '%s\n' 'case "$TERM" in x|esac) echo ok ;; y) "${f}${u}" ;; esac' > "$W/neg-input"
+reject_unsupported "case pattern x|esac arm indirect command" "$R/root/.profile"
+printf '%s\n' 'case "$TERM" in (esac) echo ok ;; y) "${f}${u}" ;; esac' > "$W/neg-input"
+reject_unsupported "case pattern (esac) arm indirect command" "$R/root/.profile"
+printf "\$'\\x66ortune'\n" > "$W/neg-input"
+reject_unsupported "ANSI-C quoted command name" "$R/root/.profile"
+printf "echo \$'a\\\\''\n\"\${f}\${u}\"\n" > "$W/neg-input"
+reject_unsupported "ANSI-C quote desync before indirect command" "$R/root/.profile"
+printf "echo \${x:-\$'a\\\\''}\n\"\${f}\${u}\"\n" > "$W/neg-input"
+reject_unsupported "ANSI-C quote inside brace default" "$R/root/.profile"
+printf "cat <<EOF >/dev/null\nEOF\n\$'\\x66ortune'\n" > "$W/neg-input"
+reject_unsupported "ANSI-C quote after heredoc" "$R/root/.profile"
+printf '%s\n' 'case x in x) echo a ;& y) "${f}${u}" ;; esac' > "$W/neg-input"
+reject_unsupported "single-line case fallthrough ;& indirect command" "$R/root/.profile"
+cat > "$W/neg-input" <<'NEG'
+case x in
+  x) echo a ;&
+  y) "${f}${u}" ;;
+esac
+NEG
+reject_unsupported "multiline case fallthrough ;& indirect command" "$R/root/.profile"
+printf '%s\n' 'f-1() { "${f}${u}"; }; f-1' > "$W/neg-input"
+reject_unsupported "hyphenated function name indirect command" "$R/root/.profile"
+printf '%s\n' 'f.1() { "${f}${u}"; }; f.1' > "$W/neg-input"
+reject_unsupported "dotted function name indirect command" "$R/root/.profile"
+printf '%s\n' 'f:1() { "${f}${u}"; }; f:1' > "$W/neg-input"
+reject_unsupported "colon function name indirect command" "$R/root/.profile"
 cp -p "$W/clean-profile" "$R/root/.profile"
 cat > "$R/root/.profile" <<'OKDQ'
 echo "${f}${u}"
@@ -756,6 +799,17 @@ case "$TERM" in
     echo ok2
     ;;
 esac
+case "$TERM" in
+  (esac) echo ok ;;
+  "$OTHER") echo ok2 ;;
+esac
+case "$TERM" in
+  x) echo a ;&
+  "$OTHER") echo ok2 ;;
+esac
+for x do echo "$x"; done
+alias ll='ls -la'
+echo "$'literal'"
 foo() { echo "$HOME"; }
 echo `uname -s`
 >/dev/null echo "$HOME"
@@ -773,6 +827,11 @@ grep -qx 'echo "${f}${u}"' "$R/root/.profile" && grep -qx 'X="${f}${u}"' "$R/roo
     grep -qx 'case "$TERM" in (xterm|"$OTHER") echo ok ;; esac' "$R/root/.profile" &&
     grep -qx '  xterm|"$OTHER")' "$R/root/.profile" &&
     grep -qx '  xterm|$OTHER)' "$R/root/.profile" &&
+    grep -qx '  (esac) echo ok ;;' "$R/root/.profile" &&
+    grep -qx '  x) echo a ;&' "$R/root/.profile" &&
+    grep -qx 'for x do echo "$x"; done' "$R/root/.profile" &&
+    grep -qx "alias ll='ls -la'" "$R/root/.profile" &&
+    grep -qxF 'echo "$'\''literal'\''"' "$R/root/.profile" &&
     grep -qx 'foo() { echo "$HOME"; }' "$R/root/.profile" &&
     grep -qx 'echo `uname -s`' "$R/root/.profile" &&
     grep -qx '>/dev/null echo "$HOME"' "$R/root/.profile" && grep -qx 'A="1\\"2" echo "$HOME"' "$R/root/.profile" &&

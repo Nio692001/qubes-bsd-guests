@@ -105,7 +105,7 @@ quiet_login() {
 	        return (has_fortune(s) || has_fortune(strip_quotes_all(s)))
 	    }
 	    function opaque_unsafe(s) {
-	        return (has_fortune_any(s) || s ~ /\$[{A-Za-z_(0-9@*]/ || index(s, "`") > 0)
+	        return (has_fortune_any(s) || s ~ ("\\$[{A-Za-z_(0-9@*" sq "]") || index(s, "`") > 0)
 	    }
 	    function push_mode(m, is_cmd, dcmd) {
 	        mode[++sp] = m
@@ -118,6 +118,7 @@ quiet_login() {
 	        st_pfx[sp] = prefix_cmd
 	        st_redir[sp] = redir_next
 	        st_afn[sp] = after_fname
+	        st_fst[sp] = for_st
 	        st_csp[sp] = case_sp
 	        st_wtext[sp] = wtext
 	        st_wstrip[sp] = wstrip
@@ -131,6 +132,7 @@ quiet_login() {
 	        prefix_cmd = st_pfx[sp]
 	        redir_next = st_redir[sp]
 	        after_fname = st_afn[sp]
+	        for_st = st_fst[sp]
 	        if (m == "sub") {
 	            wtext = st_wtext[sp]
 	            wstrip = st_wstrip[sp]
@@ -162,6 +164,7 @@ quiet_login() {
 	            return
 	        if (wmode == 1) {
 	            after_fname = 0
+	            for_st = 0
 	            if (prefix_cmd == 4) {
 	                prefix_cmd = 4
 	                cpos = 1
@@ -181,7 +184,7 @@ quiet_login() {
 	                } else if (wstrip == "exec") {
 	                    prefix_cmd = 2
 	                    cpos = 1
-	                } else if (wstrip == "eval") {
+	                } else if (wstrip == "eval" || wstrip == "alias" || wstrip == "trap") {
 	                    prefix_cmd = 4
 	                    cpos = 1
 	                } else {
@@ -204,7 +207,7 @@ quiet_login() {
 	                } else if (wstrip == "exec") {
 	                    prefix_cmd = 2
 	                    cpos = 1
-	                } else if (wstrip == "eval") {
+	                } else if (wstrip == "eval" || wstrip == "alias" || wstrip == "trap") {
 	                    prefix_cmd = 4
 	                    cpos = 1
 	                } else {
@@ -218,9 +221,12 @@ quiet_login() {
 	                } else if (wstrip == "exec") {
 	                    prefix_cmd = 2
 	                    cpos = 1
-	                } else if (wstrip == "eval") {
+	                } else if (wstrip == "eval" || wstrip == "alias" || wstrip == "trap") {
 	                    prefix_cmd = 4
 	                    cpos = 1
+	                } else if (!wquoted && wtext == "for") {
+	                    for_st = 1
+	                    cpos = 0
 	                } else if (!wquoted && wtext == "case") {
 	                    if (!is_login && top == "sub")
 	                        sticky_opaque = 1
@@ -236,7 +242,7 @@ quiet_login() {
 	                    cpos = 1
 	                } else {
 	                    cpos = 0
-	                    if (!wquoted && wtext ~ /^[A-Za-z_][A-Za-z_0-9]*$/)
+	                    if (!wquoted && wtext != "")
 	                        after_fname = 1
 	                }
 	            }
@@ -245,6 +251,14 @@ quiet_login() {
 	            if (prefix_cmd == 3) {
 	                prefix_cmd = 2
 	                cpos = 1
+	                for_st = 0
+	            } else if (for_st == 1) {
+	                for_st = 2
+	                cpos = 0
+	            } else if (for_st == 2) {
+	                for_st = 0
+	                if (!wquoted && wtext == "do")
+	                    cpos = 1
 	            } else if (cstate == 1) {
 	                case_st[case_sp] = 11
 	                cstate = 11
@@ -253,10 +267,19 @@ quiet_login() {
 	                case_st[case_sp] = 2
 	                cstate = 2
 	                cpos = 0
-	            } else if (cstate == 2 && !wquoted && wtext == "esac") {
-	                if (case_sp > 0)
-	                    case_sp--
-	                cstate = (case_sp > 0 ? case_st[case_sp] : 0)
+	            } else if (cstate == 2) {
+	                if (!wquoted && wtext == "esac") {
+	                    if (case_sp > 0)
+	                        case_sp--
+	                    cstate = (case_sp > 0 ? case_st[case_sp] : 0)
+	                    cpos = 0
+	                } else {
+	                    if (case_sp > 0)
+	                        case_st[case_sp] = 21
+	                    cstate = 21
+	                    cpos = 0
+	                }
+	            } else if (cstate == 21) {
 	                cpos = 0
 	            }
 	        } else {
@@ -304,6 +327,7 @@ quiet_login() {
 	        prefix_cmd = 0
 	        redir_next = 0
 	        after_fname = 0
+	        for_st = 0
 	        wtext = ""
 	        wstrip = ""
 	        wquoted = 0
@@ -340,6 +364,9 @@ quiet_login() {
 	                    if (ap[sp] > 0)
 	                        ap[sp]--
 	                    i++
+	                } else if (!is_login && substr(s, i, 2) == "$" sq) {
+	                    failed = 20
+	                    exit 20
 	                } else if (c == sq) {
 	                    push_mode("sq", 0, 0)
 	                    i++
@@ -354,6 +381,7 @@ quiet_login() {
 	                    prefix_cmd = 0
 	                    redir_next = 0
 	                    after_fname = 0
+	                    for_st = 0
 	                    wtext = ""
 	                    wstrip = ""
 	                    wquoted = 0
@@ -488,6 +516,9 @@ quiet_login() {
 	                } else if (c == dq) {
 	                    push_mode("dq", 0, 0)
 	                    i++
+	                } else if (!is_login && substr(s, i, 2) == "$" sq) {
+	                    failed = 20
+	                    exit 20
 	                } else if (c == sq && !brace_in_dq()) {
 	                    push_mode("sq", 0, 0)
 	                    i++
@@ -517,6 +548,7 @@ quiet_login() {
 	                finish_word(is_login, top)
 	                sticky_opaque = 1
 	                after_fname = 0
+	                for_st = 0
 	                aws = 0
 	                last_op = 0
 	                i += 2
@@ -535,7 +567,7 @@ quiet_login() {
 	                last_op = 0
 	                i += (op2 == ">>" || op2 == "<>" || op2 == "<&" || op2 == ">&" || op2 == ">|" ? 2 : 1)
 	                continue
-	            } else if (op2 == ";;") {
+	            } else if (op2 == ";;" || (op2 == ";&" && case_sp > 0)) {
 	                finish_word(is_login, top)
 	                if (case_sp > 0)
 	                    case_st[case_sp] = 2
@@ -544,6 +576,7 @@ quiet_login() {
 	                prefix_cmd = 0
 	                redir_next = 0
 	                after_fname = 0
+	                for_st = 0
 	                aws = 1
 	                last_op = 0
 	                i += 2
@@ -554,13 +587,17 @@ quiet_login() {
 	                prefix_cmd = 0
 	                redir_next = 0
 	                after_fname = 0
+	                for_st = 0
 	                aws = 1
 	                last_op = 1
 	                i += 2
 	                continue
 	            } else if (c == "|") {
 	                finish_word(is_login, top)
-	                if (cstate == 2) {
+	                if (cstate == 2 || cstate == 21) {
+	                    if (case_sp > 0)
+	                        case_st[case_sp] = 21
+	                    cstate = 21
 	                    aws = 1
 	                    last_op = 0
 	                    i++
@@ -570,6 +607,7 @@ quiet_login() {
 	                prefix_cmd = 0
 	                redir_next = 0
 	                after_fname = 0
+	                for_st = 0
 	                aws = 1
 	                last_op = 1
 	                i++
@@ -580,22 +618,27 @@ quiet_login() {
 	                prefix_cmd = 0
 	                redir_next = 0
 	                after_fname = 0
+	                for_st = 0
 	                aws = 1
 	                last_op = 0
 	                i++
 	                continue
 	            } else if (c == "(") {
 	                if (cstate == 2 && wmode == 0) {
+	                    if (case_sp > 0)
+	                        case_st[case_sp] = 21
+	                    cstate = 21
 	                    aws = 1
 	                    i++
 	                    continue
 	                }
-	                is_fn = (!is_login && ((wmode == 1 && !wquoted && wtext ~ /^[A-Za-z_][A-Za-z_0-9]*$/) || after_fname))
+	                is_fn = (!is_login && ((wmode == 1 && !wquoted && wtext != "") || after_fname))
 	                finish_word(is_login, top)
 	                cpos = (is_login || is_fn ? 1 : 0)
 	                prefix_cmd = 0
 	                redir_next = 0
 	                after_fname = 0
+	                for_st = 0
 	                push_mode("sub", 0, 0)
 	                cpos = 1
 	                wmode = 0
@@ -603,6 +646,7 @@ quiet_login() {
 	                prefix_cmd = 0
 	                redir_next = 0
 	                after_fname = 0
+	                for_st = 0
 	                wtext = ""
 	                wstrip = ""
 	                wquoted = 0
@@ -611,7 +655,7 @@ quiet_login() {
 	                i++
 	                continue
 	            } else if (c == ")") {
-	                if (cstate == 2) {
+	                if (cstate == 2 || cstate == 21) {
 	                    finish_word(is_login, top)
 	                    if (case_sp > 0)
 	                        case_st[case_sp] = 0
@@ -620,6 +664,7 @@ quiet_login() {
 	                    prefix_cmd = 0
 	                    redir_next = 0
 	                    after_fname = 0
+	                    for_st = 0
 	                    aws = 1
 	                    last_op = 0
 	                    i++
@@ -634,6 +679,10 @@ quiet_login() {
 	                i++
 	                continue
 	            } else if (c == "$") {
+	                if (!is_login && op2 == "$" sq) {
+	                    failed = 20
+	                    exit 20
+	                }
 	                start_word()
 	                if (wmode == 1 && substr(s, i + 1, 1) ~ /[{A-Za-z_(0-9@*]/) {
 	                    failed = 20
@@ -708,7 +757,7 @@ quiet_login() {
 	                continue
 	            } else {
 	                start_word()
-	                if (wmode == 1 && !wquoted && c == "=" && wtext ~ /^[A-Za-z_][A-Za-z_0-9]*$/) {
+	                if (wmode == 1 && prefix_cmd == 0 && !wquoted && c == "=" && wtext ~ /^[A-Za-z_][A-Za-z_0-9]*$/) {
 	                    wmode = 3
 	                } else if (wmode == 1 || wmode == 2) {
 	                    wtext = wtext c
@@ -862,6 +911,7 @@ quiet_login() {
 	            saved_st_pfx[k] = st_pfx[k]
 	            saved_st_redir[k] = st_redir[k]
 	            saved_st_afn[k] = st_afn[k]
+	            saved_st_fst[k] = st_fst[k]
 	            saved_st_csp[k] = st_csp[k]
 	            saved_st_wtext[k] = st_wtext[k]
 	            saved_st_wstrip[k] = st_wstrip[k]
@@ -887,6 +937,7 @@ quiet_login() {
 	                st_pfx[k] = saved_st_pfx[k]
 	                st_redir[k] = saved_st_redir[k]
 	                st_afn[k] = saved_st_afn[k]
+	                st_fst[k] = saved_st_fst[k]
 	                st_csp[k] = saved_st_csp[k]
 	                st_wtext[k] = saved_st_wtext[k]
 	                st_wstrip[k] = saved_st_wstrip[k]
