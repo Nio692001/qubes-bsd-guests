@@ -22,7 +22,8 @@ class Patches(unittest.TestCase):
         self.assertIn('environ = clean;', s)
         self.assertIn('"/bin/sh"', s)
         self.assertNotIn('pw->', s.split('setusercontext(')[1])
-        self.assertEqual(s.count(', 1) != 0'), 4)
+        self.assertEqual(s.count(', 1) != 0'), 5)
+        self.assertIn('setenv("PATH",', s)
 
     def test_child(self):
         s = added(U, '0001-qfile-*')

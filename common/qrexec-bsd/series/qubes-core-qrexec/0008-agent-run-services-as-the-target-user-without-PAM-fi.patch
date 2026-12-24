@@ -21,8 +21,8 @@ including the sockaddr_un length fix (0007) that outgoing calls need.
 
 Upstream-Status: Pending [not yet submitted upstream]
 ---
- agent/qrexec-agent.c | 71 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 69 insertions(+), 2 deletions(-)
+ agent/qrexec-agent.c | 74 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 72 insertions(+), 2 deletions(-)
 
 diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
 --- a/agent/qrexec-agent.c
@@ -37,7 +37,7 @@ diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
  #include <grp.h>
  #include <sys/stat.h>
  #include <assert.h>
-@@ -354,11 +357,75 @@ error:
+@@ -354,11 +357,78 @@ error:
  #else
 +    if (setsid() == -1) {
 +        PERROR("setsid");
@@ -45,14 +45,14 @@ diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
 +    }
 +    /* Drop the daemon environment before login class or su setup. */
 +    size_t n = 0;
-+    for (char **e = environ; *e; ++e)
++    for (char **e = environ; e && *e; ++e)
 +        if (strncmp(*e, "QREXEC_", 7) == 0)
 +            ++n;
 +    char **clean = calloc(n + 1, sizeof(*clean));
 +    if (!clean)
 +        exit(QREXEC_EXIT_PROBLEM);
 +    n = 0;
-+    for (char **e = environ; *e; ++e)
++    for (char **e = environ; e && *e; ++e)
 +        if (strncmp(*e, "QREXEC_", 7) == 0)
 +            clean[n++] = *e;
 +    environ = clean;
@@ -93,6 +93,9 @@ diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
 +        if (setenv("HOME", target.pw_dir, 1) != 0 ||
 +            setenv("USER", target.pw_name, 1) != 0 ||
 +            setenv("LOGNAME", target.pw_name, 1) != 0 ||
++#ifndef __OpenBSD__
++            setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1) != 0 ||
++#endif
 +            setenv("SHELL", target.pw_shell, 1) != 0) {
 +            PERROR("setting login environment");
 +            exit(QREXEC_EXIT_PROBLEM);

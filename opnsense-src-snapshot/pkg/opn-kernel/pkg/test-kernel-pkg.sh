@@ -17,7 +17,7 @@ trap 'if [ -n "${T:-}" ] && [ "$T" != / ]; then rm -rf "$T"; fi' EXIT
 export ASSUME_ALWAYS_YES=yes
 pass=0; fail=0; ok() { echo "PASS $*"; pass=$((pass+1)); }; no() { echo "FAIL $*"; fail=$((fail+1)); }
 F="$T/boot/loader.conf.local"; H="$T/usr/local/sbin/qubes-opn-kernel"; N="$T/usr/local/sbin/qubes-opn-netvm"; S="$T/etc/xen/scripts/vif-route-qubes"
-V4SUM=38fd906cd9181fc8cb7056bc2d7035d17f9782b8189411d2a00eb6a8602097d8
+V4SUM=57ea302d65161c96cb8d556e21cb59458554989581641337f83a9f4978e8ee0d
 mkdir -p "$T/boot" "$T/var/db" "$T/etc/xen/scripts" "$T/usr/local/sbin" "$T/usr/local/share/qubes/netvm"
 install -m 555 "$NV" "$N"; install -m 555 "$V4" "$T/usr/local/share/qubes/netvm/vif-route-qubes"
 printf '#!/bin/sh\n# the image s vif-route-qubes (v2)\nexit 0\n' > "$S"; chmod 555 "$S"; cp -p "$S" "$T/orig-script"
@@ -61,7 +61,7 @@ cat > "$scratch/bin/sysctl" <<'SYS'
 #!/bin/sh
 case "$2" in
 kern.bootfile) echo /boot/kernel.pvh/kernel ;;
-kern.boot_id) echo "$STUB_ID" ;;
+kern.boot_id) [ "$1" = -nx ] && echo "$STUB_ID" ;;
 kern.version) echo version-1 ;;
 kern.boottime) echo "{ sec = $QUBES_TEST_BOOTTIME, usec = 0 }" ;;
 *) exit 1 ;;

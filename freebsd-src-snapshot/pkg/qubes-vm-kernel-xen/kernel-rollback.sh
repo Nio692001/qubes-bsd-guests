@@ -97,7 +97,7 @@ save)
 	[ "$digest" != "$incoming" ] || exit 0
 	# A clock step changes kern.boottime. Prefer a per-boot identifier,
 	# falling back to the running kernel build on older releases.
-	id=$(sysctl -n kern.boot_id 2>/dev/null) || id=
+	id=$(sysctl -nx kern.boot_id 2>/dev/null) || id=
 	[ -n "$id" ] || id=$(sysctl -n kern.version 2>/dev/null) || id=
 	bf=$(sysctl -n kern.bootfile 2>/dev/null) || bf=
 	if [ -n "$R" ] && [ "$R" != / ] && [ "${QUBES_TEST_ROOT:-}" = "$R" ] &&

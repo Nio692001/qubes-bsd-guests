@@ -131,11 +131,11 @@ ln -s "$T/evil-helper" "$HLP"
 ! hook pre-deinstall && [ ! -e "$T/pwned" ] && grep -Fxq 'console="efi"' "$F" &&
 	ok "pre-deinstall rejects symlinked executable helper" || no "pre-deinstall symlink helper"
 rm -f "$HLP" "$T/evil-helper"
-# 1b: disable --keep-mark warns and proceeds even if /var/backups is read-only
-chmod 500 "$R/var/backups"
+# 1b: disable --keep-mark warns and proceeds even if /var/backups cannot be written
+mv "$R/var/backups" "$R/var/backups.saved" && : > "$R/var/backups"
 hook pre-deinstall && ! grep -q kernel.qubes "$F" && grep -Fxq 'kernel="custom"' "$F" && grep -qx pvh "$M" &&
 	grep -q 'WARNING: could not back up' "$T/log" && ok fallback-readonly-backup || no fallback
-chmod 755 "$R/var/backups"
+rm -f "$R/var/backups" && mv "$R/var/backups.saved" "$R/var/backups"
 ln -s "$T/orig" "$SV"
 cp "$F" "$T/clean"
 ! hook pre-deinstall && cmp -s "$T/clean" "$F" && ok "unsafe fallback refused" || no "unsafe fallback"

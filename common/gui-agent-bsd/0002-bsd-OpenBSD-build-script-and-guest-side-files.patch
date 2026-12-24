@@ -606,7 +606,7 @@ index 0000000000000000000000000000000000000000..e7abf6eafb39f34e201aca70fd2975cc
 +	    XGetGeometry(d, h->icon_mask, &r, &x, &y, &mw, &mh, &bw, &mdepth) && mdepth == 1) {
 +		if (mw > pw) mw = pw;
 +		if (mh > ph) mh = ph;
-+		mimg = XGetImage(d, h->icon_mask, 0, 0, mw, mh, AllPlanes, ZPixmap);
++		if (mw > 0 && mh > 0) mimg = XGetImage(d, h->icon_mask, 0, 0, mw, mh, AllPlanes, ZPixmap);
 +	}
 +	argb = malloc((size_t)pw * ph * 4);
 +	if (argb) {
@@ -1276,8 +1276,9 @@ new file mode 100755
 index 0000000000000000000000000000000000000000..07b664eb423e29152bfbd32e11bec7b81940b8c9
 --- /dev/null
 +++ b/bsd/gui5/rpc/qubes-desktop-run
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,102 @@
 +#!/bin/sh
++# qubes-desktop-run
 +set -f
 +# Preserve caller precedence, omitting empty entries (the current directory).
 +_dirs=${PATH:-}:/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/sbin:/usr/sbin:/bin:/usr/bin:
@@ -1540,7 +1541,7 @@ index 0000000000000000000000000000000000000000..bc115c714f16b16e19b0667ea1f7b3ab
 +#!/bin/sh
 +# qubes.GetImageRGBA -- BSD GUI agent (gui10); as core-agent-linux v4.3.48's, with
 +# qubes-img-rgba (libpng + libXpm) in place of GraphicsMagick: PNG and XPM, and SVG
-+# through rsvg-convert when it is installed (bounded to 8192 pixels per side).
++# through rsvg-convert when it is installed (bounded to 512 pixels per side).
 +# stdin: a file name, "xdgicon:<name>", or "-" / "<type>:-" followed by the image.
 +# stdout: "W H", then W*H*4 bytes of RGBA. Exit 1 when the image can't be read.
 +PATH=/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/bin:/usr/bin
@@ -1576,7 +1577,7 @@ index 0000000000000000000000000000000000000000..bc115c714f16b16e19b0667ea1f7b3ab
 +	command -v rsvg-convert >/dev/null 2>&1 || exit 1
 +	png=$(mktemp /tmp/qimg-XXXXXXXX)
 +	trap 'rm -f "$tmp" "$png"' EXIT
-+	rsvg-convert --keep-aspect-ratio --width "${max:-8192}" --height "${max:-8192}" -f png -o "$png" -- "$filename" 2>/dev/null || exit 1
++	rsvg-convert --keep-aspect-ratio --width "${max:-$ICON_MAXSIZE}" --height "${max:-$ICON_MAXSIZE}" -f png -o "$png" -- "$filename" 2>/dev/null || exit 1
 +	filename=$png ;;
 +esac
 +qubes-img-rgba "$filename" $max
@@ -1656,7 +1657,7 @@ index 0000000000000000000000000000000000000000..0d4d9e250eadd2b8a95e5947f71ea4d2
 +wr=$!
 +exec 3<&-
 +# BSD sh has no wait -n. Also watch workers blocked opening their FIFO.
-+while kill -0 "$xt" 2>/dev/null && kill -0 "$rd" 2>/dev/null && kill -0 "$wr" 2>/dev/null; do
++while kill -0 "$xt" 2>/dev/null && kill -0 "$rd" 2>/dev/null; do
 +	sleep 0.1
 +done
 +if ! kill -0 "$xt" 2>/dev/null; then wait "$xt"; exit $?; fi

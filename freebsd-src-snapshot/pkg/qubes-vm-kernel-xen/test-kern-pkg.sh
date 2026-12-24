@@ -94,7 +94,7 @@ cat > "$scratch/bin/sysctl" <<'SYS'
 #!/bin/sh
 case "$2" in
 kern.bootfile) echo /boot/kernel.qubes/kernel ;;
-kern.boot_id) echo "$STUB_ID" ;;
+kern.boot_id) [ "$1" = -nx ] && echo "$STUB_ID" ;;
 kern.version) echo version-1 ;;
 kern.boottime) echo "{ sec = $QUBES_TEST_BOOTTIME, usec = 0 }" ;;
 *) exit 1 ;;

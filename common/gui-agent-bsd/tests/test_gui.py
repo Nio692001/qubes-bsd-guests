@@ -163,6 +163,11 @@ class Gui(unittest.TestCase):
         p = self.shell(s, data="line\n", limit=2)
         self.assertEqual(p.returncode, 37, p.stderr)
         self.assertFalse(list(self.t.glob("qsit-*")))
+        self.stub("xterm", 'd=$8; sleep 0.4; printf "DONE\\n" > "$d/in"; exit 0')
+        p2 = self.shell(s, data="hello\n", limit=3)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("DONE", p2.stdout)
+        self.assertFalse(list(self.t.glob("qsit-*")))
 
     def test_probe(self):
         s = self.script(self.gui/"qubes-gui-svccheck")
@@ -252,6 +257,12 @@ class Gui(unittest.TestCase):
         for pattern in "*?[]":
             self.shell(self.script(self.rpc/"qubes-xdg-icon"), pattern)
         self.assertFalse((self.t/"called").exists())
+        self.stub("rsvg-convert", 'printf "%s\\n" "$*" > "$HOME/rsvg_args"; out=""; while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out=$2; shift 2; else shift; fi; done; printf "PNG" > "$out"')
+        self.stub("qubes-img-rgba", 'cat "$1"')
+        svg = self.shell(s.replace("/tmp/qimg-", str(self.t)+"/qimg-"), data="svg:-\n<svg></svg>\n")
+        self.assertEqual(svg.returncode, 0, svg.stderr)
+        self.assertIn("--width 512 --height 512", (self.t/"rsvg_args").read_text())
+        self.assertNotIn("8192", (self.t/"rsvg_args").read_text())
 
 
 if __name__ == "__main__":
