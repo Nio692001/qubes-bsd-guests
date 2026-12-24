@@ -861,6 +861,40 @@ printf '%s\n' 'alias a="\echo hi"' > "$W/neg-input"
 reject_unsupported "alias double-quoted literal backslash" "$R/root/.profile"
 printf "(\n  alias x='echo\nfoo'\n)\n" > "$W/neg-input"
 reject_unsupported "multiline quoted alias inside subshell" "$R/root/.profile"
+printf 'f=fort; u=une\n2>/dev/null case\n"${f}${u}"\n' > "$W/neg-input"
+reject_unsupported "non-reserved case after redirection" "$R/root/.profile"
+printf 'f=fort; u=une\nA=1 case\n"${f}${u}"\n' > "$W/neg-input"
+reject_unsupported "non-reserved case after assignment" "$R/root/.profile"
+printf 'f=fort; u=une\ncommand -- case\n"${f}${u}"\n' > "$W/neg-input"
+reject_unsupported "non-reserved case after command --" "$R/root/.profile"
+printf 'f=fort; u=une\ncommand -p -- case\n"${f}${u}"\n' > "$W/neg-input"
+reject_unsupported "non-reserved case after command -p --" "$R/root/.profile"
+printf 'f=fort; u=une\nbuiltin -- case\n"${f}${u}"\n' > "$W/neg-input"
+reject_unsupported "non-reserved case after builtin --" "$R/root/.profile"
+printf 'f=fort; u=une\n>/dev/null A=1 "${f}${u}"\n' > "$W/neg-input"
+reject_unsupported "redirect then assignment before indirect command" "$R/root/.profile"
+printf 'f=fort; u=une\nif { true; } then "${f}${u}"; fi\n' > "$W/neg-input"
+reject_unsupported "if brace compound followed by then without semicolon" "$R/root/.profile"
+printf 'f=fort; u=une\nif { true; } 2>/dev/null then "${f}${u}"; fi\n' > "$W/neg-input"
+reject_unsupported "if brace compound with redirection followed by then" "$R/root/.profile"
+printf 'f=fort; u=une\nif ( true ) 2>/dev/null then "${f}${u}"; fi\n' > "$W/neg-input"
+reject_unsupported "if subshell with redirection followed by then" "$R/root/.profile"
+printf 'f=fort; u=une\nif false; then { :; } else "${f}${u}"; fi\n' > "$W/neg-input"
+reject_unsupported "brace compound followed by else without semicolon" "$R/root/.profile"
+printf 'f=fort; u=une\nif false; then { :; } elif true; then "${f}${u}"; fi\n' > "$W/neg-input"
+reject_unsupported "brace compound followed by elif without semicolon" "$R/root/.profile"
+printf 'f=fort; u=une\nif if true; then true; fi then "${f}${u}"; fi\n' > "$W/neg-input"
+reject_unsupported "nested fi followed by then without semicolon" "$R/root/.profile"
+printf 'f=fort; u=une\nif case x in x) true;; esac then "${f}${u}"; fi\n' > "$W/neg-input"
+reject_unsupported "esac followed by then without semicolon" "$R/root/.profile"
+printf 'f=fort; u=une\nif for x in a; do true; done then "${f}${u}"; fi\n' > "$W/neg-input"
+reject_unsupported "done followed by then without semicolon" "$R/root/.profile"
+printf 'f=fort; u=une\nwhile { true; } do "${f}${u}"; break; done\n' > "$W/neg-input"
+reject_unsupported "while brace compound followed by do without semicolon" "$R/root/.profile"
+printf 'f=fort; u=une\nuntil { false; } do "${f}${u}"; break; done\n' > "$W/neg-input"
+reject_unsupported "until brace compound followed by do without semicolon" "$R/root/.profile"
+printf 'f=fort; u=une\nif { true; } then case x in x) "${f}${u}";; esac; fi\n' > "$W/neg-input"
+reject_unsupported "if brace compound then case indirect command" "$R/root/.profile"
 cp -p "$W/clean-profile" "$R/root/.profile"
 cat > "$R/root/.profile" <<'OKDQ'
 echo "${f}${u}"
@@ -873,6 +907,11 @@ case "$TERM" in xterm|"$OTHER") echo ok ;; esac
 case "$TERM" in (xterm|"$OTHER") echo ok ;; esac
 case "$TERM" in("$OTHER") echo ok ;; esac
 case "$TERM" in(xterm|"$OTHER") echo ok ;; esac
+case "$TERM" in x) >/dev/null esac ;; "$OTHER") echo ok ;; esac
+{ echo ok; } > "$out"
+if true; then :; fi 2>"$err"
+case x in x) :;; esac >"$out"
+for x in a; do :; done <"$in"
 case "$TERM" in
   xterm|"$OTHER")
     echo ok
@@ -936,6 +975,11 @@ grep -qx 'echo "${f}${u}"' "$R/root/.profile" && grep -qx 'X="${f}${u}"' "$R/roo
     grep -qx 'case "$TERM" in (xterm|"$OTHER") echo ok ;; esac' "$R/root/.profile" &&
     grep -qx 'case "$TERM" in("$OTHER") echo ok ;; esac' "$R/root/.profile" &&
     grep -qx 'case "$TERM" in(xterm|"$OTHER") echo ok ;; esac' "$R/root/.profile" &&
+    grep -qx 'case "$TERM" in x) >/dev/null esac ;; "$OTHER") echo ok ;; esac' "$R/root/.profile" &&
+    grep -qx '{ echo ok; } > "$out"' "$R/root/.profile" &&
+    grep -qx 'if true; then :; fi 2>"$err"' "$R/root/.profile" &&
+    grep -qx 'case x in x) :;; esac >"$out"' "$R/root/.profile" &&
+    grep -qx 'for x in a; do :; done <"$in"' "$R/root/.profile" &&
     grep -qx '  xterm|"$OTHER")' "$R/root/.profile" &&
     grep -qx '  xterm|$OTHER)' "$R/root/.profile" &&
     grep -qx '  (esac) echo ok ;;' "$R/root/.profile" &&
@@ -958,6 +1002,25 @@ grep -qx 'echo "${f}${u}"' "$R/root/.profile" && grep -qx 'X="${f}${u}"' "$R/roo
     grep -qx 'line2" "$HOME"' "$R/root/.profile" || exit 1
 ok "double-quoted argument and assignment expansions remain allowed"
 cp -p "$W/clean-profile" "$R/root/.profile"
+cat > "$R/root/.login" <<'OKLOGIN'
+if ( $?prompt ) echo ok
+if ( "$TERM" == "xterm" ) echo ok
+set path = ($path /usr/local/bin)
+alias ll 'ls -la'
+OKLOGIN
+run >/dev/null
+grep -qxF 'if ( $?prompt ) echo ok' "$R/root/.login" &&
+    grep -qxF 'if ( "$TERM" == "xterm" ) echo ok' "$R/root/.login" &&
+    grep -qxF 'set path = ($path /usr/local/bin)' "$R/root/.login" &&
+    grep -qxF "alias ll 'ls -la'" "$R/root/.login" || exit 1
+ok "harmless csh/tcsh .login lines remain allowed"
+printf '%s\n' 'if ( 1 ) $cmd' > "$W/neg-input"
+reject_unsupported "csh if condition before indirect command in .login" "$R/root/.login"
+printf '%s\n' '( $cmd )' > "$W/neg-input"
+reject_unsupported "subshell indirect command in .login" "$R/root/.login"
+printf '%s\n' "alias x '\$cmd'" > "$W/neg-input"
+reject_unsupported "csh alias indirect command in .login" "$R/root/.login"
+cp -p "$W/clean-login" "$R/root/.login"
 printf '%s\n' 'fortune' > "$R/root/.profile"
 printf '%s\n' '$cmd' > "$R/home/a/.profile"
 rc=0; run >/dev/null 2>&1 || rc=$?
