@@ -1007,12 +1007,30 @@ if ( $?prompt ) echo ok
 if ( "$TERM" == "xterm" ) echo ok
 set path = ($path /usr/local/bin)
 alias ll 'ls -la'
+if ( $?prompt && "$TERM" == "xterm" ) echo ok
+if ( ( $?prompt && "$TERM" == "xterm" ) || $?tcsh ) echo ok
+if ( ${?prompt} && "$TERM" == "xterm" ) echo ok
+set path = (${HOME}/bin $path)
+if ( ( $a | $b ) == 1 ) echo ok
+switch ( "$TERM" )
+case xterm:
+  echo ok
+  breaksw
+endsw
 OKLOGIN
 run >/dev/null
 grep -qxF 'if ( $?prompt ) echo ok' "$R/root/.login" &&
     grep -qxF 'if ( "$TERM" == "xterm" ) echo ok' "$R/root/.login" &&
     grep -qxF 'set path = ($path /usr/local/bin)' "$R/root/.login" &&
-    grep -qxF "alias ll 'ls -la'" "$R/root/.login" || exit 1
+    grep -qxF "alias ll 'ls -la'" "$R/root/.login" &&
+    grep -qxF 'if ( $?prompt && "$TERM" == "xterm" ) echo ok' "$R/root/.login" &&
+    grep -qxF 'if ( ( $?prompt && "$TERM" == "xterm" ) || $?tcsh ) echo ok' "$R/root/.login" &&
+    grep -qxF 'if ( ${?prompt} && "$TERM" == "xterm" ) echo ok' "$R/root/.login" &&
+    grep -qxF 'set path = (${HOME}/bin $path)' "$R/root/.login" &&
+    grep -qxF 'if ( ( $a | $b ) == 1 ) echo ok' "$R/root/.login" &&
+    grep -qxF 'switch ( "$TERM" )' "$R/root/.login" &&
+    grep -qxF 'case xterm:' "$R/root/.login" &&
+    grep -qxF 'endsw' "$R/root/.login" || exit 1
 ok "harmless csh/tcsh .login lines remain allowed"
 printf '%s\n' 'if ( 1 ) $cmd' > "$W/neg-input"
 reject_unsupported "csh if condition before indirect command in .login" "$R/root/.login"
@@ -1020,6 +1038,49 @@ printf '%s\n' '( $cmd )' > "$W/neg-input"
 reject_unsupported "subshell indirect command in .login" "$R/root/.login"
 printf '%s\n' "alias x '\$cmd'" > "$W/neg-input"
 reject_unsupported "csh alias indirect command in .login" "$R/root/.login"
+printf 'set f = fort\nset u = une\nif ( { ${f}${u} } ) echo ok\n' > "$W/neg-input"
+reject_unsupported "csh brace status command in if condition in .login" "$R/root/.login"
+printf 'set f = fort\nset u = une\nif ( ! { ${f}${u} } ) echo ok\n' > "$W/neg-input"
+reject_unsupported "csh negated brace status command in if condition in .login" "$R/root/.login"
+printf 'set f = fort\nset u = une\nif ( ( { ${f}${u} } ) ) echo ok\n' > "$W/neg-input"
+reject_unsupported "csh nested brace status command in if condition in .login" "$R/root/.login"
+printf 'set f = fort\nset u = une\nwhile ( { ${f}${u} } )\n' > "$W/neg-input"
+reject_unsupported "csh brace status command in while condition in .login" "$R/root/.login"
+printf 'set f = fort\nset u = une\nif ( 1 && { ${f}${u} } ) echo ok\n' > "$W/neg-input"
+reject_unsupported "csh brace status command after && in if condition in .login" "$R/root/.login"
+printf 'set f = fort\nset u = une\n@ x = { ${f}${u} }\n' > "$W/neg-input"
+reject_unsupported "csh brace status command in @ assignment in .login" "$R/root/.login"
+cat > "$W/neg-input" <<'NEG'
+set f = fort
+set u = une
+switch ( "$TERM" )
+case xterm:
+  ${f}${u}
+  breaksw
+endsw
+NEG
+reject_unsupported "csh switch case indirect command inside arm in .login" "$R/root/.login"
+cat > "$W/neg-input" <<'NEG'
+set f = fort
+set u = une
+switch ( "$TERM" )
+case xterm:
+  echo ok
+  breaksw
+endsw
+${f}${u}
+NEG
+reject_unsupported "csh switch case indirect command after endsw in .login" "$R/root/.login"
+printf '%s\n' '( true && $cmd )' > "$W/neg-input"
+reject_unsupported "subshell && indirect command in .login" "$R/root/.login"
+printf '%s\n' '( true || $cmd )' > "$W/neg-input"
+reject_unsupported "subshell || indirect command in .login" "$R/root/.login"
+printf '%s\n' '( echo ok | $cmd )' > "$W/neg-input"
+reject_unsupported "subshell pipe indirect command in .login" "$R/root/.login"
+printf '%s\n' 'if ( $?prompt && "$TERM" == "xterm" ) $cmd' > "$W/neg-input"
+reject_unsupported "csh compound if condition before indirect command in .login" "$R/root/.login"
+printf '%s\n' 'if >/dev/null ( $cmd )' > "$W/neg-input"
+reject_unsupported "csh if with redirection before subshell indirect command in .login" "$R/root/.login"
 cp -p "$W/clean-login" "$R/root/.login"
 printf '%s\n' 'fortune' > "$R/root/.profile"
 printf '%s\n' '$cmd' > "$R/home/a/.profile"
