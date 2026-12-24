@@ -843,6 +843,24 @@ printf '%s\n' "f=fort; u=une; a=b() { \"\${f}\${u}\"; }; 'a=b'" > "$W/neg-input"
 reject_unsupported "a=b() function indirect command" "$R/root/.profile"
 printf '%s\n' "f=fort; u=une; a=b () { \"\${f}\${u}\"; }; 'a=b'" > "$W/neg-input"
 reject_unsupported "a=b () function indirect command" "$R/root/.profile"
+printf 'f=fort; u=une\neval "alias a=eval"\na "${f}${u}"\n' > "$W/neg-input"
+reject_unsupported "eval quoted alias to eval" "$R/root/.profile"
+printf 'f=fort; u=une\neval alias a=eval\na "${f}${u}"\n' > "$W/neg-input"
+reject_unsupported "eval unquoted alias to eval" "$R/root/.profile"
+printf "f=fort; u=une\neval 'alias a=\"true; \"'\na \"\${f}\${u}\"\n" > "$W/neg-input"
+reject_unsupported "eval alias with trailing semicolon" "$R/root/.profile"
+printf "f=fort; u=une\ntrap 'alias a=eval' USR1\nkill -USR1 \$\$\na \"\${f}\${u}\"\n" > "$W/neg-input"
+reject_unsupported "trap defining alias to eval" "$R/root/.profile"
+printf 'f=fort; u=une\ncase y in(y)\n  "${f}${u}"\n;; esac\n' > "$W/neg-input"
+reject_unsupported "case in(y) without space indirect command" "$R/root/.profile"
+printf 'f=fort; u=une\ncase y in(x|y)\n  "${f}${u}"\n;; esac\n' > "$W/neg-input"
+reject_unsupported "case in(x|y) without space indirect command" "$R/root/.profile"
+printf '%s\n' "eval \"printf '\\146ortune'\"" > "$W/neg-input"
+reject_unsupported "eval double-quoted literal backslash octal" "$R/root/.profile"
+printf '%s\n' 'alias a="\echo hi"' > "$W/neg-input"
+reject_unsupported "alias double-quoted literal backslash" "$R/root/.profile"
+printf "(\n  alias x='echo\nfoo'\n)\n" > "$W/neg-input"
+reject_unsupported "multiline quoted alias inside subshell" "$R/root/.profile"
 cp -p "$W/clean-profile" "$R/root/.profile"
 cat > "$R/root/.profile" <<'OKDQ'
 echo "${f}${u}"
@@ -853,6 +871,8 @@ command -v "$foo"
 case "$TERM" in xterm) echo "$HOME";; esac
 case "$TERM" in xterm|"$OTHER") echo ok ;; esac
 case "$TERM" in (xterm|"$OTHER") echo ok ;; esac
+case "$TERM" in("$OTHER") echo ok ;; esac
+case "$TERM" in(xterm|"$OTHER") echo ok ;; esac
 case "$TERM" in
   xterm|"$OTHER")
     echo ok
@@ -884,6 +904,18 @@ esac
 for x do echo "$x"; done
 alias ll='ls -la'
 trap 'echo bye' EXIT
+(
+  alias ll='ls -la'
+)
+(
+  trap 'echo bye' EXIT
+)
+x=$(
+  alias ll='ls -la'
+)
+(
+  eval 'echo hi'
+)
 echo "${x:-$'literal'}"
 echo "$'literal'"
 command () { echo "$HOME"; }
@@ -902,6 +934,8 @@ grep -qx 'echo "${f}${u}"' "$R/root/.profile" && grep -qx 'X="${f}${u}"' "$R/roo
     grep -qx 'command -v "$foo"' "$R/root/.profile" && grep -qx 'case "$TERM" in xterm) echo "$HOME";; esac' "$R/root/.profile" &&
     grep -qx 'case "$TERM" in xterm|"$OTHER") echo ok ;; esac' "$R/root/.profile" &&
     grep -qx 'case "$TERM" in (xterm|"$OTHER") echo ok ;; esac' "$R/root/.profile" &&
+    grep -qx 'case "$TERM" in("$OTHER") echo ok ;; esac' "$R/root/.profile" &&
+    grep -qx 'case "$TERM" in(xterm|"$OTHER") echo ok ;; esac' "$R/root/.profile" &&
     grep -qx '  xterm|"$OTHER")' "$R/root/.profile" &&
     grep -qx '  xterm|$OTHER)' "$R/root/.profile" &&
     grep -qx '  (esac) echo ok ;;' "$R/root/.profile" &&
@@ -911,6 +945,9 @@ grep -qx 'echo "${f}${u}"' "$R/root/.profile" && grep -qx 'X="${f}${u}"' "$R/roo
     grep -qx 'for x do echo "$x"; done' "$R/root/.profile" &&
     grep -qx "alias ll='ls -la'" "$R/root/.profile" &&
     grep -qx "trap 'echo bye' EXIT" "$R/root/.profile" &&
+    grep -qx "  alias ll='ls -la'" "$R/root/.profile" &&
+    grep -qx "  trap 'echo bye' EXIT" "$R/root/.profile" &&
+    grep -qx "  eval 'echo hi'" "$R/root/.profile" &&
     grep -qxF 'echo "${x:-$'\''literal'\''}"' "$R/root/.profile" &&
     grep -qxF 'echo "$'\''literal'\''"' "$R/root/.profile" &&
     grep -qx 'command () { echo "$HOME"; }' "$R/root/.profile" &&

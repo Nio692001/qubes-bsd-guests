@@ -162,7 +162,8 @@ quiet_login() {
 	        if (wmode == 1) {
 	            for_st = 0
 	            if (prefix_cmd == 4) {
-	                if (index(wstrip, "$") > 0 || index(wstrip, "`") > 0 || index(wstrip, bs) > 0 || has_fortune_any(wstrip)) {
+	                if (index(wstrip, "$") > 0 || index(wstrip, "`") > 0 || index(wstrip, bs) > 0 ||
+	                    has_fortune_any(wstrip) || strip_quotes_all(wstrip) ~ /(^|[^A-Za-z0-9_])alias([^A-Za-z0-9_]|$)/) {
 	                    failed = 20
 	                    exit 20
 	                }
@@ -331,7 +332,7 @@ quiet_login() {
 	        }
 	        return 0
 	    }
-	    function scan_state(s, is_login,   len, i, c, aws, top, op2, was_cmdsub, cmdw) {
+	    function scan_state(s, is_login,   len, i, c, aws, top, op2, was_cmdsub, cmdw, nc) {
 	        len = length(s)
 	        code = s
 	        comment = ""
@@ -462,7 +463,11 @@ quiet_login() {
 	                    push_mode("bt", 0, 0)
 	                    i++
 	                } else if (!is_login && c == bs) {
-	                    wstrip = wstrip substr(s, i + 1, 1)
+	                    nc = substr(s, i + 1, 1)
+	                    if (nc == "$" || nc == "`" || nc == dq || nc == bs)
+	                        wstrip = wstrip nc
+	                    else
+	                        wstrip = wstrip bs nc
 	                    i += 2
 	                } else if (c == dq) {
 	                    pop_mode()
@@ -637,6 +642,8 @@ quiet_login() {
 	                i++
 	                continue
 	            } else if (c == "(") {
+	                if (cstate == 11 && wmode == 2)
+	                    finish_word(is_login, top)
 	                if (cstate == 2 && wmode == 0) {
 	                    if (case_sp > 0)
 	                        case_st[case_sp] = 21
@@ -781,7 +788,7 @@ quiet_login() {
 	                i++
 	            }
 	        }
-	        if (!ended_cont && sp > 0 && (prefix_cmd == 4 || prefix_cmd == 5)) {
+	        if (!ended_cont && sp > 0 && mode[sp] != "sub" && (prefix_cmd == 4 || prefix_cmd == 5)) {
 	            failed = 20
 	            exit 20
 	        }
