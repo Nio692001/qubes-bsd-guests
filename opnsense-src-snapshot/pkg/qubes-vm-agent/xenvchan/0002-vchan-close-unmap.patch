@@ -1,6 +1,6 @@
 --- a/tools/libs/vchan/io.c
 +++ b/tools/libs/vchan/io.c
-@@ -361,10 +361,33 @@
+@@ -361,10 +361,35 @@
  {
  	if (!ctrl)
  		return;
@@ -15,24 +15,26 @@
 +	 * the peer frees them while they are still mapped here.  Guard both
 +	 * the buffer pointer and the grant handle on early init failures.
 +	 */
-+	if (ctrl->read.buffer && ctrl->read.order >= PAGE_SHIFT) {
++	if (ctrl->read.buffer && ctrl->read.order >= PAGE_SHIFT &&
++	    ctrl->read.order <= 20) {
 +		if (ctrl->is_server) {
 +			if (ctrl->gntshr)
 +				xengntshr_unshare(ctrl->gntshr, ctrl->read.buffer,
-+				                  1 << (ctrl->read.order - PAGE_SHIFT));
++				                  1UL << (ctrl->read.order - PAGE_SHIFT));
 +		} else if (ctrl->gnttab) {
 +			xengnttab_unmap(ctrl->gnttab, ctrl->read.buffer,
-+			                1 << (ctrl->read.order - PAGE_SHIFT));
++			                1UL << (ctrl->read.order - PAGE_SHIFT));
 +		}
 +	}
-+	if (ctrl->write.buffer && ctrl->write.order >= PAGE_SHIFT) {
++	if (ctrl->write.buffer && ctrl->write.order >= PAGE_SHIFT &&
++	    ctrl->write.order <= 20) {
 +		if (ctrl->is_server) {
 +			if (ctrl->gntshr)
 +				xengntshr_unshare(ctrl->gntshr, ctrl->write.buffer,
-+				                  1 << (ctrl->write.order - PAGE_SHIFT));
++				                  1UL << (ctrl->write.order - PAGE_SHIFT));
 +		} else if (ctrl->gnttab) {
 +			xengnttab_unmap(ctrl->gnttab, ctrl->write.buffer,
-+			                1 << (ctrl->write.order - PAGE_SHIFT));
++			                1UL << (ctrl->write.order - PAGE_SHIFT));
 +		}
 +	}
  	if (ctrl->ring) {

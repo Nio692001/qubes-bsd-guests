@@ -1,0 +1,55 @@
+Subject: [PATCH] vchan: zero-initialize ctrl and guard munmap on failure
+
+libxenvchan_server_init() and libxenvchan_client_init() allocate struct
+libxenvchan with malloc() and leave fields such as xs_path, read.buffer,
+and write.buffer uninitialized on early error paths.  When a subsequent
+grant or event-channel setup step fails and calls libxenvchan_close(),
+close_xs_srv() can dereference an uninitialized xs_path and munmap() can
+run on uninitialized buffer pointers or NULL when read.order >= PAGE_SHIFT.
+
+Use calloc(1, ...) in both init functions and guard the munmap() calls in
+libxenvchan_close() on non-NULL buffers with orders from PAGE_SHIFT through 20.
+
+Base: qubes-core-vchan-xen 462339ee7b81cab34255c3ea73f4de16c45c9892
+Upstream-Status: Pending
+---
+--- a/vchan/init.c
++++ b/vchan/init.c
+@@ -335,7 +335,7 @@ struct libxenvchan *libxenvchan_server_init(struct xentoollog_logger *logger,
+ 	if (left_min > MAX_RING_SIZE || right_min > MAX_RING_SIZE)
+ 		return 0;
+ 
+-	ctrl = malloc(sizeof(*ctrl));
++	ctrl = calloc(1, sizeof(*ctrl));
+ 	if (!ctrl)
+ 		return 0;
+ 
+@@ -413,7 +413,7 @@ fail:
+ struct libxenvchan *libxenvchan_client_init(struct xentoollog_logger *logger,
+                                             int domain, const char* xs_path)
+ {
+-	struct libxenvchan *ctrl = malloc(sizeof(struct libxenvchan));
++	struct libxenvchan *ctrl = calloc(1, sizeof(struct libxenvchan));
+ 	struct xs_handle *xs = NULL;
+ 	char buf[64];
+ 	char *ref;
+--- a/vchan/io.c
++++ b/vchan/io.c
+@@ -361,9 +361,13 @@ void libxenvchan_close(struct libxenvchan *ctrl)
+ {
+ 	if (!ctrl)
+ 		return;
+-	if (ctrl->read.order >= PAGE_SHIFT)
+-		munmap(ctrl->read.buffer, 1 << ctrl->read.order);
++	if (ctrl->read.buffer && ctrl->read.order >= PAGE_SHIFT &&
++	    ctrl->read.order <= 20)
++		munmap(ctrl->read.buffer,
++		       (1UL << (ctrl->read.order - PAGE_SHIFT)) << PAGE_SHIFT);
+-	if (ctrl->write.order >= PAGE_SHIFT)
+-		munmap(ctrl->write.buffer, 1 << ctrl->write.order);
++	if (ctrl->write.buffer && ctrl->write.order >= PAGE_SHIFT &&
++	    ctrl->write.order <= 20)
++		munmap(ctrl->write.buffer,
++		       (1UL << (ctrl->write.order - PAGE_SHIFT)) << PAGE_SHIFT);
+ 	if (ctrl->ring) {
+ 		if (ctrl->is_server) {

@@ -1,6 +1,27 @@
 #!/bin/sh
 # The package installs the kernel. Only an explicit enable selects it at boot.
 # HVM keeps the owner's console. PVH through OvmfXen needs an EFI console.
+# The same script also runs from the package's inline recovery hook.
+# Feed the body to the locked shell so recovery needs no installed helper.
+R=${QUBES_ROOT:-}
+D=$R/var/db/qubes
+for d in "$R/boot" "$R/boot/kernel.qubes" "$R/boot/kernel.qubes.prev" "$R/var" "$R/var/db" "$D" "$R/var/backups" "$R/usr" "$R/usr/local" "$R/usr/local/sbin"; do
+	[ ! -L "$d" ] || { echo "unsafe directory: $d" >&2; exit 1; }
+done
+case ${1:-status} in
+enable|disable)
+	(umask 022 && mkdir -p "$D" "$R/boot") || exit 1
+	lock=$D/fbsd-kernel.lock
+	[ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || exit 1
+	if command -v lockf >/dev/null 2>&1; then
+		set -- lockf -k "$lock" /bin/sh -s -- "$@"
+	else
+		# Linux offline tests use util-linux flock.
+		set -- flock -x "$lock" /bin/sh -s -- "$@"
+	fi ;;
+*) set -- /bin/sh -s -- "$@" ;;
+esac
+exec "$@" <<'LOCKED_KERNEL'
 set -eu
 R=${QUBES_ROOT:-}
 F=$R/boot/loader.conf.local
@@ -138,7 +159,7 @@ render() {
 		while ((r = (getline raw < saved)) > 0) {
 			if (is_qubes(raw)) continue
 			key=getkey(raw)
-			if (mode=="disable") originals[++count]=raw
+			if (mode=="disable") print raw
 			else if (mode=="hvm" && key in console) print raw
 			else remember(raw,key)
 		}
@@ -176,7 +197,6 @@ render() {
 	END {
 		if (blkn) unclosed()
 		if (bad) exit 2
-		for (i=1; i<=count; i++) print originals[i]
 	}' "$input" > "$ft" || die "cannot safely edit $F, check for an unclosed block or run disable"
 }
 
@@ -192,33 +212,65 @@ status() {
 	fi
 }
 
-# Each rename stays on one file system. If the loader rename fails,
-# put both metadata files back, retaining any failed recovery copies.
-save_old() {
-	if [ -f "$1" ]; then
-		old=$(mktemp "$1.old.XXXXXX") || return 1
-		cp -p "$1" "$old" || { remove "$old"; return 1; }
-		echo "$old"
-	fi
+# Publish the complete old state before the first rename. A signal or
+# failed write restores it. After SIGKILL the next writer does the same.
+D=${M%/*}
+journal=$D/fbsd-kernel.pending
+work=; bootwork=
+begin_change() {
+	mkdir "$work/old" || return 1
+	for path in "$M" "$SV" "$F"; do
+		[ ! -f "$path" ] || cp -p "$path" "$work/old/${path##*/}" || return 1
+	done
+	: > "$work/old/ready" || return 1
+	mv "$work/old" "$journal"
 }
-rollback() {
-	if [ -n "$2" ]; then mv -f "$2" "$1" || echo "recover $1 from $2" >&2
-	else remove "$1" || echo "failed to remove $1" >&2; fi
+commit_change() {
+	mv "$journal" "$work/done"
+}
+recover() {
+	[ ! -L "$journal" ] || return 1
+	[ -e "$journal" ] || return 0
+	[ -d "$journal" ] && [ -f "$journal/ready" ] && [ ! -L "$journal/ready" ] || return 1
+	for path in "$M" "$SV" "$F"; do
+		old=$journal/${path##*/}
+		[ ! -L "$old" ] && [ ! -L "$path" ] || return 1
+		[ ! -e "$path" ] || [ -f "$path" ] || return 1
+		if [ -f "$old" ]; then
+			cmp -s "$old" "$path" && continue
+			tmp=$work/restore
+			[ "$path" != "$F" ] || tmp=$bootwork/restore
+			cp -p "$old" "$tmp" && mv -f "$tmp" "$path" || return 1
+		elif [ ! -e "$old" ]; then
+			rm -f "$path" || { echo "CRITICAL: FAILED to remove new $path" >&2; return 1; }
+		else
+			return 1
+		fi
+	done
+	mv "$journal" "$work/recovered"
 }
 cleanup() {
-	for t in "${ft:-}" "${st:-}" "${mt:-}" "${om:-}" "${os:-}"; do
-		[ -z "$t" ] || rm -f "$t" 2>/dev/null || true
-	done
+	trap '' HUP INT TERM
+	if [ -n "$bootwork" ] && ! recover; then
+		echo "CRITICAL: recovery copy kept at $journal" >&2
+	fi
+	[ -z "$bootwork" ] || rm -rf "$bootwork"
+	[ -z "$work" ] || rm -rf "$work"
 }
+case ${1:-status} in
+enable|disable)
+	trap cleanup EXIT
+	trap 'exit 1' HUP INT TERM
+	work=$(mktemp -d "$D/.fbsd.XXXXXX") || exit 1
+	bootwork=$(mktemp -d "$R/boot/.fbsd.XXXXXX") || exit 1
+	recover || exit 1 ;;
+esac
 backup_loader() {
 	[ -f "$F" ] || return 0
 	[ -d "$R/var/backups" ] || ( umask 022 && mkdir -p "$R/var/backups" ) 2>/dev/null || return 1
 	bk=$(mktemp "$R/var/backups/loader.conf.local-$(date +%Y%m%d%H%M%S).XXXXXX" 2>/dev/null) || return 1
 	cp -p "$F" "$bk" 2>/dev/null || { rm -f "$bk" 2>/dev/null || true; return 1; }
 }
-for dir in "$R/boot" "$R/boot/kernel.qubes" "$R/var" "$R/var/db" "$D" "$R/var/backups"; do
-	[ ! -L "$dir" ] || die "unsafe directory: $dir"
-done
 for p in "$F" "$M" "$SV"; do check_reg "$p"; done
 case "${1:-status}" in
 status) [ "$#" -le 1 ] || usage; status; exit 0 ;;
@@ -232,24 +284,13 @@ disable)
 	mode=disable ;;
 *) usage ;;
 esac
-ft=
-st=
-mt=
-om=
-os=
-( umask 022 && mkdir -p "$D" "$R/boot" ) || die "cannot create state directories"
 umask 077
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
-if [ "$mode" = disable ] && [ ! -f "$F" ] && [ ! -s "$SV" ]; then
-	remove "$SV" || die "cannot remove $SV"
-	if [ "${2:-}" != --keep-mark ]; then remove "$M" || die "cannot remove $M"; fi
-	echo "qubes-fbsd-kernel: disabled"
-	exit 0
-fi
-ft=$(mktemp "$F.XXXXXX")
-st=$(mktemp "$SV.XXXXXX")
+ft=$bootwork/loader
+st=$work/saved
+mt=$work/marker
+: > "$st"
 render
+begin_change || die "cannot save boot state"
 if [ "$mode" = disable ]; then
 	if [ ! -f "$F" ] && [ ! -s "$ft" ]; then
 		remove "$ft"; ft=
@@ -269,6 +310,7 @@ if [ "$mode" = disable ]; then
 	fi
 	remove "$SV" || die "cannot remove $SV"
 	if [ "${2:-}" != --keep-mark ]; then remove "$M" || die "cannot remove $M"; fi
+	commit_change || die "cannot commit boot state"
 	echo "qubes-fbsd-kernel: disabled"
 	exit 0
 fi
@@ -284,30 +326,12 @@ fi
 	fi
 	echo "$E"
 } >> "$ft"
-mt=$(mktemp "$M.XXXXXX")
 echo "$mode" > "$mt"
 chmod 600 "$st"
 chmod 644 "$ft" "$mt"
-om=$(save_old "$M")
-os=$(save_old "$SV")
-if ! mv -f "$mt" "$M"; then
-	rollback "$M" "$om"; om=
-	die "cannot install $M"
-fi
-mt=
-if ! mv -f "$st" "$SV"; then
-	rollback "$M" "$om"; om=
-	die "cannot install $SV"
-fi
-st=
-if ! mv -f "$ft" "$F"; then
-	rollback "$M" "$om"; om=
-	rollback "$SV" "$os"; os=
-	die "cannot install $F"
-fi
-ft=
-for old in "$om" "$os"; do
-	if [ -n "$old" ]; then remove "$old" || echo "qubes-fbsd-kernel: WARNING: could not remove backup $old" >&2; fi
-done
-om=; os=
+mv -f "$mt" "$M"
+mv -f "$st" "$SV"
+mv -f "$ft" "$F"
+commit_change || die "cannot commit boot state"
 echo "qubes-fbsd-kernel: enabled ($mode)"
+LOCKED_KERNEL

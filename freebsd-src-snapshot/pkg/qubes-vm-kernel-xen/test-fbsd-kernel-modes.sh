@@ -105,8 +105,12 @@ echo broken > "$M"
 ! hook post-install && [ ! -e "$F" ] && ok "bad marker" || no "bad marker"
 echo hvm > "$M"; cp "$T/orig" "$F"
 hook post-install && grep -Fxq "$k" "$F" && grep -Fxq 'console="comconsole"' "$F" && ok "remember hvm" || no remember
-mkdir -p "$K.prev"; echo prev > "$K.prev/kernel"
+echo module > "$K/pf.ko"; echo hints > "$K/linker.hints"
+hook pre-install || exit 1
 hook pre-deinstall && grep -Fxq "$k" "$F" && ok "keep with prev" || no prev
+echo mismatched > "$K.prev/pf.ko"
+hook pre-deinstall && ! grep -q kernel.qubes "$F" && ok "disable for mismatched module set" || no mismatch
+hook post-install || exit 1
 # 1c: post-deinstall rejects zero-byte prev
 : > "$K.prev/kernel"; rm -f "$K/kernel"
 ! hook post-deinstall && [ ! -e "$K/kernel" ] && ok "post-deinstall rejects 0-byte prev" || no "post-deinstall 0-byte prev"
@@ -146,5 +150,68 @@ q disable && ! grep -q kernel.qubes "$F" && ok "disable ignores symlink kernel" 
 rm -f "$K/kernel" && mv "$K/kernel.real" "$K/kernel"
 rm -f "$F" "$SV" "$M"
 q disable && [ ! -e "$F" ] && ok "disable without loader.conf.local leaves it absent" || no disable-no-loader
+run_mode() { q "$@"; }
+# Exercise the real switch under a signal after each published file.
+echo 'console="old"' > "$F"
+run_mode enable pvh && echo 'console="new"' >> "$F" && run_mode disable &&
+	[ "$(grep '^console=' "$F" | tail -1)" = 'console="new"' ] && ok "newer console wins on disable" || no precedence
+mv "$R/boot" "$R/actual"; ln -s actual "$R/boot"
+if run_mode enable hvm; then no "symlink boot"; else ok "symlink boot refused"; fi
+rm "$R/boot"; mv "$R/actual" "$R/boot"
+mkdir -p "$R/stubs"
+cat > "$R/stubs/mv" <<'MV'
+#!/bin/sh
+for dest; do :; done
+"$REAL_MV" "$@" || exit 1
+if [ "$dest" = "$INTERRUPT" ] && mkdir "$QUBES_ROOT/fired" 2>/dev/null; then
+	kill -"$SIGNAL" "$PPID"
+fi
+MV
+chmod +x "$R/stubs/mv"
+REAL_MV=$(command -v mv); export REAL_MV
+run_mode enable hvm || exit 1
+cp "$F" "$R/before"; cp "$SV" "$R/saved"
+for INTERRUPT in "$M" "$SV" "$F"; do
+	for SIGNAL in TERM KILL; do
+		export INTERRUPT SIGNAL
+		rm -rf "$R/fired"
+		if PATH="$R/stubs:$PATH" run_mode enable pvh || [ ! -d "$R/fired" ]; then
+			no "fault injection $SIGNAL $INTERRUPT"
+			continue
+		fi
+		if [ "$SIGNAL" = KILL ]; then
+			# A fresh invocation recovers the journal before rendering.
+			run_mode enable hvm || exit 1
+		fi
+		cmp -s "$F" "$R/before" && cmp -s "$SV" "$R/saved" && grep -qx hvm "$M" &&
+			ok "$SIGNAL at ${INTERRUPT##*/}" || no "$SIGNAL at ${INTERRUPT##*/}"
+	done
+done
+INTERRUPT=$F; SIGNAL=TERM
+rm -rf "$R/fired"
+! PATH="$R/stubs:$PATH" run_mode disable && [ -d "$R/fired" ] &&
+	cmp -s "$F" "$R/before" && cmp -s "$SV" "$R/saved" && grep -qx hvm "$M" &&
+	ok "interrupted disable restores enabled state" || no "interrupted disable"
+run_mode disable && [ "$(grep '^console=' "$F" | tail -1)" = 'console="new"' ] &&
+	ok "console survives interrupted switches" || no "lost console"
+# Verify that the second writer cannot enter the rename sequence early.
+cat > "$R/stubs/mv" <<'MV'
+#!/bin/sh
+for dest; do :; done
+if [ "$dest" = "$MARKER" ]; then
+	if mkdir "$QUBES_ROOT/first" 2>/dev/null; then
+		sleep 1
+		touch "$QUBES_ROOT/released"
+	elif [ ! -f "$QUBES_ROOT/released" ]; then
+		touch "$QUBES_ROOT/overlap"
+	fi
+fi
+exec "$REAL_MV" "$@"
+MV
+export MARKER=$M
+PATH="$R/stubs:$PATH" run_mode enable hvm & one=$!
+PATH="$R/stubs:$PATH" run_mode enable pvh & two=$!
+wait "$one" && wait "$two" && [ -f "$R/released" ] && [ ! -e "$R/overlap" ] &&
+	ok "mode changes serialized" || no "overlapping mode changes"
 echo "TEST-FBSD-KERNEL-MODES: $pass pass, $fail fail"
 [ "$fail" -eq 0 ]

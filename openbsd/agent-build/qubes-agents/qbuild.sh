@@ -1,5 +1,6 @@
 #!/bin/sh
 # qbuild.sh: build libvchan-xen, qubesdb and the qrexec agent on OpenBSD (lab); static against /root/xl/libxenlab.a
+set -e
 cd "$(dirname "$0")"; R=$PWD; X=/root/xl
 V=$R/qubes-core-vchan-xen/vchan; Q=$R/qubes-core-qubesdb; E=$R/qubes-core-qrexec
 rm -rf o bin; mkdir -p o bin
@@ -21,4 +22,5 @@ k qrexec-agent o/a_qrexec-agent.o o/a_qrexec-agent-data.o
 k qrexec-fork-server o/a_qrexec-fork-server.o o/a_qrexec-agent-data.o
 k qrexec-client-vm o/a_qrexec-client-vm.o o/a_qrexec-agent-data.o
 for t in read write rm multiread list watch; do ln -sf qubesdb-cmd bin/qubesdb-$t; done
-[ $fail = 0 ] && echo qbuild-ok || echo "qbuild: link failures"
+[ $fail = 0 ] || { echo "qbuild: link failures" >&2; exit 1; }
+echo qbuild-ok

@@ -9,7 +9,7 @@
 #  - enable twice: one block each; upgrade to NEW: kernel.pvh.prev kept, still enabled, still v4;
 #  - qubes-opn-netvm refuses, changing nothing, when the kernel booted next has no hotplug_wait;
 #  - disable: the original script back (byte compare), no hotplug block, no kernel.pvh line; delete after enable:
-#    the same, kernel gone. Last line: TEST-KPKG: n pass, m fail.
+#    the same, previous kernel restored. Last line: TEST-KPKG: n pass, m fail.
 set -u
 OLD=$(realpath "${1:?OLD}") || exit 1; NEW=$(realpath "${2:?NEW}") || exit 1; NV=$(realpath "${3:?NETVM}") || exit 1; V4=$(realpath "${4:?V4}") || exit 1
 T=$(mktemp -d "${TMPDIR:-/tmp}/kpkgt.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] || exit 1
@@ -41,6 +41,95 @@ printf 'not a kernel\n' > "$T/nokernel"; touch "$T/.qubes-test-hooks"; QUBES_TES
 [ "$r" = 2 ] && grep -q REFUSED "$T/out" && cmp -s "$S" "$T/s0" && cmp -s "$F" "$T/c0" && ok "qubes-opn-netvm refuses on a kernel without hotplug_wait, nothing changed" || no "refusal rc=$r: $(cat "$T/out")"
 cmp -s "$S" "$T/orig-script" && ! grep -q 'hotplug_wait' "$F" && ! grep -q 'kernel\.pvh' "$F" && ok "disable: the original script back, no hotplug block, no kernel.pvh line" || no "after disable: $(sha256 -q "$S" | cut -c1-8) / $(cat "$F")"
 QUBES_ROOT="$T" "$H" enable >/dev/null 2>&1; pkg -r "$T" delete -y qubes-vm-kernel-opnsense 2>&1 | tail -2
-[ ! -e "$T/boot/kernel.pvh/kernel" ] && cmp -s "$S" "$T/orig-script" && ! grep -q 'kernel\.pvh' "$F" && ! grep -q 'hotplug_wait' "$F" && grep -qx 'vfs.root.mountfrom="ufs:/dev/ufs/OPNsense_Nano"' "$F" && ok "delete after enable: kernel gone, script and conf back (other keys kept)" || no "after delete: $(sha256 -q "$S" | cut -c1-8) / $(cat "$F" | tr '\n' '|')"
-if [ -n "$T" ] && [ "$T" != / ]; then rm -rf "$T"; fi
+[ "$(sha256 -q "$T/boot/kernel.pvh/kernel")" = "$ks" ] &&
+	cmp -s "$T/boot/kernel.pvh/pf.ko" "$T/boot/kernel.pvh.prev/pf.ko" &&
+	cmp -s "$T/boot/kernel.pvh/linker.hints" "$T/boot/kernel.pvh.prev/linker.hints" && cmp -s "$S" "$T/orig-script" && ! grep -q 'kernel\.pvh' "$F" && ! grep -q 'hotplug_wait' "$F" && grep -qx 'vfs.root.mountfrom="ufs:/dev/ufs/OPNsense_Nano"' "$F" && ok "delete after enable: previous kernel and modules restored, script and conf back (other keys kept)" || no "after delete: $(sha256 -q "$S" | cut -c1-8) / $(cat "$F" | tr '\n' '|')"
+scratch=$T/fixtures; PK=$NEW
+# Run the actual manifest hooks with controlled boot identity and time.
+hook() {
+	pkg info -F "$PK" -R --raw-format ucl | awk -v k="$1" '
+	    $0 ~ "^[[:space:]]*" k "[[:space:]]*= *<<EOD" { s=1; next }
+	    s && /^EOD/ { exit }
+	    s { print }' | sed 's/%25/%/g' > "$scratch/hook"
+	[ -s "$scratch/hook" ] && PKG_ROOTDIR="$R" sh "$scratch/hook" > "$scratch/hook.log" 2>&1
+}
+R=$scratch/root; kd=$R/boot/kernel.pvh; pd=$kd.prev
+helper=$R/usr/local/sbin/qubes-opn-kernel
+mkdir -p "$kd" "${helper%/*}" "$R/var/db/qubes" "$scratch/bin" "$scratch/other"
+touch "$R/.qubes-test-hooks" "$scratch/other/.qubes-test-hooks"
+cat > "$scratch/bin/sysctl" <<'SYS'
+#!/bin/sh
+case "$2" in
+kern.bootfile) echo /boot/kernel.pvh/kernel ;;
+kern.boot_id) echo "$STUB_ID" ;;
+kern.version) echo version-1 ;;
+kern.boottime) echo "{ sec = $QUBES_TEST_BOOTTIME, usec = 0 }" ;;
+*) exit 1 ;;
+esac
+SYS
+chmod +x "$scratch/bin/sysctl"
+export PATH="$scratch/bin:$PATH" STUB_ID=first QUBES_TEST_ROOT="$scratch/other"
+export QUBES_TEST_BOOTFILE=/boot/other/kernel QUBES_TEST_BOOTTIME=100 QUBES_TEST_BOOT_ID=wrong
+fixture() {
+	for file in kernel test.ko linker.hints; do echo "$1-$file" > "$kd/$file"; done
+}
+fixture v1
+hook pre-install && [ "$(cat "$pd/kernel")" = v1-kernel ] &&
+	[ "$(cat "$pd/BOOT_ID")" = first ] && ok "unrelated test root ignored" || no "unrelated root"
+fixture v2
+QUBES_TEST_BOOTTIME=9999999999
+hook pre-install && [ "$(cat "$pd/kernel")" = v1-kernel ] &&
+	[ "$(cat "$pd/test.ko")" = v1-test.ko ] && [ "$(cat "$pd/linker.hints")" = v1-linker.hints ] &&
+	ok "double upgrade and clock step preserve booted set" || no "double upgrade"
+rm "$kd/kernel" "$kd/test.ko" "$kd/linker.hints"
+hook post-deinstall && cmp -s "$pd/kernel" "$kd/kernel" && cmp -s "$pd/test.ko" "$kd/test.ko" &&
+	cmp -s "$pd/linker.hints" "$kd/linker.hints" && ok "delete restores matching modules" || no "module restore"
+fixture v3; STUB_ID=second
+cat > "$scratch/bin/cp" <<'CP'
+#!/bin/sh
+exit 1
+CP
+chmod +x "$scratch/bin/cp"
+! hook pre-install && [ "$(cat "$pd/kernel")" = v1-kernel ] && [ "$(cat "$pd/test.ko")" = v1-test.ko ] &&
+	ok "failed staging leaves previous set" || no "atomic staging"
+rm "$scratch/bin/cp"
+export REAL_MV=$(command -v mv) FAIL_DEST=$pd/kernel
+cat > "$scratch/bin/mv" <<'MV'
+#!/bin/sh
+for dest; do :; done
+[ "$dest" != "$FAIL_DEST" ] || exit 1
+exec "$REAL_MV" "$@"
+MV
+chmod +x "$scratch/bin/mv"
+! hook pre-install && [ "$(cat "$pd/kernel")" = v1-kernel ] && [ "$(cat "$pd/test.ko")" = v1-test.ko ] &&
+	[ "$(cat "$pd/BOOT_ID")" = first ] && [ ! -e "$pd/INCOMPLETE" ] &&
+	ok "failed kernel rename rolls back modules" || no "rename rollback"
+rm "$scratch/bin/mv"
+hook pre-install && [ "$(cat "$pd/kernel")" = v3-kernel ] && [ "$(cat "$pd/test.ko")" = v3-test.ko ] &&
+	ok "new boot advances backup" || no "new boot"
+STUB_ID=
+fixture v4
+hook pre-install && [ "$(cat "$pd/BOOT_ID")" = version-1 ] && ok "kern.version fallback" || no "version fallback"
+QUBES_TEST_ROOT=$R
+fixture v5
+hook pre-install && [ ! -e "$pd/BOOT_ID" ] && [ "$(cat "$pd/kernel")" = v5-kernel ] &&
+	ok "explicit test root with alternate bootfile" || no "alternate boot"
+mv "$pd" "$pd.real"; ln -s "$pd.real" "$pd"
+! hook pre-install && ok "linked prev refused" || no "linked prev"
+rm "$pd"; mv "$pd.real" "$pd"
+mv "$R/boot" "$R/real"; ln -s real "$R/boot"
+! hook pre-install && ! hook pre-deinstall && ok "linked boot refused" || no "linked boot"
+rm "$R/boot"; mv "$R/real" "$R/boot"
+echo pvh > "$R/var/db/qubes/opn-kernel.enabled"
+printf '#!/bin/sh\ntouch "%s/ran"\n' "$scratch" > "$scratch/standin"
+chmod +x "$scratch/standin"; ln -s "$scratch/standin" "$helper"
+! hook pre-install && ! hook post-install && ! hook pre-deinstall && [ ! -e "$scratch/ran" ] &&
+	ok "linked helper refused" || no "linked helper"
+rm "$helper"
+rm -rf "$pd"
+echo 'console="old"' > "$R/var/db/qubes/opn-kernel.saved"
+printf '%s\n' 'kernel="kernel.pvh"' 'console="new"' > "$R/boot/loader.conf.local"
+hook pre-deinstall && ! grep -q kernel.pvh "$R/boot/loader.conf.local" &&
+	[ "$(tail -1 "$R/boot/loader.conf.local")" = 'console="new"' ] &&
+	ok "fallback disables and preserves newer assignment" || no "fallback order"
 echo "TEST-KPKG: $pass pass, $fail fail"; [ $fail = 0 ]

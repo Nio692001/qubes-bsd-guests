@@ -31,7 +31,7 @@
 +#else
 +    /*
 +     * No setfsuid(2): act as the user with the effective uid instead.  The
-+     * saved uid stays 0 (setuid root binary), so main() can take root back
++     * saved uid stays 0 (setuid root binary), so the child can take root back
 +     * for chroot(2).
 +     */
 +    if (seteuid(pwd->pw_uid) < 0 || geteuid() != uid)
@@ -51,7 +51,7 @@
      int i, ret;
      int flags = COPY_ALLOW_SYMLINKS | COPY_ALLOW_DIRECTORIES | COPY_ALLOW_NON_CANONICAL_SYMLINKS;
      if (argc < 1)
-@@ -203,8 +219,34 @@
+@@ -203,8 +219,31 @@
      if (chdir(incoming_dir))
          gui_fatal("Error chdir to %s", incoming_dir);
  
@@ -79,14 +79,11 @@
 +                      incoming_dir);
 +#endif
 +    }
-+    /* Take root back for chroot(2) in the child. */
-+    if (seteuid(0) < 0)
-+        gui_fatal("Error restoring root for chroot");
 +#endif
  
      /* parse the input in unprivileged child process, parent will hold root
       * access to unmount incoming dir */
-@@ -212,6 +254,7 @@
+@@ -212,6 +251,7 @@
          case -1:
              gui_fatal("Failed to create new process");
          case 0:
@@ -94,15 +91,19 @@
              if (asprintf(&procdir_path, "/proc/%d/fd", getpid()) < 0) {
                  gui_fatal("Error allocating memory");
              }
-@@ -221,6 +264,7 @@
+@@ -221,6 +261,11 @@
              else
                  set_procfs_fd(procfs_fd);
              free(procdir_path);
++#else
++            /* The waiting parent keeps the caller's effective uid. */
++            if (seteuid(0) < 0)
++                gui_fatal("Error restoring root for chroot");
 +#endif
  
              if (chroot("."))
                  gui_fatal("Error chroot to %s", incoming_dir);
-@@ -234,8 +278,10 @@
+@@ -234,8 +279,10 @@
      if (waitpid(pid, &ret, 0) < 0) {
          gui_fatal("Failed to wait for child process");
      }

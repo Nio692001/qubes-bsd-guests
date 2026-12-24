@@ -7,8 +7,7 @@
 #   C  deinstall: kernel = prev again (15.1.0.1's), the package's files gone, loader.conf untouched
 #   D  OPNsense root (/usr/local/opnsense, /boot/kernel.pvh): refused, nothing installed, its files untouched
 #   E  install on a root without any kernel.qubes, then deinstall: no prev, says so, nothing left behind
-#   F-J the booted-kernel prev cases (see below)
-# R: the kern.boottime parse of the built package against the real sysctl output (not the QUBES_TEST_BOOTTIME stub).
+#   F onward: boot identity, clock steps, module backup and fallback.
 # Last line: TEST-KERN-PKG: n pass, m fail.
 set -u
 P=$(realpath "${1:?usage: test-kern-pkg.sh PKG KERNDIR}") || exit 1
@@ -57,43 +56,114 @@ R=$T/e; root $R
 pkg -r $R add $P > $T/e.log 2>&1 && [ ! -e $R/boot/kernel.qubes.prev ] && pass "E: fresh install, no prev made" || no "E: install"
 pkg -r $R delete -y qubes-vm-kernel-xen > $T/e2.log 2>&1; r=$?
 [ $r = 0 ] && [ ! -e $R/boot/kernel.qubes/kernel ] && grep -q 'no /boot/kernel.qubes.prev/kernel' $T/e2.log && pass "E: deinstall without prev says so" || { no "E: deinstall rc=$r"; cat $T/e2.log; }
-# F-H (2026-12-14, the prev-is-the-booted-kernel fix; QUBES_TEST_BOOTTIME stands in for kern.boottime):
-#   F  two updates without a restart (image kernel booted; 15.1.0.1; then 15.1.0.2): prev stays the image's kernel
-#   G  after a "restart" (a later boot time): the next update moves prev to the kernel that was in place (15.1.0.2)
-#   H  neither kernel.qubes nor prev is the booted kernel (no BOOTTIME record): no error, prev = the replaced kernel as before
-mkdir -p $T/k3 && cp $K/SERIES $K/BUILD.txt $T/k3/ && cp $K/kernel $T/k3/kernel && printf 'yy' >> $T/k3/kernel
-sh $H/build-kern-pkg.sh $T/k3 $T/o3 $V3 | tail -1 | grep -q '^BUILD-KERN-PKG OK' && pass "$V3 built for the restart case" || no "build $V3"
-P3=$T/o3/qubes-vm-kernel-xen-$V3.pkg; K3=$(h $T/k3/kernel)
-R=$T/f; root $R; mkdir -p $R/boot/kernel.qubes; printf 'image kernel F\n' > $R/boot/kernel.qubes/kernel; IMGF=$(h $R/boot/kernel.qubes/kernel)
-sleep 2; BT=$(date +%s); sleep 2
-export QUBES_TEST_BOOTFILE=/boot/kernel.qubes/kernel
-QUBES_TEST_BOOTTIME=$BT pkg -r $R add $P > $T/f1.log 2>&1 && QUBES_TEST_BOOTTIME=$BT pkg -r $R add $P2 > $T/f2.log 2>&1; r=$?
-[ $r = 0 ] && [ "$(h $R/boot/kernel.qubes/kernel)" = "$K2" ] && [ "$(h $R/boot/kernel.qubes.prev/kernel)" = "$IMGF" ] && grep -q 'kept: it is the kernel this qube booted' $T/f2.log && pass "F: two updates without a restart: prev is still the booted image kernel ($(h8 "$IMGF"))" || { no "F: rc=$r kernel=$(h8 "$(h $R/boot/kernel.qubes/kernel)") prev=$(h8 "$(h $R/boot/kernel.qubes.prev/kernel)")"; cat $T/f1.log $T/f2.log; }
-sleep 2; BT2=$(date +%s); sleep 1
-QUBES_TEST_BOOTTIME=$BT2 pkg -r $R add $P3 > $T/g.log 2>&1; r=$?
-[ $r = 0 ] && [ "$(h $R/boot/kernel.qubes/kernel)" = "$K3" ] && [ "$(h $R/boot/kernel.qubes.prev/kernel)" = "$K2" ] && pass "G: after a restart the next update keeps the kernel that ran ($V2, $(h8 "$K2"))" || { no "G: rc=$r kernel=$(h8 "$(h $R/boot/kernel.qubes/kernel)") prev=$(h8 "$(h $R/boot/kernel.qubes.prev/kernel)")"; cat $T/g.log; }
-R=$T/hh; root $R; mkdir -p $R/boot/kernel.qubes $R/boot/kernel.qubes.prev; sleep 2; BT3=$(date +%s); sleep 2
-printf 'replaced since boot\n' > $R/boot/kernel.qubes/kernel; printf 'some old prev\n' > $R/boot/kernel.qubes.prev/kernel; HH=$(h $R/boot/kernel.qubes/kernel)
-QUBES_TEST_BOOTTIME=$BT3 pkg -r $R add $P > $T/hh.log 2>&1; r=$?
-[ $r = 0 ] && [ "$(h $R/boot/kernel.qubes/kernel)" = "$KS" ] && [ "$(h $R/boot/kernel.qubes.prev/kernel)" = "$HH" ] && [ ! -e $R/boot/kernel.qubes.prev/BOOTTIME ] && pass "H: neither is the booted kernel: no error, prev = the replaced kernel, no BOOTTIME claimed" || { no "H: rc=$r prev=$(h8 "$(h $R/boot/kernel.qubes.prev/kernel)")"; cat $T/hh.log; }
-# I  booted from another directory (kern.bootfile /boot/kernel.alt/kernel), two updates: treated as "neither booted":
-#    copy as before (prev = 15.1.0.1), no BOOTTIME, one line saying which kernel booted
-R=$T/ii; root $R; mkdir -p $R/boot/kernel.qubes; printf 'image kernel I\n' > $R/boot/kernel.qubes/kernel; sleep 2; BT4=$(date +%s); sleep 2
-QUBES_TEST_BOOTFILE=/boot/kernel.alt/kernel QUBES_TEST_BOOTTIME=$BT4 pkg -r $R add $P > $T/i1.log 2>&1 && QUBES_TEST_BOOTFILE=/boot/kernel.alt/kernel QUBES_TEST_BOOTTIME=$BT4 pkg -r $R add $P2 > $T/i2.log 2>&1; r=$?
-[ $r = 0 ] && [ "$(h $R/boot/kernel.qubes.prev/kernel)" = "$KS" ] && [ ! -e $R/boot/kernel.qubes.prev/BOOTTIME ] && grep -q 'this qube booted /boot/kernel.alt/kernel, not /boot/kernel.qubes/kernel' $T/i2.log && pass "I: booted another directory: copy as before, says so" || { no "I: rc=$r prev=$(h8 "$(h $R/boot/kernel.qubes.prev/kernel)")"; cat $T/i1.log $T/i2.log; }
-# J  the booted kernel's ctime touched after boot (chmod), no record yet: copied (fails safe) with the note line
-R=$T/jj; root $R; mkdir -p $R/boot/kernel.qubes; printf 'image kernel J\n' > $R/boot/kernel.qubes/kernel; IMGJ=$(h $R/boot/kernel.qubes/kernel); sleep 2; BT5=$(date +%s); sleep 2
-chmod 555 $R/boot/kernel.qubes/kernel
-QUBES_TEST_BOOTTIME=$BT5 pkg -r $R add $P > $T/j.log 2>&1; r=$?
-[ $r = 0 ] && [ "$(h $R/boot/kernel.qubes.prev/kernel)" = "$IMGJ" ] && grep -q 'note: /boot/kernel.qubes/kernel changed since this boot' $T/j.log && pass "J: ctime touched after boot: prev = that kernel, with the note line" || { no "J: rc=$r prev=$(h8 "$(h $R/boot/kernel.qubes.prev/kernel)")"; cat $T/j.log; }
-# R (2026-12-14): verify the package's own kern.boottime parse, cut from
-#    its +MANIFEST, run against the REAL `sysctl -n kern.boottime` (no QUBES_TEST_BOOTTIME): it must give the sec field. The
-#    control shows the earlier unanchored parse ('s/.*sec = ...') gives the usec field on the same output.
-real=$(sysctl -n kern.boottime); want=$(echo "$real" | awk '{ gsub(",", "", $4); print $4 }'); echo "kern.boottime: $real"
-line=$(tar xOf $P +MANIFEST 2>/dev/null | sed 's/\\n/\
-/g' | grep '^bt=' | head -1 | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g')
-got=$(env -u QUBES_TEST_BOOTTIME sh -c "$line; echo \$bt" 2>&1)
-[ -n "$line" ] && [ -n "$want" ] && [ "$got" = "$want" ] && [ "$got" -gt 1000000000 ] 2>/dev/null && pass "R: the shipped parse gives kern.boottime's sec ($got) on the real sysctl output" || no "R: parse [$line] gave [$got], want [$want]"
-old=$(echo "$real" | sed -n 's/.*sec = \([0-9]*\).*/\1/p'); [ "$old" != "$want" ] && pass "R control: the earlier unanchored parse gives [$old] (usec) on the same output" || no "R control: old parse gave [$old]"
+# F-G: two package upgrades in one boot followed by removal.
+# A standalone package owns the modules, so deleting it must restore them.
+R=$T/full; root "$R"; touch "$R/.qubes-test-hooks"
+export QUBES_TEST_ROOT=$R QUBES_TEST_BOOTFILE=/boot/kernel.qubes/kernel QUBES_TEST_BOOT_ID=boot1
+for v in "$VP" "$V2" "$V3"; do
+	d=$T/in-$v; tree=$d/root/boot/kernel.qubes; mkdir -p "$tree"
+	cp "$K/SERIES" "$K/BUILD.txt" "$d/"
+	echo "$v" > "$d/kernel"; cp "$d/kernel" "$tree/kernel"
+	echo "module-$v" > "$tree/pf.ko"; echo "hints-$v" > "$tree/linker.hints"
+	sh "$H/build-kern-pkg.sh" "$d" "$T/full-pkgs" "$v" > "$T/build.log" || exit 1
+	pkg -r "$R" add "$T/full-pkgs/qubes-vm-kernel-xen-$v.pkg" > "$T/add.log" 2>&1 || exit 1
+	if [ "$v" = "$VP" ]; then QUBES_ROOT="$R" "$R/usr/local/sbin/qubes-fbsd-kernel" enable pvh || exit 1; fi
+done
+kd=$R/boot/kernel.qubes
+[ "$(cat "$kd.prev/kernel")" = "$VP" ] && [ "$(cat "$kd.prev/pf.ko")" = "module-$VP" ] &&
+	pass "F: two upgrades preserve first boot" || no "F: double upgrade"
+pkg -r "$R" delete -y qubes-vm-kernel-xen > "$T/delete.log" 2>&1 &&
+	[ "$(cat "$kd/kernel")" = "$VP" ] && [ "$(cat "$kd/pf.ko")" = "module-$VP" ] &&
+	[ "$(cat "$kd/linker.hints")" = "hints-$VP" ] && grep -qx 'kernel="kernel.qubes"' "$R/boot/loader.conf.local" &&
+	pass "G: standalone delete restores matching modules and kernel" || no "G: standalone delete"
+scratch=$T/fixtures; PK=$P
+ok() { pass "$@"; }
+# Run the actual manifest hooks with controlled boot identity and time.
+hook() {
+	pkg info -F "$PK" -R --raw-format ucl | awk -v k="$1" '
+	    $0 ~ "^[[:space:]]*" k "[[:space:]]*= *<<EOD" { s=1; next }
+	    s && /^EOD/ { exit }
+	    s { print }' | sed 's/%25/%/g' > "$scratch/hook"
+	[ -s "$scratch/hook" ] && PKG_ROOTDIR="$R" sh "$scratch/hook" > "$scratch/hook.log" 2>&1
+}
+R=$scratch/root; kd=$R/boot/kernel.qubes; pd=$kd.prev
+helper=$R/usr/local/sbin/qubes-fbsd-kernel
+mkdir -p "$kd" "${helper%/*}" "$R/var/db/qubes" "$scratch/bin" "$scratch/other"
+touch "$R/.qubes-test-hooks" "$scratch/other/.qubes-test-hooks"
+cat > "$scratch/bin/sysctl" <<'SYS'
+#!/bin/sh
+case "$2" in
+kern.bootfile) echo /boot/kernel.qubes/kernel ;;
+kern.boot_id) echo "$STUB_ID" ;;
+kern.version) echo version-1 ;;
+kern.boottime) echo "{ sec = $QUBES_TEST_BOOTTIME, usec = 0 }" ;;
+*) exit 1 ;;
+esac
+SYS
+chmod +x "$scratch/bin/sysctl"
+export PATH="$scratch/bin:$PATH" STUB_ID=first QUBES_TEST_ROOT="$scratch/other"
+export QUBES_TEST_BOOTFILE=/boot/other/kernel QUBES_TEST_BOOTTIME=100 QUBES_TEST_BOOT_ID=wrong
+fixture() {
+	for file in kernel test.ko linker.hints; do echo "$1-$file" > "$kd/$file"; done
+}
+fixture v1
+hook pre-install && [ "$(cat "$pd/kernel")" = v1-kernel ] &&
+	[ "$(cat "$pd/BOOT_ID")" = first ] && ok "unrelated test root ignored" || no "unrelated root"
+fixture v2
+QUBES_TEST_BOOTTIME=9999999999
+hook pre-install && [ "$(cat "$pd/kernel")" = v1-kernel ] &&
+	[ "$(cat "$pd/test.ko")" = v1-test.ko ] && [ "$(cat "$pd/linker.hints")" = v1-linker.hints ] &&
+	ok "double upgrade and clock step preserve booted set" || no "double upgrade"
+rm "$kd/kernel" "$kd/test.ko" "$kd/linker.hints"
+hook post-deinstall && cmp -s "$pd/kernel" "$kd/kernel" && cmp -s "$pd/test.ko" "$kd/test.ko" &&
+	cmp -s "$pd/linker.hints" "$kd/linker.hints" && ok "delete restores matching modules" || no "module restore"
+fixture v3; STUB_ID=second
+cat > "$scratch/bin/cp" <<'CP'
+#!/bin/sh
+exit 1
+CP
+chmod +x "$scratch/bin/cp"
+! hook pre-install && [ "$(cat "$pd/kernel")" = v1-kernel ] && [ "$(cat "$pd/test.ko")" = v1-test.ko ] &&
+	ok "failed staging leaves previous set" || no "atomic staging"
+rm "$scratch/bin/cp"
+export REAL_MV=$(command -v mv) FAIL_DEST=$pd/kernel
+cat > "$scratch/bin/mv" <<'MV'
+#!/bin/sh
+for dest; do :; done
+[ "$dest" != "$FAIL_DEST" ] || exit 1
+exec "$REAL_MV" "$@"
+MV
+chmod +x "$scratch/bin/mv"
+! hook pre-install && [ "$(cat "$pd/kernel")" = v1-kernel ] && [ "$(cat "$pd/test.ko")" = v1-test.ko ] &&
+	[ "$(cat "$pd/BOOT_ID")" = first ] && [ ! -e "$pd/INCOMPLETE" ] &&
+	ok "failed kernel rename rolls back modules" || no "rename rollback"
+rm "$scratch/bin/mv"
+hook pre-install && [ "$(cat "$pd/kernel")" = v3-kernel ] && [ "$(cat "$pd/test.ko")" = v3-test.ko ] &&
+	ok "new boot advances backup" || no "new boot"
+STUB_ID=
+fixture v4
+hook pre-install && [ "$(cat "$pd/BOOT_ID")" = version-1 ] && ok "kern.version fallback" || no "version fallback"
+QUBES_TEST_ROOT=$R
+fixture v5
+hook pre-install && [ ! -e "$pd/BOOT_ID" ] && [ "$(cat "$pd/kernel")" = v5-kernel ] &&
+	ok "explicit test root with alternate bootfile" || no "alternate boot"
+mv "$pd" "$pd.real"; ln -s "$pd.real" "$pd"
+! hook pre-install && ok "linked prev refused" || no "linked prev"
+rm "$pd"; mv "$pd.real" "$pd"
+mv "$R/boot" "$R/real"; ln -s real "$R/boot"
+! hook pre-install && ! hook pre-deinstall && ok "linked boot refused" || no "linked boot"
+rm "$R/boot"; mv "$R/real" "$R/boot"
+echo pvh > "$R/var/db/qubes/fbsd-kernel.enabled"
+printf '#!/bin/sh\ntouch "%s/ran"\n' "$scratch" > "$scratch/standin"
+chmod +x "$scratch/standin"; ln -s "$scratch/standin" "$helper"
+! hook pre-install && ! hook post-install && ! hook pre-deinstall && [ ! -e "$scratch/ran" ] &&
+	ok "linked helper refused" || no "linked helper"
+rm "$helper"
+rm -rf "$pd"
+echo 'console="old"' > "$R/var/db/qubes/fbsd-kernel.saved"
+printf '%s\n' 'kernel="kernel.qubes"' 'console="new"' > "$R/boot/loader.conf.local"
+hook pre-deinstall && ! grep -q kernel.qubes "$R/boot/loader.conf.local" &&
+	[ "$(tail -1 "$R/boot/loader.conf.local")" = 'console="new"' ] &&
+	ok "fallback disables and preserves newer assignment" || no "fallback order"
 echo "TEST-KERN-PKG: $ok pass, $bad fail"
 [ "$bad" -eq 0 ]

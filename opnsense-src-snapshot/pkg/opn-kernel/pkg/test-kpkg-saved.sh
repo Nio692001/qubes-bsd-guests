@@ -190,13 +190,17 @@ env PATH="$T/stub:$PATH" QUBES_TEST_ROOT="$T" QUBES_VIRT_MODE=pvh QUBES_ROOT="$T
 [ $g8rc -ne 0 ] && cmp -s "$F" "$T/after_en" && cmp -s "$SV" "$T/sv_orig" && [ ! -e "$F.qtmp" ] && [ ! -e "$F.qtmp2" ] && [ ! -e "$F.qmoved" ] && ok "G8 disable chmod failure fails before replacing loader and keeps saved intact" || no "G8 rc=$g8rc $(ls -a "$T/boot")"
 clean_t
 
-# G9: enable rollback mv failure keeps $SV.qbak intact and reports recovery path explicitly
+# G9: rollback failure keeps the journal intact and reports its location
 mk "$K1" "$M1" "$HI"; q enable; cp -p "$F" "$T/after_en"; cp -p "$SV" "$T/sv_orig"
+journal=$T/var/db/qubes/opn-kernel.pending
+echo 'kernel="added"' >> "$F"; cp -p "$F" "$T/after_en"
 mkdir -p "$T/stub"
-printf '#!/bin/sh\nfor a in "$@"; do case "$a" in */loader.conf.local|*.qbak) exit 1 ;; esac; done\nexec "%s" "$@"\n' "$REAL_MV" > "$T/stub/mv"
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in */loader.conf.local|*/restore) exit 1 ;; esac; done\nexec "%s" "$@"\n' "$REAL_MV" > "$T/stub/mv"
 chmod 755 "$T/stub/mv"
 env PATH="$T/stub:$PATH" QUBES_TEST_ROOT="$T" QUBES_VIRT_MODE=pvh QUBES_ROOT="$T" "$H" enable > "$T/g9.out" 2>&1; g9rc=$?
-[ $g9rc -ne 0 ] && cmp -s "$F" "$T/after_en" && [ -f "$SV.qbak" ] && cmp -s "$SV.qbak" "$T/sv_orig" && [ ! -e "$F.qtmp" ] && grep -qF "recovery copy kept at $SV.qbak" "$T/g9.out" && ok "G9 failed rollback preserves .qbak recovery copy and reports path" || no "G9 rc=$g9rc $(lines "$T/g9.out")"
+[ $g9rc -ne 0 ] && cmp -s "$F" "$T/after_en" && cmp -s "$journal/opn-kernel.saved" "$T/sv_orig" &&
+	grep -qF "recovery copy kept at $journal" "$T/g9.out" && q disable && [ ! -e "$journal" ] &&
+	[ "$(grep -c '^kernel="added"$' "$F")" = 1 ] && ok "G9 failed rollback preserves a recoverable journal" || no "G9 rc=$g9rc $(lines "$T/g9.out")"
 clean_t
 
 # G10: post-install failure propagation on remembered pvh mode and non-refusal hvm error
@@ -543,8 +547,7 @@ if q enable pvh; then
 		   grep -qx 'kernel="kernel.pvh"' "$F" && grep -qx 'console="efi"' "$F" && grep -qxF "$OB" "$F" && grep -qxF "$MR" "$F" && \
 		   [ "$(cat "$SV" 2>/dev/null)" = "$(printf '%s\n%s\n%s' 'kernel="kernel.2611r"' 'kernel="kernel.old"' 'kernel="kernel.2611r"')" ]; then
 			env QUBES_TEST_ROOT="$T" QUBES_VIRT_MODE=pvh pkg -r "$T" add -f -M "$NEW" > "$T/g22a.add2" 2>&1; g22a2rc=$?
-			if [ $g22a2rc -eq 0 ] && [ -f "$T/boot/kernel.pvh.prev/kernel" ] && \
-			   grep -qF 'the kernel it replaces is kept as /boot/kernel.pvh.prev/kernel' "$T/g22a.add2" && \
+			if [ $g22a2rc -eq 0 ] && [ ! -e "$T/boot/kernel.pvh.prev/kernel" ] && \
 			   grep -qF 'qubes-opn-kernel: enabled (pvh):' "$T/g22a.add2" && \
 			   grep -qx 'kernel="kernel.pvh"' "$F" && grep -qx 'console="efi"' "$F" && grep -qxF "$OB" "$F" && grep -qxF "$MR" "$F" && \
 			   [ "$(cat "$SV" 2>/dev/null)" = "$(printf '%s\n%s\n%s' 'kernel="kernel.2611r"' 'kernel="kernel.old"' 'kernel="kernel.2611r"')" ]; then

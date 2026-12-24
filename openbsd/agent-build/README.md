@@ -8,7 +8,7 @@ copied beside the three source trees.
 |---|---|---|
 | `qubes-core-qrexec/` | 662cbf08 | `common/qrexec-bsd/series/qubes-core-qrexec` 0001–0008 |
 | `qubes-core-qubesdb/` | 54ce9b26 | `common/qrexec-bsd/series/qubes-core-qubesdb` 0001–0002 |
-| `qubes-core-vchan-xen/` | 462339ee | Apply the 0002 fix to its own vchan sources as described below |
+| `qubes-core-vchan-xen/` | 462339ee | Apply the standalone patch below |
 | `/root/xl/` | Xen 4.20.1 | `xen-libs/build.sh`, the `xenctrl.h` stub and patched Xen headers and sources |
 
 ## Patch both vchan copies before compiling
@@ -28,15 +28,14 @@ copied beside the three source trees.
 
 2. `qubes-agents/qbuild.sh` compiles a separate `vchan/init.c` and `vchan/io.c`
    into `o/libq.a`, linked before `libxenlab.a`. From the staging directory,
-   apply the same change to the Qubes copy.
+   apply the standalone patch pinned to qubes-core-vchan-xen
+   `462339ee7b81cab34255c3ea73f4de16c45c9892` in `openbsd/pins/qubes-core.pin`.
 
-       (cd qubes-core-vchan-xen && patch -p3 < "$P"/0002-*.patch)
+       (cd qubes-core-vchan-xen && patch -p1 < "$P/../qubes-agents/0002-vchan-guard-close.patch")
 
-   Check both trees for rejected hunks. If the Qubes sources differ, match the
-   changes in the corresponding functions before building. Both initializers
-   must zero the control structure with `calloc`, and both `munmap` calls in
-   `libxenvchan_close` must check the buffer pointer. This protects cleanup
-   after an early initialization error.
+   Stop on rejected hunks in either tree. Both initializers must zero the
+   control structure with `calloc`. Cleanup checks both buffer pointers and
+   limits each order to `PAGE_SHIFT` through 20 before computing lengths.
 
 3. From the staging directory, build the libraries and agents in order.
 

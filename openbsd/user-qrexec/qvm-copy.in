@@ -25,7 +25,7 @@ esac
 usage() {
     echo "usage: ${0##*/} [--without-progress] [--ignore-symlinks] FILE [FILE ...]"
     echo "  --no-ignore-symlinks  Do not ignore symbolic links (default)."
-    echo "  --ignore-symlinks     Ignore symbolic links."
+    echo "  --ignore-symlinks     Ignore symbolic links (copy only)."
     echo "  --with-progress       Show a progress indicator (default)."
     echo "  --without-progress    Do not show a progress indicator."
     echo "  -h, --help            Show this message and exit."
@@ -50,6 +50,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ $# -ge 1 ] || usage 1 >&2
+
+if [ "$op" = move ] && [ -n "$ign" ]; then
+    echo "qvm-move: --ignore-symlinks would remove files excluded from transfer" >&2
+    exit 1
+fi
 
 # strip one trailing slash from each source, as upstream's "${@%/}"
 n=$#
@@ -91,6 +96,9 @@ else
 fi
 
 if [ "$rc" -eq 0 ] && [ "$op" = move ]; then
-    rm -rf -- "$@"
+    rm -rf -- "$@" || {
+        rc=$?
+        echo "qvm-move: transfer succeeded but source removal failed" >&2
+    }
 fi
 exit "$rc"

@@ -1,6 +1,6 @@
 --- a/qrexec-lib/pack.c	2026-12-11 17:55:12.818384807 -0800
 +++ b/qrexec-lib/pack.c	2026-12-11 17:55:19.728384619 -0800
-@@ -32,6 +32,44 @@
+@@ -32,6 +32,49 @@
      exit(1);
  }
  
@@ -16,16 +16,21 @@
 +#ifndef __linux__
 +/*
 + * The receiver reports its status as a Linux errno (a BSD receiver maps its
-+ * own numbers to Linux ones before sending, see unpack.c).  Numbers 1-34 are
++ * own numbers to Linux ones before sending, see unpack.c).  Numbers 1-34 except 11 are
 + * the same on Linux and the BSDs; map back the others a receiver can send,
 + * and anything else to EIO, so strerror() never prints an unrelated message.
 + */
 +static int errno_from_linux(int code)
 +{
++    if (code < 0)
++        return EIO;
++    if (code == 11)
++        return EAGAIN;
++    if (code == 35)
++        return EDEADLK;
 +    if (code <= 34)
 +        return code;
 +    switch (code) {
-+    case 11:  return EAGAIN;
 +    case 36:  return ENAMETOOLONG;
 +    case 38:  return ENOSYS;
 +    case 39:  return ENOTEMPTY;
@@ -45,7 +50,7 @@
  static int write_all_with_crc(int fd, const void *buf, int size)
  {
      crc32_sum = Crc32_ComputeBuf(crc32_sum, buf, size);
-@@ -98,6 +136,7 @@
+@@ -98,6 +141,7 @@
      /* sanitize the remote filename */
      sanitize_remote_filename(last_filename);
  

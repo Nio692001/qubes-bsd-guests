@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: UberFubar <Nio692001@users.noreply.github.com>
+From: UberFubar <qubes-bsd-guests@users.noreply.invalid>
 Subject: [PATCH] tools/libs: OpenBSD backends for evtchn and gnttab, and the xen/sys ioctl headers
 Upstream-Status: Inappropriate [lab; pairs with the xendev patches in openbsd/kernel-patches]
 
@@ -131,7 +131,7 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 +#include <sys/ioccom.h>
 +
 +#define XENGNT_NONOTIFY		0xffffffffU
-+#define XENGNT_MAXPAGES		1024	/* per request */
++#define XENGNT_MAXPAGES		98304	/* per request */
 +
 +#define XENGNT_F_RO		0x0001	/* map: read-only; alloc: peer reads */
 +
@@ -322,7 +322,7 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 + */
 --- a/tools/libs/gnttab/openbsd.c
 +++ b/tools/libs/gnttab/openbsd.c
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,184 @@
 +/*
 + * libxengnttab back end for OpenBSD's /dev/xen/gntdev (lab).
 + *
@@ -340,6 +340,7 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 +#include <sys/ioctl.h>
 +#include <sys/mman.h>
 +
++#include <xen/xen.h>
 +#include <xen/sys/gntdev.h>
 +
 +#include "private.h"
@@ -378,6 +379,11 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 +    struct xengnt_map gm;
 +    uint32_t i;
 +
++    if ( count == 0 || !domids || domids[0] >= DOMID_SELF )
++    {
++        errno = EINVAL;
++        return NULL;
++    }
 +    /* One peer per mapping; that is all vchan and Qubes use. */
 +    if ( !(flags & XENGNTTAB_GRANT_MAP_SINGLE_DOMAIN) )
 +        for ( i = 1; i < count; i++ )
@@ -392,7 +398,7 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 +    gm.gm_count = count;
 +    gm.gm_domid = domids[0];
 +    gm.gm_flags = (prot & PROT_WRITE) ? 0 : XENGNT_F_RO;
-+    gm.gm_notify_off = notify_offset < GNT_PAGE * count ?
++    gm.gm_notify_off = notify_offset < (uint64_t)count * GNT_PAGE ?
 +        notify_offset : XENGNT_NONOTIFY;
 +    gm.gm_notify_port = notify_port == (evtchn_port_t)-1 ?
 +        XENGNT_NONOTIFY : notify_port;
@@ -408,7 +414,7 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 +                       void *start_address,
 +                       uint32_t count)
 +{
-+    return munmap(start_address, count * GNT_PAGE);
++    return munmap(start_address, (size_t)count * GNT_PAGE);
 +}
 +
 +int osdep_gnttab_grant_copy(xengnttab_handle *xgt,
@@ -444,7 +450,7 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 +{
 +    struct xengnt_alloc ga;
 +
-+    if ( count <= 0 )
++    if ( count <= 0 || domid >= DOMID_SELF )
 +    {
 +        errno = EINVAL;
 +        return NULL;
@@ -454,7 +460,7 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 +    ga.ga_count = count;
 +    ga.ga_domid = domid;
 +    ga.ga_flags = writable ? 0 : XENGNT_F_RO;
-+    ga.ga_notify_off = notify_offset < GNT_PAGE * (uint32_t)count ?
++    ga.ga_notify_off = notify_offset < (uint64_t)count * GNT_PAGE ?
 +        notify_offset : XENGNT_NONOTIFY;
 +    ga.ga_notify_port = notify_port == (evtchn_port_t)-1 ?
 +        XENGNT_NONOTIFY : notify_port;
@@ -469,7 +475,7 @@ libxenevtchn and libxengnttab backends for the OpenBSD xendev pseudo-device (/de
 +int osdep_gntshr_unshare(xengntshr_handle *xgs,
 +                         void *start_address, uint32_t count)
 +{
-+    return munmap(start_address, count * GNT_PAGE);
++    return munmap(start_address, (size_t)count * GNT_PAGE);
 +}
 +
 +/* Linux dmabuf interfaces: not available. */

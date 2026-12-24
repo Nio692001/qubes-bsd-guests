@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: UberFubar <Nio692001@users.noreply.github.com>
+From: UberFubar <qubes-bsd-guests@users.noreply.invalid>
 Date: Tue, 24 Nov 2026 04:44:38 -0800
 Subject: [PATCH] agent: run services as the target user without PAM; find su
  on the BSDs
@@ -21,11 +21,10 @@ including the sockaddr_un length fix (0007) that outgoing calls need.
 
 Upstream-Status: Pending [not yet submitted upstream]
 ---
- agent/qrexec-agent.c | 41 +++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 39 insertions(+), 2 deletions(-)
+ agent/qrexec-agent.c | 71 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 69 insertions(+), 2 deletions(-)
 
 diff --git a/agent/qrexec-agent.c b/agent/qrexec-agent.c
-index ae3aa0c..3609036 100644
 --- a/agent/qrexec-agent.c
 +++ b/agent/qrexec-agent.c
 @@ -34,6 +34,9 @@
@@ -38,9 +37,25 @@ index ae3aa0c..3609036 100644
  #include <grp.h>
  #include <sys/stat.h>
  #include <assert.h>
-@@ -354,11 +357,45 @@ error:
+@@ -354,11 +357,75 @@ error:
  #else
-+    (void)setsid();
++    if (setsid() == -1) {
++        PERROR("setsid");
++        exit(QREXEC_EXIT_PROBLEM);
++    }
++    /* Drop the daemon environment before login class or su setup. */
++    size_t n = 0;
++    for (char **e = environ; *e; ++e)
++        if (strncmp(*e, "QREXEC_", 7) == 0)
++            ++n;
++    char **clean = calloc(n + 1, sizeof(*clean));
++    if (!clean)
++        exit(QREXEC_EXIT_PROBLEM);
++    n = 0;
++    for (char **e = environ; *e; ++e)
++        if (strncmp(*e, "QREXEC_", 7) == 0)
++            clean[n++] = *e;
++    environ = clean;
      /* call QUBESRPC if requested */
      if (prog) {
 +        /*
@@ -53,22 +68,36 @@ index ae3aa0c..3609036 100644
 +            LOG(ERROR, "user %s does not exist", user);
 +            exit(QREXEC_EXIT_PROBLEM);
 +        }
-+        if (pw->pw_uid != getuid()) {
++        /* getpwnam storage may be reused during login/group lookup. */
++        struct passwd target = *pw;
++        target.pw_name = strdup(pw->pw_name);
++        target.pw_dir = strdup(pw->pw_dir);
++        target.pw_shell = strdup(pw->pw_shell && *pw->pw_shell ?
++                                 pw->pw_shell : "/bin/sh");
++        if (!target.pw_name || !target.pw_dir || !target.pw_shell)
++            exit(QREXEC_EXIT_PROBLEM);
 +#ifdef __OpenBSD__
-+            if (setusercontext(NULL, pw, pw->pw_uid, LOGIN_SETALL) != 0) {
++        target.pw_class = strdup(pw->pw_class ? pw->pw_class : "");
++        target.pw_gecos = strdup(pw->pw_gecos ? pw->pw_gecos : "");
++        target.pw_passwd = strdup(pw->pw_passwd ? pw->pw_passwd : "");
++        if (!target.pw_class || !target.pw_gecos || !target.pw_passwd)
++            exit(QREXEC_EXIT_PROBLEM);
++        if (setusercontext(NULL, &target, target.pw_uid, LOGIN_SETALL) != 0) {
 +#else
-+            if (initgroups(pw->pw_name, pw->pw_gid) != 0 ||
-+                setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
++        if (initgroups(target.pw_name, target.pw_gid) != 0 ||
++            setgid(target.pw_gid) != 0 || setuid(target.pw_uid) != 0) {
 +#endif
-+                PERROR("switching to the target user");
-+                exit(QREXEC_EXIT_PROBLEM);
-+            }
++            PERROR("switching to the target user");
++            exit(QREXEC_EXIT_PROBLEM);
 +        }
-+        setenv("HOME", pw->pw_dir, 1);
-+        setenv("USER", pw->pw_name, 1);
-+        setenv("LOGNAME", pw->pw_name, 1);
-+        setenv("SHELL", pw->pw_shell, 1);
-+        if (chdir(pw->pw_dir) != 0 && chdir("/") != 0)
++        if (setenv("HOME", target.pw_dir, 1) != 0 ||
++            setenv("USER", target.pw_name, 1) != 0 ||
++            setenv("LOGNAME", target.pw_name, 1) != 0 ||
++            setenv("SHELL", target.pw_shell, 1) != 0) {
++            PERROR("setting login environment");
++            exit(QREXEC_EXIT_PROBLEM);
++        }
++        if (chdir(target.pw_dir) != 0 && chdir("/") != 0)
 +            exit(QREXEC_EXIT_PROBLEM);
          /* Set up environment variables for a login session. */
          exec_qubes_rpc2(prog, cmd, environ, true);

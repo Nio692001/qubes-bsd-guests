@@ -129,5 +129,77 @@ perm() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 [ "$(perm "$T/var/db/qubes")" = 755 ] && [ "$(perm "$M")" = 644 ] && [ "$(perm "$SV")" = 600 ] &&
 	ok "M14 fresh root: /var/db/qubes 755, enabled 644, saved 600" ||
 	no "M14 perms dir=$(perm "$T/var/db/qubes" 2>/dev/null) m=$(perm "$M" 2>/dev/null) sv=$(perm "$SV" 2>/dev/null)"
+mk "$K1" "$CC" "$HI"
+R=$T
+run_mode() { q hvm "$@"; }
+mkdir "$T/other"; touch "$T/other/.qubes-test-hooks"
+printf '#!/bin/sh\nexit 0\n' > "$T/sysctl"; chmod +x "$T/sysctl"
+PATH="$T:$PATH" QUBES_ROOT="$T" QUBES_TEST_ROOT="$T/other" QUBES_VIRT_MODE=pvh "$T/usr/local/sbin/qubes-opn-kernel" enable >"$T/log" 2>&1 &&
+	grep -qx hvm "$M" && ok "other test root ignored" || no "other root"
+rm "$T/.qubes-test-hooks"; ln -s other/.qubes-test-hooks "$T/.qubes-test-hooks"
+PATH="$T:$PATH" q pvh enable && grep -qx hvm "$M" && ok "linked hook ignored" || no "linked hook"
+run_mode disable || exit 1
+# Exercise the real switch under a signal after each published file.
+echo 'console="old"' > "$F"
+run_mode enable pvh && echo 'console="new"' >> "$F" && run_mode disable &&
+	[ "$(grep '^console=' "$F" | tail -1)" = 'console="new"' ] && ok "newer console wins on disable" || no precedence
+mv "$R/boot" "$R/actual"; ln -s actual "$R/boot"
+if run_mode enable hvm; then no "symlink boot"; else ok "symlink boot refused"; fi
+rm "$R/boot"; mv "$R/actual" "$R/boot"
+mkdir -p "$R/stubs"
+cat > "$R/stubs/mv" <<'MV'
+#!/bin/sh
+for dest; do :; done
+"$REAL_MV" "$@" || exit 1
+if [ "$dest" = "$INTERRUPT" ] && mkdir "$QUBES_ROOT/fired" 2>/dev/null; then
+	kill -"$SIGNAL" "$PPID"
+fi
+MV
+chmod +x "$R/stubs/mv"
+REAL_MV=$(command -v mv); export REAL_MV
+run_mode enable hvm || exit 1
+cp "$F" "$R/before"; cp "$SV" "$R/saved"
+for INTERRUPT in "$M" "$SV" "$F"; do
+	for SIGNAL in TERM KILL; do
+		export INTERRUPT SIGNAL
+		rm -rf "$R/fired"
+		if PATH="$R/stubs:$PATH" run_mode enable pvh || [ ! -d "$R/fired" ]; then
+			no "fault injection $SIGNAL $INTERRUPT"
+			continue
+		fi
+		if [ "$SIGNAL" = KILL ]; then
+			# A fresh invocation recovers the journal before rendering.
+			run_mode enable hvm || exit 1
+		fi
+		cmp -s "$F" "$R/before" && cmp -s "$SV" "$R/saved" && grep -qx hvm "$M" &&
+			ok "$SIGNAL at ${INTERRUPT##*/}" || no "$SIGNAL at ${INTERRUPT##*/}"
+	done
+done
+INTERRUPT=$F; SIGNAL=TERM
+rm -rf "$R/fired"
+! PATH="$R/stubs:$PATH" run_mode disable && [ -d "$R/fired" ] &&
+	cmp -s "$F" "$R/before" && cmp -s "$SV" "$R/saved" && grep -qx hvm "$M" &&
+	ok "interrupted disable restores enabled state" || no "interrupted disable"
+run_mode disable && [ "$(grep '^console=' "$F" | tail -1)" = 'console="new"' ] &&
+	ok "console survives interrupted switches" || no "lost console"
+# Verify that the second writer cannot enter the rename sequence early.
+cat > "$R/stubs/mv" <<'MV'
+#!/bin/sh
+for dest; do :; done
+if [ "$dest" = "$MARKER" ]; then
+	if mkdir "$QUBES_ROOT/first" 2>/dev/null; then
+		sleep 1
+		touch "$QUBES_ROOT/released"
+	elif [ ! -f "$QUBES_ROOT/released" ]; then
+		touch "$QUBES_ROOT/overlap"
+	fi
+fi
+exec "$REAL_MV" "$@"
+MV
+export MARKER=$M
+PATH="$R/stubs:$PATH" run_mode enable hvm & one=$!
+PATH="$R/stubs:$PATH" run_mode enable pvh & two=$!
+wait "$one" && wait "$two" && [ -f "$R/released" ] && [ ! -e "$R/overlap" ] &&
+	ok "mode changes serialized" || no "overlapping mode changes"
 clean_t
 echo "TEST-OPN-KERNEL-MODES: $pass pass, $fail fail"; [ $fail = 0 ]
