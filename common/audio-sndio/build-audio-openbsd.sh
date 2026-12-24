@@ -27,8 +27,10 @@ cc $CF -DBACKEND_VMM_xen -c $Q/client/qdb-client.c -o o/qdbc.o
 ar rcs lib/libvchan-xen.a o/v_*.o; ar rcs lib/libqubesdb.a o/qdbc.o; cp xl/libxenlab.a lib/
 cd $B && rm -rf sndio && tar xzf up/sndio-602b48f5.tar.gz && cd sndio
 patch -p1 -s < ../qubes-audio-bsd/sndio-qubes-device.patch
+cp ../qubes-audio-bsd/libsndio/sio_qubes.c libsndio/sio_qubes.c
+cmp -s ../qubes-audio-bsd/libsndio/sio_qubes.c libsndio/sio_qubes.c
 sed -i 's|ldadd="$ldadd -lvchan-xen -lqubesdb"|ldadd="$ldadd -lvchan-xen -lqubesdb -lxenlab -lpthread"|' configure
-./configure --enable-static --enable-qubes --privsep-user=root --prefix=/usr/local
+./configure --enable-static --enable-qubes --prefix=/usr/local
 make CFLAGS="-O2 -I$V -I$Q/include -I$A/compat -I$X/include" LDFLAGS="-L$A/lib" > ../build-obsd.log 2>&1
 ls -l sndiod/sndiod && echo build-audio-ok
 # Image: copy a template image, vnconfig, mount 'a', then

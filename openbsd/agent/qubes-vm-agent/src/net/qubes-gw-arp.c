@@ -1,6 +1,6 @@
 /* qubes-gw-arp (Development, 2026-12-14): pin a Qubes client's IPv4 gateway as a permanent ARP entry on its
- * uplink, as upstream setup-ip does with "ip neigh ... nud permanent" (the netvm side of a Qubes vif is always
- * fe:ff:ff:ff:ff:ff). OpenBSD's arp(8) cannot do this next to a /32 address: "arp -s" needs a route to the
+ * uplink, as upstream setup-ip does with "ip neigh ... nud permanent" (the netvm side of a Qubes vif uses
+ * the fixed Xen backend link address). OpenBSD's arp(8) cannot do this next to a /32 address: "arp -s" needs a route to the
  * gateway, and on the static host route that "route add -link -iface" makes it fails with "File exists"
  * (qubes-setup-network v1-v7 left the gateway (incomplete) and so depended on the netvm answering ARP; an
  * OpenBSD net qube whose own netvm did not answer forwarded nothing: packaging's 0.1.6.15 gate v3.1).
@@ -18,9 +18,16 @@
 #include <netinet/if_ether.h>
 #include <arpa/inet.h>
 #include <err.h>
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef ROUNDUP
+#define ROUNDUP(a) \
+	((a) > 0 ? (1 + (((a) - 1) | (sizeof(long) - 1))) : sizeof(long))
+#endif
 
 int
 main(int argc, char **argv)
@@ -30,7 +37,8 @@ main(int argc, char **argv)
 	struct sockaddr_dl sdl;
 	struct ether_addr *ea;
 	unsigned int idx;
-	int s, l;
+	size_t dst_step, sdl_step, total;
+	int s;
 	char *p;
 
 	if (argc != 4)
@@ -40,18 +48,22 @@ main(int argc, char **argv)
 	dst.sin_family = AF_INET;
 	if (inet_pton(AF_INET, argv[1], &dst.sin_addr) != 1)
 		errx(2, "bad address %s", argv[1]);
-	if ((idx = if_nametoindex(argv[2])) == 0)
+	if ((idx = if_nametoindex(argv[2])) == 0 || idx > UINT16_MAX)
 		errx(1, "no interface %s", argv[2]);
 	if ((ea = ether_aton(argv[3])) == NULL)
 		errx(2, "bad MAC %s", argv[3]);
 	memset(&sdl, 0, sizeof(sdl));
 	sdl.sdl_len = sizeof(sdl);
 	sdl.sdl_family = AF_LINK;
-	sdl.sdl_index = idx;
+	sdl.sdl_index = (uint16_t)idx;
 	sdl.sdl_type = IFT_ETHER;
 	sdl.sdl_alen = ETHER_ADDR_LEN;
 	memcpy(LLADDR(&sdl), ea, ETHER_ADDR_LEN);
 
+	dst_step = ROUNDUP(sizeof(dst));
+	sdl_step = ROUNDUP(sizeof(sdl));
+	if (dst_step + sdl_step > sizeof(m.buf))
+		errx(1, "routing message too large");
 	memset(&m, 0, sizeof(m));
 	m.h.rtm_version = RTM_VERSION;
 	m.h.rtm_type = RTM_ADD;
@@ -59,19 +71,26 @@ main(int argc, char **argv)
 	m.h.rtm_inits = RTV_EXPIRE;
 	m.h.rtm_rmx.rmx_expire = 0;
 	m.h.rtm_addrs = RTA_DST | RTA_GATEWAY;
-	m.h.rtm_index = idx;
-	m.h.rtm_tableid = getrtable();
+	m.h.rtm_index = (uint16_t)idx;
+	m.h.rtm_tableid = (uint16_t)getrtable();
 	m.h.rtm_seq = 1;
 	m.h.rtm_hdrlen = sizeof(m.h);
 	p = m.buf;
-	memcpy(p, &dst, sizeof(dst)); p += sizeof(dst);
-	memcpy(p, &sdl, sizeof(sdl)); p += sizeof(sdl);
-	l = p - (char *)&m;
-	m.h.rtm_msglen = l;
+	memcpy(p, &dst, sizeof(dst)); p += dst_step;
+	memcpy(p, &sdl, sizeof(sdl)); p += sdl_step;
+	total = (size_t)(p - (char *)&m);
+	if (total > UINT16_MAX)
+		errx(1, "routing message too large");
+	m.h.rtm_msglen = (uint16_t)total;
 	if ((s = socket(AF_ROUTE, SOCK_RAW, 0)) == -1)
 		err(1, "socket");
-	if (write(s, &m, l) != l)
+	if (write(s, &m, total) != (ssize_t)total) {
+		int e = errno;
+		close(s);
+		errno = e;
 		err(1, "add %s on %s", argv[1], argv[2]);
+	}
+	close(s);
 	printf("gateway %s on %s at %s, permanent\n", argv[1], argv[2], argv[3]);
 	return 0;
 }

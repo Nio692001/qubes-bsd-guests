@@ -8,7 +8,7 @@ and the microphone works when dom0 attaches it.
 | File | What it is |
 |---|---|
 | `libsndio/sio_qubes.c` | A new sndio device type `qubes/` that speaks the Qubes audio vchan protocol (version 3.4, the one shipped) |
-| `sndio-qubes-device.patch` | Against sndio 1.10 (github.com/ratchov/sndio, commit 602b48f5): the `--enable-qubes` configure switch, the `qubes/` dispatch in `sio.c`, the start-up offer in `sndiod.c`, the recording-client hook in `sndiod/dev.c`, and a first version of `sio_qubes.c` |
+| `sndio-qubes-device.patch` | Against sndio 1.10 (github.com/ratchov/sndio, commit 602b48f5): the `--enable-qubes` configure switch, the `qubes/` dispatch in `sio.c`, the start-up offer in `sndiod.c`, the recording-client hook in `sndiod/dev.c`, and the current `libsndio/sio_qubes.c` (kept byte-for-byte identical to standalone `libsndio/sio_qubes.c`) |
 | `rc/openbsd/qubes_audio` | rc.d script for the agent |
 | `build-audio-openbsd.sh` | How the agent was built on the OpenBSD build machine |
 
@@ -38,8 +38,8 @@ while a program records, as the Linux agent does, and dom0 still decides if the 
 
     git clone https://github.com/ratchov/sndio && cd sndio && git checkout 602b48f5
     patch -p1 < /path/to/sndio-qubes-device.patch
-    cp /path/to/libsndio/sio_qubes.c libsndio/sio_qubes.c     # the shipped version 3.4
-    ./configure --enable-static --enable-qubes --privsep-user=root --prefix=/usr/local
+    cmp -s /path/to/libsndio/sio_qubes.c libsndio/sio_qubes.c
+    ./configure --enable-static --enable-qubes --prefix=/usr/local
     make CFLAGS="-O2 -I<dir of libvchan.h and qubesdb-client.h>" LDFLAGS="-L<dir of libvchan-xen and libqubesdb>"
     install -m 755 sndiod/sndiod /usr/local/libexec/qubes/qubes-audio-agent
 
@@ -47,8 +47,9 @@ The OpenBSD Qubes agents are static, so `build-audio-openbsd.sh` builds `libvcha
 from the same pinned sources and changes the one configure `ldadd` line to
 `-lvchan-xen -lqubesdb -lxenlab -lpthread`.
 
-It runs as root (`--privsep-user=root`) because remaking the vchans after an audio VM restart needs /dev/xen,
-which is root-only. Dropping to a user that can open the xen devices is a follow-up.
+`sndiod` calls `_sio_qubes_preinit()` to open both vchans while starting, then drops root privileges to its
+default unprivileged user (`_sndio`) before serving local clients. If the audio VM disconnects, the
+unprivileged daemon exits non-zero so `rc` can restart it cleanly and re-open the vchans.
 
 Install: `rc/openbsd/qubes_audio` to /etc/rc.d, then
 `rcctl disable sndiod; rcctl stop sndiod; rcctl enable qubes_audio; rcctl start qubes_audio`.

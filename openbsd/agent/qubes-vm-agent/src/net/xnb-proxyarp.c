@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <net/if_types.h>
 #include <net/route.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
@@ -22,10 +23,17 @@
 #include <ifaddrs.h>
 #include <err.h>
 #include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef ROUNDUP
+#define ROUNDUP(a) \
+	((a) > 0 ? (1 + (((a) - 1) | (sizeof(long) - 1))) : sizeof(long))
+#endif
 
 static int seq;
 
@@ -33,26 +41,36 @@ static int
 rtmsg(int s, int type, struct sockaddr_in *dst, struct sockaddr_dl *sdl)
 {
 	struct { struct rt_msghdr h; char buf[512]; } m;
+	size_t dst_step, sdl_step, total;
 	char *p;
-	int l;
 
+	dst_step = ROUNDUP(sizeof(*dst));
+	sdl_step = ROUNDUP(sizeof(*sdl));
+	if (dst_step + sdl_step > sizeof(m.buf)) {
+		errno = EMSGSIZE;
+		return (-1);
+	}
 	memset(&m, 0, sizeof(m));
 	m.h.rtm_version = RTM_VERSION;
-	m.h.rtm_type = type;
+	m.h.rtm_type = (uint8_t)type;
 	m.h.rtm_flags = RTF_UP | RTF_HOST | RTF_LLINFO | RTF_STATIC | RTF_ANNOUNCE | RTF_MPATH;
 	m.h.rtm_inits = RTV_EXPIRE;
 	m.h.rtm_rmx.rmx_expire = 0;	/* permanent */
 	m.h.rtm_addrs = RTA_DST | RTA_GATEWAY;
 	m.h.rtm_index = sdl->sdl_index;
-	m.h.rtm_tableid = getrtable();
+	m.h.rtm_tableid = (uint16_t)getrtable();
 	m.h.rtm_seq = ++seq;
 	m.h.rtm_hdrlen = sizeof(m.h);
 	p = m.buf;
-	memcpy(p, dst, sizeof(*dst)); p += sizeof(*dst);
-	memcpy(p, sdl, sizeof(*sdl)); p += sizeof(*sdl);
-	l = p - (char *)&m;
-	m.h.rtm_msglen = l;
-	return (write(s, &m, l) == l ? 0 : -1);
+	memcpy(p, dst, sizeof(*dst)); p += dst_step;
+	memcpy(p, sdl, sizeof(*sdl)); p += sdl_step;
+	total = (size_t)(p - (char *)&m);
+	if (total > UINT16_MAX) {
+		errno = EMSGSIZE;
+		return (-1);
+	}
+	m.h.rtm_msglen = (uint16_t)total;
+	return (write(s, &m, total) == (ssize_t)total ? 0 : -1);
 }
 
 int
@@ -77,31 +95,58 @@ main(int argc, char **argv)
 		if (i->ifa_addr && i->ifa_addr->sa_family == AF_LINK &&
 		    !strcmp(i->ifa_name, argv[3]))
 			ifsdl = (struct sockaddr_dl *)i->ifa_addr;
-	if (ifsdl == NULL)
+	if (ifsdl == NULL) {
+		freeifaddrs(ifa);
 		errx(1, "no interface %s", argv[3]);
+	}
+	if (ifsdl->sdl_type != IFT_ETHER || ifsdl->sdl_alen != ETHER_ADDR_LEN ||
+	    (size_t)ifsdl->sdl_len < offsetof(struct sockaddr_dl, sdl_data) +
+	    (size_t)ifsdl->sdl_nlen + (size_t)ifsdl->sdl_alen) {
+		freeifaddrs(ifa);
+		errx(1, "interface %s has non-Ethernet link address (type=%u alen=%u)",
+		    argv[3], (unsigned)ifsdl->sdl_type, (unsigned)ifsdl->sdl_alen);
+	}
 	memset(&sdl, 0, sizeof(sdl));
 	sdl.sdl_len = sizeof(sdl);
 	sdl.sdl_family = AF_LINK;
 	sdl.sdl_index = ifsdl->sdl_index;
 	sdl.sdl_type = ifsdl->sdl_type;
-	sdl.sdl_alen = ifsdl->sdl_alen;
-	memcpy(LLADDR(&sdl), LLADDR(ifsdl), ifsdl->sdl_alen);
+	sdl.sdl_alen = ETHER_ADDR_LEN;
+	memcpy(LLADDR(&sdl), LLADDR(ifsdl), ETHER_ADDR_LEN);
+	freeifaddrs(ifa);
 
 	if ((s = socket(AF_ROUTE, SOCK_RAW, 0)) == -1)
 		err(1, "socket");
 	if (!add) {
-		if (rtmsg(s, RTM_DELETE, &dst, &sdl) == -1)
+		if (rtmsg(s, RTM_DELETE, &dst, &sdl) == -1) {
+			int e = errno;
+			close(s);
+			errno = e;
 			err(1, "delete %s on %s", argv[2], argv[3]);
+		}
 	} else if (rtmsg(s, RTM_ADD, &dst, &sdl) == -1) {
-		if (errno != EEXIST)
+		if (errno != EEXIST) {
+			int e = errno;
+			close(s);
+			errno = e;
 			err(1, "add %s on %s", argv[2], argv[3]);
+		}
 		/* an entry is there already: replace it */
-		if (rtmsg(s, RTM_DELETE, &dst, &sdl) == -1)
+		if (rtmsg(s, RTM_DELETE, &dst, &sdl) == -1) {
+			int e = errno;
+			close(s);
+			errno = e;
 			err(1, "add %s on %s: an entry exists and deleting it failed", argv[2], argv[3]);
-		if (rtmsg(s, RTM_ADD, &dst, &sdl) == -1)
+		}
+		if (rtmsg(s, RTM_ADD, &dst, &sdl) == -1) {
+			int e = errno;
+			close(s);
+			errno = e;
 			err(1, "add %s on %s after deleting the old entry", argv[2], argv[3]);
+		}
 		replaced = 1;
 	}
+	close(s);
 	printf("%s proxy ARP for %s on %s%s\n", add ? "added" : "deleted", argv[2], argv[3],
 	    replaced ? " (replaced an existing entry)" : "");
 	return 0;

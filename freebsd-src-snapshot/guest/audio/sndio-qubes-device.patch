@@ -98,10 +98,10 @@ index ee7db9a..9ca9171 100644
  #endif
 diff --git a/libsndio/sio_qubes.c b/libsndio/sio_qubes.c
 new file mode 100644
-index 0000000..8f47096
+index 0000000..aba22f1
 --- /dev/null
 +++ b/libsndio/sio_qubes.c
-@@ -0,0 +1,788 @@
+@@ -0,0 +1,1026 @@
 +/*
 + * sio_qubes.c: sndio device type "qubes/..." for Qubes OS guests.
 + *
@@ -185,6 +185,9 @@ index 0000000..8f47096
 +#define QA_ROUND_MIN	64
 +#define QA_ROUND_MAX	4410		/* 100 ms */
 +#define QA_WAIT_MS	3000		/* wait at open for the audio VM */
++#define QA_PLAY_RING_MAX 0x100000	/* 1 MiB sanity cap */
++#define QA_DROP_MAX_ITERS 256		/* bound qa_drop_rec against peer flood */
++#define QA_DROP_MAX_BYTES (256 * 1024)
 +
 +#ifndef VCHAN_DISCONNECTED
 +#define VCHAN_DISCONNECTED	0
@@ -206,7 +209,81 @@ index 0000000..8f47096
 +	int ready[2];			/* pipe kept readable: "poll now" */
 +	int rec_users;			/* sndiod recording clients, -1 unknown */
 +	int rec_running;		/* a qubes/mic handle is started */
-+} qa = { NULL, NULL, -1, 0, 0, 1, 0, { -1, -1 }, -1, 0 };
++	long long rx_real;		/* capture bytes read from the vchan */
++	long long rx_zero;		/* of those, bytes that were all zero */
++	long long rx_fill;		/* capture bytes filled with silence */
++	long long rx_drop;		/* capture bytes read and thrown away */
++	int conn_logged;		/* ring sizes logged for this link */
++} qa = { NULL, NULL, -1, 0, 0, 1, 0, { -1, -1 }, -1, 0, 0, 0, 0, 0, 0 };
++static int qa_preinited;		/* set by _sio_qubes_preinit in sndiod */
++
++/*
++ * QUBES_AUDIO_DEBUG=1 in the agent's environment: log every command and,
++ * when capture stops, how much came from the audio VM and how much was
++ * filled with silence (tells "no data" from "data of zeros").
++ */
++/* debug lines carry wall-clock seconds.milliseconds, to line up with dom0 */
++static void
++qa_ts(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_REALTIME, &ts);
++	fprintf(stderr, "%lld.%03ld ", (long long)ts.tv_sec,
++	    ts.tv_nsec / 1000000);
++}
++
++static int
++qa_debug(void)
++{
++	static int on = -1;
++
++	if (on < 0) {
++		const char *e = getenv("QUBES_AUDIO_DEBUG");
++		on = (e != NULL && *e != '\0' && *e != '0');
++	}
++	return on;
++}
++
++static void
++qa_rxstats(const char *why)
++{
++	if (!qa_debug())
++		return;
++	qa_ts(), fprintf(stderr, "qubes-audio: %s: rec from audio VM %lld bytes "
++	    "(%lld all-zero), dropped %lld bytes, silence filled %lld bytes\n",
++	    why, qa.rx_real, qa.rx_zero, qa.rx_drop, qa.rx_fill);
++	qa.rx_real = qa.rx_zero = qa.rx_fill = qa.rx_drop = 0;
++}
++
++/*
++ * Capture ring size asked for on port 4714: QUBES_AUDIO_REC_RING
++ * (decimal or 0x hex, 1024..0x100000), else QA_REC_RING.
++ */
++static size_t
++qa_rec_ring(void)
++{
++	static long v = -1;
++
++	if (v < 0) {
++		const char *e = getenv("QUBES_AUDIO_REC_RING");
++		char *end;
++		long n;
++
++		v = QA_REC_RING;
++		if (e != NULL && *e != '\0') {
++			errno = 0;
++			n = strtol(e, &end, 0);
++			if (errno == 0 && *end == '\0' &&
++			    n >= 1024 && n <= 0x100000)
++				v = n;
++			else if (qa_debug())
++				qa_ts(), fprintf(stderr, "qubes-audio: QUBES_AUDIO_REC_RING "
++				    "'%s' ignored (1024..0x100000)\n", e);
++		}
++	}
++	return (size_t)v;
++}
 +
 +struct sio_qubes_hdl {
 +	struct sio_hdl sio;
@@ -251,19 +328,31 @@ index 0000000..8f47096
 +};
 +
 +static int
++qa_parse_xid(const char *s)
++{
++	char *end;
++	long xid;
++
++	if (s == NULL || s[0] < '0' || s[0] > '9')
++		return -1;
++	errno = 0;
++	xid = strtol(s, &end, 10);
++	if (errno != 0 || end == s || *end != '\0' || xid < 0 || xid >= INT_MAX / 2)
++		return -1;
++	return (int)xid;
++}
++
++static int
 +qa_audiovm_xid(void)
 +{
 +	const char *env;
 +	qdb_handle_t qdb;
-+	char *val, *end;
-+	long xid = -1;
++	char *val;
++	int xid = -1;
 +
 +	env = getenv("QUBES_AUDIO_XID");	/* for tests only */
-+	if (env != NULL && *env != '\0') {
-+		xid = strtol(env, &end, 10);
-+		return (*end == '\0' && xid >= 0 && xid < INT_MAX / 2) ?
-+		    (int)xid : -1;
-+	}
++	if (env != NULL && *env != '\0')
++		return qa_parse_xid(env);
 +	qdb = qdb_open(NULL);
 +	if (qdb == NULL) {
 +		DPRINTF("sio_qubes: qdb_open failed\n");
@@ -271,14 +360,12 @@ index 0000000..8f47096
 +	}
 +	val = qdb_read(qdb, QUBES_AUDIOVM_QUBESDB_ENTRY, NULL);
 +	if (val != NULL) {
-+		xid = strtol(val, &end, 10);
-+		if (*end != '\0' || xid < 0 || xid >= INT_MAX / 2)
-+			xid = -1;
++		xid = qa_parse_xid(val);
 +		free(val);
 +	} else
 +		DPRINTF("sio_qubes: no " QUBES_AUDIOVM_QUBESDB_ENTRY "\n");
 +	qdb_close(qdb);
-+	return (int)xid;
++	return xid;
 +}
 +
 +static void
@@ -313,6 +400,9 @@ index 0000000..8f47096
 +		fcntl(qa.ready[1], F_SETFD, flags | FD_CLOEXEC);
 +		if (write(qa.ready[1], "", 1) != 1) {
 +			DPERROR("sio_qubes: pipe write");
++			close(qa.ready[0]);
++			close(qa.ready[1]);
++			qa.ready[0] = qa.ready[1] = -1;
 +			return 0;
 +		}
 +	}
@@ -322,7 +412,15 @@ index 0000000..8f47096
 +	    (libvchan_is_open(qa.play) == VCHAN_DISCONNECTED ||
 +	     libvchan_is_open(qa.rec) == VCHAN_DISCONNECTED)) {
 +		DPRINTF("sio_qubes: audio VM disconnected, new servers\n");
++		if (qa_debug()) {
++			qa_ts();
++			fprintf(stderr, "qubes-audio: link down (play %d rec %d),"
++			    " offering new vchans\n", libvchan_is_open(qa.play),
++			    libvchan_is_open(qa.rec));
++		}
 +		qa_teardown();
++		if (qa_preinited && geteuid() != 0)
++			_exit(1);
 +	}
 +	if (qa.play != NULL)
 +		return 1;
@@ -336,18 +434,24 @@ index 0000000..8f47096
 +		DPRINTF("sio_qubes: play vchan server failed\n");
 +		return 0;
 +	}
++	if (qa_debug())
++		qa_ts(), fprintf(stderr, "qubes-audio: rec ring asked %zu bytes "
++		    "(play ring %d)\n", qa_rec_ring(), QA_PLAY_RING);
 +	qa.rec = libvchan_server_init(qa.xid, QUBES_PA_SOURCE_VCHAN_PORT,
-+	    QA_REC_RING, 128);
++	    qa_rec_ring(), 128);
 +	if (qa.rec == NULL) {
 +		DPRINTF("sio_qubes: rec vchan server failed\n");
 +		libvchan_close(qa.play);
 +		qa.play = NULL;
 +		return 0;
 +	}
-+	/* the ring may be larger than asked: use what is really there */
++	qa.conn_logged = 0;
++	/* the ring may be larger than asked: use what is really there, clamped */
 +	qa.play_ring = libvchan_buffer_space(qa.play);
 +	if (qa.play_ring <= 0)
 +		qa.play_ring = QA_PLAY_RING;
++	if (qa.play_ring > QA_PLAY_RING_MAX)
++		qa.play_ring = QA_PLAY_RING_MAX;
 +	return 1;
 +}
 +
@@ -379,8 +483,18 @@ index 0000000..8f47096
 +	long long end = qa_now_ms() + ms, left;
 +
 +	for (;;) {
-+		if (qa_connected())
++		if (qa_connected()) {
++			if (qa_debug() && !qa.conn_logged) {
++				qa.conn_logged = 1;
++				qa_ts(), fprintf(stderr, "qubes-audio: connected: "
++				    "buffer space play %d rec %d, "
++				    "data ready rec %d\n",
++				    libvchan_buffer_space(qa.play),
++				    libvchan_buffer_space(qa.rec),
++				    libvchan_data_ready(qa.rec));
++			}
 +			return 1;
++		}
 +		if (libvchan_is_open(qa.play) == VCHAN_DISCONNECTED ||
 +		    libvchan_is_open(qa.rec) == VCHAN_DISCONNECTED)
 +			return 0;
@@ -403,6 +517,8 @@ index 0000000..8f47096
 +static int
 +qa_cmd(uint32_t cmd)
 +{
++	if (qa_debug())
++		qa_ts(), fprintf(stderr, "qubes-audio: cmd 0x%08x\n", (unsigned)cmd);
 +	if (libvchan_buffer_space(qa.rec) < (int)sizeof(cmd)) {
 +		DPRINTF("sio_qubes: no room for command 0x%08x\n", cmd);
 +		return 0;
@@ -414,17 +530,26 @@ index 0000000..8f47096
 +	return 1;
 +}
 +
-+static void
++static int
 +qa_hello(void)
 +{
 +	if (qa.hello_sent)
-+		return;
++		return 1;
++	if (libvchan_buffer_space(qa.rec) < (int)(3 * sizeof(uint32_t))) {
++		DPRINTF("sio_qubes: no room for handshake commands\n");
++		return 0;
++	}
 +	/* same order as the PipeWire agent: hello, source state, sink state */
-+	qa_cmd(QUBES_PA_HELLO_CMD);
-+	qa_cmd(qa.recording ? QUBES_PA_SOURCE_START_CMD :
-+	    QUBES_PA_SOURCE_STOP_CMD);
-+	qa_cmd(qa.corked ? QUBES_PA_SINK_CORK_CMD : QUBES_PA_SINK_UNCORK_CMD);
++	if (!qa_cmd(QUBES_PA_HELLO_CMD))
++		return 0;
++	if (!qa_cmd(qa.recording ? QUBES_PA_SOURCE_START_CMD :
++	    QUBES_PA_SOURCE_STOP_CMD))
++		return 0;
++	if (!qa_cmd(qa.corked ? QUBES_PA_SINK_CORK_CMD :
++	    QUBES_PA_SINK_UNCORK_CMD))
++		return 0;
 +	qa.hello_sent = 1;
++	return 1;
 +}
 +
 +static void
@@ -450,14 +575,25 @@ index 0000000..8f47096
 +qa_drop_rec(int keep)
 +{
 +	char buf[1024];
-+	int n;
++	int n, iters = 0, dropped = 0;
 +
-+	while ((n = libvchan_data_ready(qa.rec)) > keep) {
++	if (keep < 0)
++		keep = 0;
++	while (iters < QA_DROP_MAX_ITERS && dropped < QA_DROP_MAX_BYTES &&
++	    (n = libvchan_data_ready(qa.rec)) > keep) {
 +		n -= keep;
 +		if (n > (int)sizeof(buf))
-+			n = sizeof(buf);
-+		if (libvchan_read(qa.rec, buf, n) <= 0)
++			n = (int)sizeof(buf);
++		if (n > QA_DROP_MAX_BYTES - dropped)
++			n = QA_DROP_MAX_BYTES - dropped;
++		n -= n % QA_BPF;	/* drop whole frames only */
++		if (n == 0)
 +			break;
++		if ((n = libvchan_read(qa.rec, buf, (size_t)n)) <= 0)
++			break;
++		qa.rx_drop += n;
++		dropped += n;
++		iters++;
 +	}
 +}
 +
@@ -469,6 +605,7 @@ index 0000000..8f47096
 +_sio_qubes_preinit(void)
 +{
 +	/* sndiod reports its recording clients (_sio_qubes_recusers) */
++	qa_preinited = 1;
 +	qa.rec_users = 0;
 +	if (!qa_setup())
 +		DPRINTF("_sio_qubes_preinit: no link to the audio VM yet\n");
@@ -507,7 +644,14 @@ index 0000000..8f47096
 +		    qa.xid);
 +		return NULL;
 +	}
-+	qa_hello();
++	if (!qa_hello()) {
++		DPRINTF("_sio_qubes_open: audio VM handshake failed\n");
++		return NULL;
++	}
++	if (qa.play_ring < QA_BPF) {
++		DPRINTF("_sio_qubes_open: play ring too small (%d)\n", qa.play_ring);
++		return NULL;
++	}
 +
 +	hdl = malloc(sizeof(struct sio_qubes_hdl));
 +	if (hdl == NULL)
@@ -515,8 +659,14 @@ index 0000000..8f47096
 +	memset(hdl, 0, sizeof(*hdl));
 +	_sio_create(&hdl->sio, &sio_qubes_ops, mode, nbio);
 +	hdl->mic = mic;
-+	hdl->round = QA_ROUND;
-+	hdl->bufsz = 4 * QA_ROUND;
++	{
++		unsigned int maxbuf = (unsigned int)qa.play_ring / QA_BPF;
++
++		hdl->round = QA_ROUND > maxbuf ? maxbuf : QA_ROUND;
++		hdl->bufsz = 4 * hdl->round;
++		if (hdl->bufsz > maxbuf)
++			hdl->bufsz = maxbuf;
++	}
 +	return (struct sio_hdl *)hdl;
 +}
 +
@@ -559,6 +709,10 @@ index 0000000..8f47096
 +		bufsz = 2 * round;
 +	/* everything we buffer must fit in the play ring for the prime */
 +	maxbuf = (unsigned int)qa.play_ring / QA_BPF;
++	if (maxbuf == 0)
++		return 0;
++	if (round > maxbuf)
++		round = maxbuf;
 +	if (bufsz > maxbuf)
 +		bufsz = maxbuf;
 +	bufsz -= bufsz % round;
@@ -617,6 +771,10 @@ index 0000000..8f47096
 +void
 +_sio_qubes_recusers(int n)
 +{
++	if (qa_debug())
++		qa_ts(), fprintf(stderr, "qubes-audio: recording clients %d\n", n);
++	if (qa.rec_users > 0 && n == 0)
++		qa_rxstats("last recorder left");
 +	qa.rec_users = n;
 +	if (qa.rec_running && qa.rec != NULL)
 +		qa_set_recording(n != 0);
@@ -677,6 +835,7 @@ index 0000000..8f47096
 +	if (hdl->sio.mode & SIO_REC) {
 +		qa.rec_running = 0;
 +		qa_set_recording(0);
++		qa_rxstats("stop");
 +	}
 +	hdl->prime = 0;
 +	return 1;
@@ -696,15 +855,19 @@ index 0000000..8f47096
 +	if (space <= 0)
 +		return 0;
 +	if (len > (size_t)space)
-+		len = space;
++		len = (size_t)space;
 +	if (hdl->prime > 0 && len > (size_t)hdl->prime)
-+		len = hdl->prime;
++		len = (size_t)hdl->prime;
++	if (len > (size_t)INT_MAX)
++		len = (size_t)INT_MAX;
 +	n = libvchan_write(qa.play, buf, len);
 +	if (n < 0) {
 +		DPRINTF("sio_qubes_write: vchan write failed\n");
 +		hdl->sio.eof = 1;
 +		return 0;
 +	}
++	if ((size_t)n > len)
++		n = (int)len;
 +	hdl->owritten += n;
 +	if (hdl->prime > 0) {
 +		hdl->prime -= n;
@@ -726,27 +889,63 @@ index 0000000..8f47096
 +		hdl->sio.eof = 1;
 +		return 0;
 +	}
++	if (hdl->iunread <= 0)
++		return 0;
 +	if (len > (size_t)hdl->iunread)
-+		len = hdl->iunread;
++		len = (size_t)hdl->iunread;
++	if (len > (size_t)INT_MAX)
++		len = (size_t)INT_MAX;
 +	avail = libvchan_data_ready(qa.rec);
++	if (avail < 0) {
++		hdl->sio.eof = 1;
++		return 0;
++	}
++	/*
++	 * Take whole frames only.  The audio VM may leave a partial frame in
++	 * the ring (a short vchan write); reading it and then filling silence
++	 * would shift every later sample by a byte or two (loud noise).
++	 */
++	if ((size_t)avail > len)
++		avail = (int)len;
++	avail -= avail % QA_BPF;
 +	if (avail > 0) {
-+		n = libvchan_read(qa.rec, buf, (size_t)avail < len ?
-+		    (size_t)avail : len);
++		n = libvchan_read(qa.rec, buf, (size_t)avail);
 +		if (n < 0) {
 +			hdl->sio.eof = 1;
 +			return 0;
 +		}
++		if (n > avail)
++			n = avail;
++		n -= n % QA_BPF;
++		if (n > 0) {
++			int i, z = 1;
++
++			for (i = 0; i < n; i++) {
++				if (((unsigned char *)buf)[i] != 0) {
++					z = 0;
++					break;
++				}
++			}
++			qa.rx_real += n;
++			if (z)
++				qa.rx_zero += n;
++		}
 +	}
 +	if ((hdl->sio.mode & SIO_PLAY) && (size_t)n < len) {
++		size_t pad = len - (size_t)n;
++
++		qa.rx_fill += (long long)pad;
 +		/*
 +		 * Full duplex runs on the play clock.  While the audio VM
 +		 * sends nothing (microphone not attached), feed silence.
 +		 */
-+		memset((char *)buf + n, 0, len - n);
-+		n = len;
++		memset((char *)buf + n, 0, pad);
++		n = (int)len;
 +	}
++	if ((long long)n > hdl->iunread)
++		n = (int)hdl->iunread;
 +	hdl->iunread -= n;
-+	return n;
++	return (size_t)n;
 +}
 +
 +/*
@@ -793,21 +992,33 @@ index 0000000..8f47096
 +	if (hdl->sio.mode & SIO_PLAY) {
 +		/* always ask: the play clock drives duplex capture too */
 +		int space = libvchan_buffer_space(qa.play);
-+		long long consumed = hdl->owritten - (qa.play_ring - space);
-+		int room = sio_qubes_room(hdl);
 +
-+		if ((events & POLLOUT) && (hdl->prime > 0 ? room > 0 :
-+		    room >= (int)(hdl->round * QA_BPF)))
-+			now = 1;
-+		if (hdl->prime == 0 && consumed - hdl->oconsumed >= QA_BPF)
-+			now = 1;	/* a move to report */
++		if (space >= 0) {
++			long long consumed;
++			int room;
++
++			if (space > qa.play_ring)
++				space = qa.play_ring;
++			consumed = hdl->owritten - (long long)(qa.play_ring - space);
++			if (consumed > hdl->owritten)
++				consumed = hdl->owritten;
++			room = sio_qubes_room(hdl);
++			if ((events & POLLOUT) && (hdl->prime > 0 ? room > 0 :
++			    room >= (int)(hdl->round * QA_BPF)))
++				now = 1;
++			if (hdl->prime == 0 && consumed - hdl->oconsumed >= QA_BPF)
++				now = 1;	/* a move to report */
++		}
 +	}
 +	if ((events & POLLIN) && (hdl->sio.mode & SIO_REC)) {
 +		if (hdl->iunread > 0)
 +			now = 1;
-+		else if (!(hdl->sio.mode & SIO_PLAY) &&
-+		    libvchan_data_ready(qa.rec) - hdl->iunread >= QA_BPF)
-+			now = 1;
++		else if (!(hdl->sio.mode & SIO_PLAY)) {
++			int avail = libvchan_data_ready(qa.rec);
++
++			if (avail >= 0 && (long long)avail - hdl->iunread >= QA_BPF)
++				now = 1;
++		}
 +	}
 +	pfd[nfds].fd = libvchan_fd_for_select(qa.play);
 +	pfd[nfds].events = POLLIN;
@@ -839,29 +1050,56 @@ index 0000000..8f47096
 +	if (!qa_connected()) {
 +		DPRINTF("sio_qubes_revents: audio VM gone\n");
 +		hdl->sio.eof = 1;
++		if (qa_preinited && geteuid() != 0) {
++			qa_teardown();
++			_exit(1);
++		}
 +		return POLLHUP;
 +	}
 +
 +	if (hdl->sio.mode & SIO_PLAY) {
 +		space = libvchan_buffer_space(qa.play);
++		if (space < 0) {
++			hdl->sio.eof = 1;
++			return POLLHUP;
++		}
++		if (space > qa.play_ring)
++			space = qa.play_ring;
 +		if (hdl->prime == 0) {
 +			/* what the audio VM has taken out of the ring */
-+			consumed = hdl->owritten - (qa.play_ring - space);
++			consumed = hdl->owritten - (long long)(qa.play_ring - space);
++			if (consumed > hdl->owritten)
++				consumed = hdl->owritten;
 +			if (consumed > hdl->oconsumed) {
-+				hdl->odelta += (consumed - hdl->oconsumed) / QA_BPF;
-+				hdl->oconsumed += (consumed - hdl->oconsumed) /
-+				    QA_BPF * QA_BPF;
++				long long frames = (consumed - hdl->oconsumed) / QA_BPF;
++
++				if (frames > (long long)(INT_MAX - hdl->odelta))
++					frames = (long long)(INT_MAX - hdl->odelta);
++				hdl->odelta += (int)frames;
++				hdl->oconsumed += frames * QA_BPF;
 +			}
 +		}
 +	}
 +	if (hdl->sio.mode & SIO_REC) {
++		size_t rcap = qa_rec_ring();
++
 +		avail = libvchan_data_ready(qa.rec);
++		if (avail < 0) {
++			hdl->sio.eof = 1;
++			return POLLHUP;
++		}
++		if ((size_t)avail > rcap)
++			avail = (int)rcap;
 +		if (hdl->sio.mode & SIO_PLAY) {
 +			/* bound capture latency: keep at most the buffer */
-+			if (avail > (int)(2 * hdl->bufsz * QA_BPF))
-+				qa_drop_rec(hdl->bufsz * QA_BPF);
-+		} else if (avail - hdl->iunread >= QA_BPF) {
-+			hdl->idelta += (avail - hdl->iunread) / QA_BPF;
++			if (avail > (int)(2U * hdl->bufsz * QA_BPF))
++				qa_drop_rec((int)(hdl->bufsz * QA_BPF));
++		} else if ((long long)avail - hdl->iunread >= QA_BPF) {
++			long long frames = ((long long)avail - hdl->iunread) / QA_BPF;
++
++			if (frames > (long long)(INT_MAX - hdl->idelta))
++				frames = (long long)(INT_MAX - hdl->idelta);
++			hdl->idelta += (int)frames;
 +		}
 +	}
 +

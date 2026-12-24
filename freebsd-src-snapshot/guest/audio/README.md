@@ -52,7 +52,8 @@ sio.c, and the start-up offer in sndiod.c.
 
     git clone https://github.com/ratchov/sndio && cd sndio && git checkout 602b48f5
     git apply /path/to/sndio-qubes-device.patch
-    ./configure --enable-static --enable-qubes --privsep-user=root \
+    cmp -s /path/to/libsndio/sio_qubes.c libsndio/sio_qubes.c
+    ./configure --enable-static --enable-qubes \
         --prefix=/usr/local          # OpenBSD: add nothing else; sun backend not needed
     make CFLAGS="-O2 -I<dir of libvchan.h and qubesdb-client.h>" LDFLAGS="-L<dir of libvchan-xen and libqubesdb>"
     install -m 755 sndiod/sndiod /usr/local/libexec/qubes/qubes-audio-agent
@@ -61,9 +62,10 @@ Use the guest's own libvchan and qubesdb client (the ones qrexec already
 uses). If the library names differ (for example `libvchan` instead of
 `libvchan-xen`), change the one `ldadd` line in configure.
 
-Runs as root (`--privsep-user=root`) because remaking the vchans after an
-audio VM restart needs /dev/xen, which is root-only on both BSDs (root-only Xen devices). Dropping to a user that can open the xen devices is a
-future hardening item.
+`sndiod` calls `_sio_qubes_preinit()` to open both vchans at startup and then
+drops root privileges to its default unprivileged user (`_sndio`) before serving
+local clients. On a lost audio VM link, the unprivileged daemon exits non-zero
+so the `rc` supervisor restarts it to open fresh vchans.
 
 OpenBSD: install `rc/openbsd/qubes_audio` to /etc/rc.d, then
 `rcctl disable sndiod; rcctl stop sndiod; rcctl enable qubes_audio; rcctl start qubes_audio`.

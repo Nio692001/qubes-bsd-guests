@@ -19,11 +19,28 @@ static void say(int prio, const char *type, const char *fmt, va_list ap)
 {
     char buf[1024];
     int saved_errno = errno;
+    int n;
+    size_t i;
 
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    fprintf(stderr, "%s: %s (error type: %s)\n", type, buf, strerror(saved_errno));
-    syslog(LOG_DAEMON | prio, "qubes: %s: %s (error type: %s)", type, buf,
-           strerror(saved_errno));
+    buf[0] = '\0';
+    n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    if (n < 0)
+        buf[0] = '\0';
+    for (i = 0; buf[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c < 0x20 || c >= 0x7f)
+            buf[i] = '?';
+    }
+    if (saved_errno != 0) {
+        const char *errstr = strerror(saved_errno);
+        fprintf(stderr, "%s: %s (error type: %s)\n", type, buf, errstr);
+        syslog(LOG_DAEMON | prio, "qubes: %s: %s (error type: %s)", type, buf,
+               errstr);
+    } else {
+        fprintf(stderr, "%s: %s\n", type, buf);
+        syslog(LOG_DAEMON | prio, "qubes: %s: %s", type, buf);
+    }
+    errno = saved_errno;
 }
 
 void gui_fatal(const char *fmt, ...)
