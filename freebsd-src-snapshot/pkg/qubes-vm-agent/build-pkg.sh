@@ -238,7 +238,7 @@ EOS
 EOM
 
 if [ "${F3TAR:-none}" != none ]; then
-	[ "$(sha256 -q $F3TAR)" = 00752ad91209db45fe93519e45e3e952189e49065afbbf293d5775a81aa3ce96 ] || die "user-tools tree pin mismatch (want 00752ad9)"
+	[ "$(sha256 -q $F3TAR)" = 3981af1cc89de2247055ecbe037655ba547e0adf39cf4a736426354a3ac337c9 ] || die "user-tools tree pin mismatch (want 3981af1c)"
 	[ -n "$(tar -tf $F3TAR ./usr/local/libexec/qubes/qubes-user-iconupdater 2>/dev/null)" ] || die "user-tools tree without qubes-user-iconupdater"
 	tar -xpf $F3TAR -C $S ./usr/local || die "user-tools tree"
 	strip $S/usr/local/libexec/qubes/qfile-agent $S/usr/local/libexec/qubes/qopen-in-vm $S/usr/local/libexec/qubes/qubes-fs-tree-check || die "strip user-tools"
