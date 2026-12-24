@@ -5,6 +5,33 @@
 # LAB_REPO=0 (default) removes extra repository configuration. The local pkg database stays.
 set -eu
 die() { echo "MKIMG-FBSD-REL FAIL: $*" >&2; exit 1; }
+verify_sha256_entry() {
+	dir=$1; catfile=$2; rel=$3
+	[ -f "$catfile" ] && [ ! -L "$catfile" ] && [ -s "$catfile" ] || return 1
+	[ -f "$dir/$rel" ] && [ ! -L "$dir/$rel" ] || return 1
+	want=$(LC_ALL=C awk -v f="$rel" '
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			h = ""
+			if (index(line, "SHA256 (" f ") = ") == 1) {
+				h = substr(line, length("SHA256 (" f ") = ") + 1)
+			} else if (length(line) > 66 && substr(line, 65, 2) == "  " && substr(line, 67) == f) {
+				h = substr(line, 1, 64)
+			} else if (length(line) > 65 && substr(line, 65, 1) == " " && substr(line, 66) == f) {
+				h = substr(line, 1, 64)
+			}
+			if (h != "") {
+				if (h !~ /^[0-9a-f]+$/ || length(h) != 64) { bad = 1; next }
+				n++
+				out = h
+			}
+		}
+		END { if (bad || n != 1) exit 1; print out }
+	' "$catfile") || return 1
+	got=$(sha256 -q "$dir/$rel") || return 1
+	[ "${#got}" = 64 ] && [ "$got" = "$want" ]
+}
 H=$(cd "$(dirname "$0")/.." && pwd)
 LAB_REPO=${LAB_REPO:-0}
 case "$LAB_REPO" in 0|1) ;; *) die "LAB_REPO must be 0 or 1" ;; esac
@@ -33,7 +60,7 @@ P=$(realpath "${PKGDIR:?set PKGDIR}")
 for pair in $packages; do
 	name=${pair%:*}; ver=${pair#*:}
 	pkgfile=$P/$name-$ver.pkg
-	[ -s "$P/SHA256" ] && (cd "$P" && sha256 -C SHA256 "$name-$ver.pkg") || die "unverified package $pkgfile"
+	verify_sha256_entry "$P" "$P/SHA256" "$name-$ver.pkg" || die "unverified package $pkgfile"
 	[ "$(pkg query -F "$pkgfile" '%n-%v')" = "$name-$ver" ] || die "wrong package $pkgfile"
 done
 mkdir "${OUTDIR:?set OUTDIR to a new directory}"
@@ -95,7 +122,7 @@ if [ -n "${TRAY_ROOT:-}" ]; then
     [ "$(sha256 -q "$TRAY_ROOT/SHA256")" = "${TRAY_SHA256:?set TRAY_SHA256 to the tray catalogue digest}" ] || die "tray catalogue digest"
     install -d -m 755 "$M$bindir"
     for f in qubes-network-control qubes-network-tray qubes-network-prompt; do
-        (cd "$TRAY_ROOT" && sha256 -C SHA256 "${bindir#/}/$f") || die "tray digest $f"
+        verify_sha256_entry "$TRAY_ROOT" "$TRAY_ROOT/SHA256" "${bindir#/}/$f" || die "tray digest $f"
         mode=555
         [ "$f" != qubes-network-control ] || mode=500
         install -m "$mode" "$TRAY_ROOT$bindir/$f" "$M$bindir/$f"

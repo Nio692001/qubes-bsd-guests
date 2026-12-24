@@ -333,3 +333,10 @@ were read directly on 20 December to check them.
 2. **What was wrong:** `clean_instance()` in both `mkimg-tmplx-openbsd-rel.sh` and `mkimg-tmplx-freebsd-rel.sh` ran `rm -f "$M/boot/entropy"` and `"$M"/var/db/entropy/*` unconditionally, failing with `ENOTDIR` (`Not a directory`) on OpenBSD where `/boot` is a regular file.
 3. **How it was caught:** Phase 5A-2 OpenBSD dual-boot template image build (`MKIMG-TMPLX: FAIL instance-cleanup`).
 4. **Fix:** both copies of `clean_instance()` now guard child removals with `[ -d ... ]` (preserving OpenBSD's `/boot` file while removing `/boot/entropy` and `/var/db/entropy/*` when those are directories), and `test-mkimg-secrets.sh` covers both layouts.
+
+### 24 December: Wave 4D FreeBSD image builder used OpenBSD-only `sha256 -C`
+
+1. **Model:** Codex (`gpt-6.3-astra`, Phase 4 Wave `4D`, commit `cc28580`) and Phase 4 cross-model re-reviews (did not run `mkimg-tmplx-freebsd-rel.sh` natively on FreeBSD 15.1).
+2. **What was wrong:** `freebsd-src-snapshot/build/image/mkimg-tmplx-freebsd-rel.sh` (lines 36 and 98) invoked `sha256 -C SHA256`, an OpenBSD-only flag; FreeBSD's `sha256(1)` fails with `sha256: invalid option -- C`.
+3. **How it was caught:** Phase 5A-2 native FreeBSD dual-boot template image build on FreeBSD 15.1 (`MKIMG-FBSD-REL FAIL: unverified package`).
+4. **Fix:** added strict `verify_sha256_entry()` using literal `LC_ALL=C awk` matching (requiring exactly one 64-hex entry, rejecting symlinked catalogues/targets, supporting BSD-tag, `sha256 -r`, and two-space formats) plus `test-mkimg-fbsd-sha256.sh`.
