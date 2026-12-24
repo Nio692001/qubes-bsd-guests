@@ -59,6 +59,8 @@ done
 find $S -type f -perm +111 -exec chmod 555 {} + || die "chmod 555"
 find $S -type f ! -perm +111 -exec chmod 444 {} + || die "chmod 444"
 chmod 444 $S/etc/qubes/vmshell.d/20-qubes-gui.sh
+ctl="$S/usr/local/libexec/qubes/qubes-network-control"
+if [ -f "$ctl" ]; then chmod 500 "$ctl" || die "network controller mode"; fi
 big=$(find $S -type f -size +${CAP}c | sed "s|^$S||"); [ -z "$big" ] || die "over the size cap ($CAP bytes): $big"
 # 6. dependencies: names from the binaries' libraries and what the session needs; versions from the catalogue
 # (setxkbmap and xmodmap: qubes-keymap; librsvg2-rust is optional: SVG icons are converted only when it is installed)
@@ -119,7 +121,8 @@ for d in misc 75dpi 100dpi; do
 	*) chroot "\$R" /usr/bin/env LD_LIBRARY_PATH=/usr/local/lib /usr/local/bin/mkfontdir /usr/local/share/fonts/\$d ;; esac 2>/dev/null \\
 	    && echo "qubes-vm-gui-agent: fonts.dir made in /usr/local/share/fonts/\$d"
 done
-n=\$(DESTDIR="\$R" sh "\$R/opt/qubes/libexec/qubes-gui-fortune-guard" 2>&1); [ "\$n" = 0 ] || echo "qubes-vm-gui-agent: login fortune only on a terminal: \$n files (originals kept as NAME.pre-gui10b)"
+n=\$(DESTDIR="\$R" sh "\$R/opt/qubes/libexec/qubes-gui-fortune-guard" 2>&1) || { echo "\$n" >&2; exit 1; }
+[ "\$n" = 0 ] || echo "qubes-vm-gui-agent: login fortune only on a terminal: \$n files (originals kept as NAME.pre-gui10b)"
 echo "qubes-vm-gui-agent: the GUI agent is not started now: takes effect after the qube restarts"
 true
 EOS

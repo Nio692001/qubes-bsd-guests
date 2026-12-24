@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: UberFubar <Nio692001@users.noreply.github.com>
+From: UberFubar <qubes-bsd-guests@users.noreply.invalid>
 Date: Sat, 12 Dec 2026 00:00:00 -0800
 Subject: [PATCH 1/3] gui-agent, drivers: build on OpenBSD
 
@@ -55,7 +55,7 @@ index eab5b1f59d406bc65397428d8762b41d57182197..de06bbe28938cb32bdf8956b3d5fd40d
  {
      struct genlist *ret =
 diff --git a/gui-agent/vmside.c b/gui-agent/vmside.c
-index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae46bd81881 100644
+index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..a6d4d4515381084bac65ff36f20093abfa8d14e0 100644
 --- a/gui-agent/vmside.c
 +++ b/gui-agent/vmside.c
 @@ -25,6 +25,7 @@
@@ -86,20 +86,52 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae4
          8 - 16*__builtin_types_compatible_p(__typeof__(x), __typeof__(&((x)[0]))); \
      }) + sizeof(x)/sizeof((x)[0]))
  #define SOCKET_ADDRESS  "/var/run/xf86-qubes-socket"
+-
 +#ifndef QUBES_RUN_XORG
 +#define QUBES_RUN_XORG "/usr/bin/qubes-run-xorg"
 +#endif
 +#ifndef QUBES_SERVICE_DIR
 +#define QUBES_SERVICE_DIR "/run/qubes-service"
 +#endif
- 
++
 +#ifndef STATUS_FILE_PATH
  #define STATUS_FILE_PATH  "/run/qubes/gui-agent.status"
 +#endif
  
  /* Supported protocol version */
  
-@@ -2587,7 +2603,7 @@ static pid_t do_execute_xorg(Ghandles *g)
+@@ -2006,17 +2022,29 @@ static void wait_for_unix_socket(Ghandles * g)
+         unlink(SOCKET_ADDRESS);
+         g->xserver_listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+-
++
++#if defined(__OpenBSD__) || defined(__FreeBSD__)
++        /* The launcher and bind run concurrently. Deny access at creation. */
++        qubes_group = NULL;
++        prev_umask = umask(0177);
++#else
+         qubes_group = getgrnam("qubes");
+         if (qubes_group)
+             prev_umask=umask(0007);
+         else
+             prev_umask=umask(0000);
++#endif
+         if (bind(g->xserver_listen_fd, (struct sockaddr *)&sockname, addrlen) == -1) {
+             fprintf(stderr, "bind() failed\n");
+             close(g->xserver_listen_fd);
+             exit(1);
+         }
+         umask(prev_umask);
++#ifdef __OpenBSD__
++        struct group *x11 = getgrnam("_x11");
++        if (!x11 || chown(SOCKET_ADDRESS, 0, x11->gr_gid) ||
++                chmod(SOCKET_ADDRESS, 0660))
++            errx(1, "cannot restrict Xorg input socket");
++#endif
+         if (qubes_group) {
+             if (chown(SOCKET_ADDRESS, -1, qubes_group->gr_gid) == -1) {
+                 perror("chown");
+@@ -2587,7 +2615,7 @@ static pid_t do_execute_xorg(Ghandles *g)
              /* don't leak other FDs */
              for (fd = 3; fd < 256; fd++)
                  close(fd);
@@ -108,7 +140,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae4
              perror("execl cmd");
              exit(127);
          default:
-@@ -2625,6 +2641,32 @@ static void handle_clipboard_req(Ghandles * g, XID winid)
+@@ -2625,6 +2653,55 @@ static void handle_clipboard_req(Ghandles * g, XID winid)
      XConvertSelection(g->display, Clp, g->targets, g->qprop, g->stub_win, g->time);
  }
  
@@ -126,22 +158,45 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae4
 +    XEvent ev;
 +    if (ts_atom == None)
 +        ts_atom = XInternAtom(g->display, "_QUBES_TIMESTAMP", False);
++    unsigned long serial = NextRequest(g->display);
 +    XChangeProperty(g->display, g->stub_win, ts_atom, XA_STRING, 8,
 +            PropModeAppend, (const unsigned char *) "", 0);
 +    XFlush(g->display);
++    /* Do not block clipboard processing if the notification never arrives.
++     * CurrentTime asks the server to choose the timestamp on timeout. */
++    struct timespec start, now;
++    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
++        return CurrentTime;
 +    for (;;) {
-+        XWindowEvent(g->display, g->stub_win, PropertyChangeMask, &ev);
-+        if (ev.xproperty.atom == ts_atom)
-+            return ev.xproperty.time;
-+        /* another property event on the stub window: handle it as usual */
-+        process_xevent_property(g, ev.xproperty.window, &ev.xproperty);
++        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
++            return CurrentTime;
++        long elapsed = (now.tv_sec - start.tv_sec) * 1000L +
++            (now.tv_nsec - start.tv_nsec) / 1000000L;
++        if (elapsed >= 250)
++            return CurrentTime;
++        if (XCheckWindowEvent(g->display, g->stub_win, PropertyChangeMask, &ev)) {
++            if (ev.type == PropertyNotify && ev.xproperty.atom == ts_atom) {
++                if (!ev.xproperty.send_event && ev.xproperty.state == PropertyNewValue &&
++                        ev.xproperty.serial == serial)
++                    return ev.xproperty.time;
++            } else if (ev.type == PropertyNotify) {
++                process_xevent_property(g, ev.xproperty.window, &ev.xproperty);
++            }
++            continue;
++        }
++        struct pollfd fd = { .fd = ConnectionNumber(g->display), .events = POLLIN };
++        int ret = poll(&fd, 1, 250 - elapsed);
++        if (ret < 0 && errno == EINTR)
++            continue;
++        if (ret <= 0 || !(fd.revents & POLLIN))
++            return CurrentTime;
 +    }
 +}
 +
  static void handle_clipboard_data(Ghandles * g, XID UNUSED(winid),
          unsigned int len)
  {
-@@ -2640,6 +2682,7 @@ static void handle_clipboard_data(Ghandles * g, XID UNUSED(winid),
+@@ -2640,6 +2717,7 @@ static void handle_clipboard_data(Ghandles * g, XID UNUSED(winid),
      g->clipboard_is_image = false;
      read_data(g->vchan, (char *) g->clipboard_data, len);
      g->clipboard_data[len] = 0;
@@ -149,7 +204,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae4
      g->clipboard_last_access = g->time;
      XSetSelectionOwner(g->display, XA_PRIMARY, g->stub_win, g->time);
      XSetSelectionOwner(g->display, g->clipboard, g->stub_win, g->time);
-@@ -2671,6 +2714,7 @@ static void handle_clipboard_data_image(Ghandles * g, XID UNUSED(winid),
+@@ -2671,6 +2749,7 @@ static void handle_clipboard_data_image(Ghandles * g, XID UNUSED(winid),
      g->clipboard_image = img;
      g->clipboard_data_len = len;
      g->clipboard_is_image = true;
@@ -157,7 +212,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae4
      g->clipboard_last_access = g->time;
      XSetSelectionOwner(g->display, XA_PRIMARY, g->stub_win, g->time);
      XSetSelectionOwner(g->display, g->clipboard, g->stub_win, g->time);
-@@ -2952,7 +2996,10 @@ int main(int argc, char **argv)
+@@ -2952,7 +3031,10 @@ int main(int argc, char **argv)
      write_status_file("starting\n");
      atexit(cleanup_status_file);
  
@@ -169,7 +224,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae4
  
      if(g.created_input_device) {
          // open uinput, if it fails, falls back to xdriver to not break input to the qube
-@@ -2967,6 +3014,7 @@ int main(int argc, char **argv)
+@@ -2967,6 +3049,7 @@ int main(int argc, char **argv)
          }
      }
  
@@ -177,7 +232,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae4
      // input device creation
      if(g.created_input_device) {
  
-@@ -3004,6 +3052,9 @@ int main(int argc, char **argv)
+@@ -3004,6 +3087,9 @@ int main(int argc, char **argv)
  
          g.last_known_modifier_states = 0;
      }
@@ -187,7 +242,7 @@ index c40c6042fc9be9cdef4e79c6aff9b51afe47baee..0e96ee5d69ddca2a4d4e7e1ec9aa9ae4
  
      parse_args(&g, argc, argv);
  
-@@ -3011,7 +3062,7 @@ int main(int argc, char **argv)
+@@ -3011,7 +3097,7 @@ int main(int argc, char **argv)
       * gui-agent-clipboard-wipe service
       */
      g.clipboard_wipe =

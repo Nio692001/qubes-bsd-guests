@@ -2,7 +2,7 @@
 # qubes-keymap -- BSD GUI agent: keyboard layout from dom0, a port of upstream
 # appvm-scripts/usr/lib/qubes/qubes-keymap.sh. dom0 writes the qube's keyboard_layout property
 # to qubesdb /keyboard-layout as "layout+variant+options" (e.g. "de+nodeadkeys+", default "us++");
-# this applies it with setxkbmap on every X display at session start and again on each change
+# this applies it with setxkbmap on the session display at session start and again on each change
 # (qubesdb-watch), adding "us" as a second layout as upstream does (except for us and si).
 # Started by the GUI session script as the session user; ends when the X server is gone.
 PATH=/opt/qubes/bin:/usr/local/bin:/usr/X11R6/bin:/bin:/usr/bin
@@ -12,9 +12,9 @@ command -v setxkbmap >/dev/null 2>&1 || { log "no setxkbmap: keyboard layout not
 
 set_keyboard_layout() {
 	KEYMAP=${1:-us}
-	KEYMAP_LAYOUT=$(echo "$KEYMAP"+ | cut -f 1 -d +)
-	KEYMAP_VARIANT=$(echo "$KEYMAP"+ | cut -f 2 -d +)
-	KEYMAP_OPTIONS=$(echo "$KEYMAP"+ | cut -f 3 -d +)
+	KEYMAP_LAYOUT=$(printf '%s+\n' "$KEYMAP" | cut -f 1 -d +)
+	KEYMAP_VARIANT=$(printf '%s+\n' "$KEYMAP" | cut -f 2 -d +)
+	KEYMAP_OPTIONS=$(printf '%s+\n' "$KEYMAP" | cut -f 3 -d +)
 	[ -n "$KEYMAP_LAYOUT" ] || KEYMAP_LAYOUT=us
 	if [ "$KEYMAP_LAYOUT" != us ] && [ "$KEYMAP_LAYOUT" != si ]; then
 		KEYMAP_LAYOUT="$KEYMAP_LAYOUT,us"
@@ -26,11 +26,12 @@ set_keyboard_layout() {
 	# back from "us++ctrl:nocaps" to "us++" kept ctrl:nocaps there
 	set -- "$@" -option
 	[ -n "$KEYMAP_OPTIONS" ] && set -- "$@" -option "$KEYMAP_OPTIONS"
-	for x in /tmp/.X11-unix/X*; do
-		[ -S "$x" ] || continue
-		d=${x##*/X}
-		if setxkbmap -display ":$d" "$@" 2>/dev/null; then log "display :$d: $KEYMAP"; else log "display :$d: setxkbmap $* failed"; fi
-	done
+	[ -S /tmp/.X11-unix/X0 ] && [ ! -L /tmp/.X11-unix/X0 ] || return 0
+	if timeout 5 setxkbmap -display :0 "$@" 2>/dev/null; then
+		log "display :0: $KEYMAP"
+	else
+		log "display :0: setxkbmap $* failed"
+	fi
 }
 
 k=$(qubesdb-read /keyboard-layout 2>/dev/null)

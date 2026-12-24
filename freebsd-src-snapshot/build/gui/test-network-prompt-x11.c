@@ -145,6 +145,12 @@ main(int argc, char **argv)
 	assert(finish(pid, out, buf, sizeof(buf)) == 0 && !strcmp(buf, "passphrase1"));
 	puts("PASS Connect button sends the passphrase");
 
+	w = start(argv[1], &pid, &out);
+	type("abc");
+	assert(kill(pid, SIGTERM) == 0);
+	assert(finish(pid, out, buf, sizeof(buf)) == 1 && !buf[0]);
+	puts("PASS interrupted prompt sends nothing");
+
 	/* Cancel and Escape send nothing. */
 	w = start(argv[1], &pid, &out);
 	type("passphrase2");

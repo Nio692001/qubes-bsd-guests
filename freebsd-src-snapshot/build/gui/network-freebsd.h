@@ -112,6 +112,14 @@ hex(char *dst, const unsigned char *src, size_t n)
 		snprintf(dst+2*i, 3, "%02x", src[i]);
 }
 
+static pid_t
+wait_child(pid_t pid, int *status)
+{
+	pid_t rc;
+	do { rc = waitpid(pid, status, 0); } while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
 /* Use a pipe instead of a configuration file. Encode the network name as
  * hex so received text cannot introduce supplicant configuration directives. */
 static int
@@ -142,6 +150,7 @@ supplicant(struct request *q)
 	if (!pid) {
 		if (dup2(fds[0], STDIN_FILENO) < 0) _exit(1);
 		closefrom(3);
+		alarm(12);
 		execl("/usr/sbin/wpa_supplicant", "wpa_supplicant", "-B", "-i",
 		    q->name, "-D", "bsd", "-P", pidfile, "-c", "/dev/fd/0", NULL);
 		_exit(1);
@@ -150,7 +159,7 @@ supplicant(struct request *q)
 	ok = pid > 0 && !transfer(fds[1], config, len, 1);
 	close(fds[1]);
 	if (pid > 0)
-		ok = waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+		ok = wait_child(pid, &status) == pid && WIFEXITED(status) &&
 		    !WEXITSTATUS(status) && ok;
 done:
 	explicit_bzero(config, sizeof(config));
@@ -219,7 +228,7 @@ wpa_status(const char *name)
 		explicit_bzero(line, sizeof(line));
 		fclose(fp);
 	} else close(fds[0]);
-	if (!(pid > 0 && waitpid(pid, &status, 0) == pid &&
+	if (!(pid > 0 && wait_child(pid, &status) == pid &&
 	    WIFEXITED(status) && !WEXITSTATUS(status)))
 		state = WPA_UNKNOWN;
 	return state;

@@ -19,6 +19,7 @@ main(void)
 	parse_nodes(&r, buf, sizeof(buf));
 	assert(r.count == 1 && r.nets[0].locked && !strcmp(r.nets[0].ssid, "test"));
 	assert(!physical("xn0", IFM_ETHER) && !physical("vtnet0", IFM_ETHER));
+	assert(!physical("ng0", IFM_ETHER) && physical("nge0", IFM_ETHER));
 	assert(physical("wlan0", IFM_IEEE80211));
 	puts("PASS FreeBSD scan records and virtual adapter exclusions");
 

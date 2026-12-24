@@ -1,4 +1,5 @@
 #!/bin/sh
+set -f
 # Preserve caller precedence, omitting empty entries (the current directory).
 _dirs=${PATH:-}:/opt/qubes/bin:/opt/qubes/libexec:/usr/local/bin:/usr/local/libexec/qubes:/usr/X11R6/bin:/sbin:/usr/sbin:/bin:/usr/bin:
 PATH=
@@ -38,7 +39,7 @@ while [ -n "$dirs" ]; do
 	f=$( (cd "$apps" && find . -name '*.desktop' \( -type f -o -type l \)) | while IFS= read -r rel; do
 		r=${rel#./}
 		c=$(printf '%s' "${r%.desktop}" | tr / -)
-		[ "$c" = "$id" ] && [ -r "$apps/$r" ] && { echo "$apps/$r"; break; }
+		[ "$c" = "$id" ] && [ -f "$apps/$r" ] && [ -r "$apps/$r" ] && { printf '%s\n' "$apps/$r"; break; }
 	done)
 	if [ -n "$f" ]; then
 		file=$f
@@ -47,30 +48,54 @@ while [ -n "$dirs" ]; do
 done
 [ -n "$file" ] || exit 1
 
-# Ignore desktop actions. No documents are passed to StartApp. Protect
-# literal %% while removing the field codes for optional arguments.
+# One prefixed line per argument preserves quoted empty strings, spaces and
+# literal shell characters. Neither the command nor its arguments are shell code.
 out=$(awk '
+	function emit() {
+		if (started) print ":" word
+		word=""; started=0
+	}
 	{ sub(/\r$/, "") }
 	/^\[/ { main=($0=="[Desktop Entry]"); next }
 	main && /^Terminal *= *true$/ { terminal=1 }
 	main && /^Exec *=/ && !cmd { sub(/^Exec *= */, ""); cmd=$0 }
 	main && /^Path *=/ && !wd { sub(/^Path *= */, ""); wd=$0 }
 	END {
-		gsub(/%%/, "\034", cmd)
-		gsub(/%[fFuUdDnNickvm]/, "", cmd)
-		gsub(/\034/, "%", cmd)
-		sub(/^[ \t]+/, "", cmd)
-		if (cmd=="") exit 1
-		if (wd ~ /[\n\r]/) exit 1
-		printf "%d\t%s\n%s\n", terminal+0, wd, cmd
+		if (wd ~ /[\n\r]/ || cmd ~ /[\n\r]/) exit 1
+		print (terminal+0) wd
+		for (i=1; i<=length(cmd); i++) {
+			c=substr(cmd,i,1)
+			if (c=="\\") {
+				if (++i>length(cmd)) exit 1
+				c=substr(cmd,i,1)
+				if (c=="s") c=" "
+				else if (c=="t") c="\t"
+				else if (c !~ /[\\"$` ]/) exit 1
+			} else if (c=="\"") {
+				quoted=!quoted; started=1; continue
+			} else if (!quoted && c ~ /[ \t]/) {
+				emit(); continue
+			} else if (c=="%") {
+				c=substr(cmd,++i,1)
+				if (c!="%") {
+					if (c ~ /[fFuUdDnNickvm]/) continue
+					exit 1
+				}
+			}
+			word=word c; started=1
+		}
+		if (quoted) exit 1
+		emit()
 	}' "$file") || exit 1
-meta=${out%%
-*}
-EXEC=${out#*
-}
-TERM_=${meta%%	*}
-WD=${meta#*	}
-[ -n "$EXEC" ] || exit 1
-[ -z "$WD" ] || cd "$WD" 2>/dev/null || exit 1
-if [ "$TERM_" = 1 ]; then EXEC="xterm -e $EXEC"; fi
-nohup /bin/sh -c "exec $EXEC" </dev/null >/dev/null 2>&1 &
+set --
+{
+	IFS= read -r meta || exit 1
+	while IFS= read -r item; do set -- "$@" "${item#:}"; done
+} <<EOF
+$out
+EOF
+case ${1:-} in ""|-*) exit 1 ;; esac
+wd=${meta#?}
+[ -z "$wd" ] || CDPATH= cd -- "$wd" 2>/dev/null || exit 1
+case $meta in 1*) exec xterm -e "$@" ;; esac
+exec "$@"

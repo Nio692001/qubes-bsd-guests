@@ -111,6 +111,22 @@ printf '%s\n' 'us++' 'de+nodeadkeys+' 'us++ctrl:nocaps' > "$T/qdb.seq"
 	[ "$(sed -n '2p' "$T/xkb.calls")" = '-display :0 -rules evdev -model pc105 -layout de,us -variant nodeadkeys, -option' ] &&
 	[ "$(sed -n '3p' "$T/xkb.calls")" = '-display :0 -rules evdev -model pc105 -layout us -option -option ctrl:nocaps' ] &&
 	ok "qubes-keymap evdev rules for us++, de+nodeadkeys+, us++ctrl:nocaps" || no "keymap-seq: $(tr '\n' '|' < "$T/xkb.calls")"
+printf '%s\n' 'de++' EMPTY > "$T/qdb.seq"
+/bin/sh "$T/krun" && tail -1 "$T/xkb.calls" | grep -q ' -layout us -option$' && ok "cleared keymap" || no reset
+printf '%s\n' '[Desktop Entry]' 'Exec=probe "$(printf literal)" ";" "*" %%f' 'Terminal=trueX' > "$app"
+rm -f "$T/terminal"
+run /usr/bin example && [ "$(tail -1 "$T/result")" = '$(printf literal) ; * %f' ] &&
+	[ ! -e "$T/terminal" ] && ok "literal Exec arguments" || no literal
+printf '%s\n' '#!/bin/sh' 'exit 37' > "$T/bin/status"
+chmod +x "$T/bin/status"
+printf '%s\n' '[Desktop Entry]' 'Exec=status' 'Terminal=true' > "$app"
+/bin/sh "$T/start" example
+[ $? = 37 ] && ok "foreground terminal status" || no status
+/bin/sh "$T/start" "$app" >/dev/null 2>&1
+[ $? = 1 ] && ok "absolute entry refused" || no absolute
+printf '%s\n' "Path=$T/missing" >> "$app"
+/bin/sh "$T/start" example
+[ $? = 1 ] && ok "invalid working directory refused" || no workdir
 stage=$T/stage
 if "$H/install-gui-overlays.sh" "$stage"; then
 	while read -r want path; do

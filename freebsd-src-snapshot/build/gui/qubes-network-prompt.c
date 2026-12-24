@@ -7,6 +7,8 @@
 #include <X11/keysym.h>
 #include <X11/Xproto.h>
 #include <stdio.h>
+#include <sys/resource.h>
+#include <signal.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -21,9 +23,23 @@ xerror(Display *d, XErrorEvent *e)
 	return xerror_default(d, e);
 }
 
+static char input[64], ch[8];
+
+static void
+terminate_prompt(int sig)
+{
+	(void)sig;
+	for (size_t i = 0; i < sizeof(input); i++) ((volatile char *)input)[i] = 0;
+	for (size_t i = 0; i < sizeof(ch); i++) ((volatile char *)ch)[i] = 0;
+	_exit(1);
+}
+
 int
 main(int argc, char **argv)
 {
+	struct rlimit zero = {0, 0};
+	if (setrlimit(RLIMIT_CORE, &zero) || signal(SIGTERM, terminate_prompt) == SIG_ERR)
+		return 1;
 	if (argc != 2 || !getuid() || !geteuid()) return 1;
 	Display *d = XOpenDisplay(NULL);
 	if (!d) return 1;
@@ -41,7 +57,7 @@ main(int argc, char **argv)
 	XSetWMHints(d, w, &wm);
 	XSelectInput(d, w, ExposureMask | KeyPressMask | ButtonPressMask | StructureNotifyMask);
 	XMapRaised(d, w);
-	char input[64] = {0}, stars[64];
+	char stars[64];
 	memset(stars, '*', sizeof(stars));
 	int n = 0, ok = 0, tooshort = 0;
 	for (;;) {
@@ -63,7 +79,6 @@ main(int argc, char **argv)
 		}
 		if (e.type == KeyPress) {
 			KeySym key;
-			char ch[8];
 			int len = XLookupString(&e.xkey, ch, sizeof(ch), &key, NULL);
 			if (key == XK_Escape) break;
 			if (key == XK_Return) {
@@ -89,6 +104,7 @@ main(int argc, char **argv)
 		XDrawRectangle(d,w,gc,316,92,100,30);
 		XDrawString(d,w,gc,342,112,"Connect",7);
 	}
+	explicit_bzero(ch, sizeof(ch));
 	if (ok) ok = write(STDOUT_FILENO, input, n) == n;
 	explicit_bzero(input, sizeof(input));
 	XCloseDisplay(d);

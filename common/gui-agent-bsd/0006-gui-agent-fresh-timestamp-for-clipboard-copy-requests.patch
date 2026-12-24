@@ -11,26 +11,43 @@ Take a fresh server time before XConvertSelection, and answer a refused
 conversion with empty clipboard data.
 ---
 diff --git a/gui-agent/vmside.c b/gui-agent/vmside.c
+index 2cb3dff4511df3c8dfd9de5e7e19a0b18d2adcb8..693bf0ad9111bb8e86729de129a182f917a16294 100644
 --- a/gui-agent/vmside.c
 +++ b/gui-agent/vmside.c
-@@ -1317,7 +1317,15 @@
+@@ -155,6 +155,7 @@
+     };
+     unsigned int clipboard_data_len;
+     bool clipboard_is_image;
++    bool clipboard_req_pending;
+     unsigned char *incr_data;   /* selection received in INCR chunks */
+     unsigned int incr_data_len;
+     bool incr_active;
+@@ -1317,8 +1318,22 @@
      if (g->log_level > 0)
          fprintf(stderr, "selection event, target=%s\n",
                  XGetAtomName(g->display, ev->target));
 -    if (ev->requestor != g->stub_win || ev->property != g->qprop)
-+    if (ev->requestor != g->stub_win)
+-        return;
++    if (ev->requestor != g->stub_win || ev->selection != g->clipboard)
 +        return;
 +    if (ev->property == None) {
++        if (!g->clipboard_req_pending)
++            return;
++        g->clipboard_req_pending = false;
 +        /* The owner refused the conversion: answer dom0 with an empty
 +         * clipboard instead of leaving its request without a reply. */
 +        send_clipboard_data(g->vchan, g->stub_win, NULL, 0, g->protocol_version);
 +        return;
 +    }
 +    if (ev->property != g->qprop)
-         return;
++        return;
++    /* TARGETS can start a second conversion. Its refusal still needs a reply. */
++    if (ev->target != g->targets && ev->target != XA_ATOM)
++        g->clipboard_req_pending = false;
      XGetWindowProperty(g->display, ev->requestor, g->qprop, 0, 0, 0,
              AnyPropertyType, &type, &format, &len,
-@@ -2630,6 +2638,8 @@
+             &bytes_left, &data);
+@@ -2648,6 +2663,8 @@
      }
  }
  
@@ -39,7 +56,11 @@ diff --git a/gui-agent/vmside.c b/gui-agent/vmside.c
  #define CLIPBOARD_4WAY
  static void handle_clipboard_req(Ghandles * g, XID winid)
  {
-@@ -2647,6 +2657,10 @@
+@@ -2662,9 +2679,15 @@
+     if (g->log_level > 0)
+         fprintf(stderr, "clipboard req, owner=0x%lx\n", owner);
+     if (owner == None) {
++        g->clipboard_req_pending = false;
          send_clipboard_data(g->vchan, winid, NULL, 0, g->protocol_version);
          return;
      }
@@ -47,6 +68,7 @@ diff --git a/gui-agent/vmside.c b/gui-agent/vmside.c
 +     * (BSD) it can be older than the owner's selection time, and an ICCCM
 +     * owner such as xterm refuses a request older than its ownership. */
 +    g->time = fresh_server_time(g);
++    g->clipboard_req_pending = true;
      XConvertSelection(g->display, Clp, g->targets, g->qprop, g->stub_win, g->time);
  }
  

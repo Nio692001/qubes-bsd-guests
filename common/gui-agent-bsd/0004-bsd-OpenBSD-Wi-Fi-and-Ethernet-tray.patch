@@ -1,5 +1,5 @@
 diff --git a/bsd/build-openbsd.sh b/bsd/build-openbsd.sh
-index cb3282d149ee83a342707bc7c8a79415036d9c43..15a65ca63d4c7f504a34fdcfe601a1588821e1ae 100755
+index 6cae99c7e28c219dd70f732cf47536f1d282f6c0..0ea27855195ec62fc972d8cba5ab3f17d9040a6c 100755
 --- a/bsd/build-openbsd.sh
 +++ b/bsd/build-openbsd.sh
 @@ -112,6 +112,14 @@ install -m 755 "$T/bsd/gui5/qubes-keymap" "$O/usr/local/libexec/qubes/qubes-keym
@@ -19,10 +19,10 @@ index cb3282d149ee83a342707bc7c8a79415036d9c43..15a65ca63d4c7f504a34fdcfe601a158
  install -m 644 "$T/bsd/gui5/kshrc" "$O/usr/local/share/qubes-gui/kshrc"
 diff --git a/bsd/gui5/network-control.h b/bsd/gui5/network-control.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..34870bca69d838e9371c96b4f77e24c300c9ea02
+index 0000000000000000000000000000000000000000..c4251ad39549bbc72e0c8821a7040a14b2b7f6e2
 --- /dev/null
 +++ b/bsd/gui5/network-control.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,84 @@
 +/* Private, inherited stream between the session tray and its controller. */
 +#include <sys/socket.h>
 +#include <net/if.h>
@@ -69,12 +69,16 @@ index 0000000000000000000000000000000000000000..34870bca69d838e9371c96b4f77e24c3
 +{
 +	static const char *skip[] = {
 +#ifdef __FreeBSD__
-+		"xn", "vtnet", "epair", "lagg", "tun", "ng", "netmap", "wlanmon",
++		"xn", "vtnet", "epair", "lagg", "tun", "netmap", "wlanmon",
 +#endif
 +		"xnf", "xnb", "vio", "vmx", "vether", "vlan", "svlan",
 +		"bridge", "veb", "trunk", "aggr", "tap", "pair", "carp",
 +		"vxlan", "etherip", "egre", "nvgre", "tpmr", "mpw", "vport"
 +	};
++#ifdef __FreeBSD__
++	if (!strncmp(name, "ng", 2) && name[2] >= '0' && name[2] <= '9')
++		return 0;
++#endif
 +	if (type != IFM_ETHER && type != IFM_IEEE80211)
 +		return 0;
 +	for (size_t i = 0; i < sizeof(skip)/sizeof(skip[0]); i++)
@@ -82,12 +86,33 @@ index 0000000000000000000000000000000000000000..34870bca69d838e9371c96b4f77e24c3
 +			return 0;
 +	return 1;
 +}
++
++/* A down interface may have no current or active media word. Ask the
++ * kernel for supported media instead of trusting the tray's cached type. */
++static int
++media_type(int fd, struct ifmediareq *m)
++{
++	if (ioctl(fd, SIOCGIFMEDIA, m)) return 0;
++	int type = IFM_TYPE(m->ifm_current ? m->ifm_current : m->ifm_active);
++	if (type || m->ifm_count <= 0) return type;
++	__typeof__(*m->ifm_ulist) list[256];
++	if ((size_t)m->ifm_count > sizeof(list)/sizeof(list[0])) return 0;
++	m->ifm_ulist = list;
++	int ok = ioctl(fd, SIOCGIFMEDIA, m) == 0;
++	m->ifm_ulist = NULL;
++	if (!ok || (size_t)m->ifm_count > sizeof(list)/sizeof(list[0])) return 0;
++	for (int i = 0; i < m->ifm_count; i++) {
++		type = IFM_TYPE(list[i]);
++		if (type == IFM_ETHER || type == IFM_IEEE80211) return type;
++	}
++	return 0;
++}
 diff --git a/bsd/gui5/qubes-network-control.c b/bsd/gui5/qubes-network-control.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..5171a8cfe1303e2a536f733b88c8d4f4130ebeb1
+index 0000000000000000000000000000000000000000..2ce9806dc62af64625a351615772885f4ddc81c8
 --- /dev/null
 +++ b/bsd/gui5/qubes-network-control.c
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,263 @@
 +/* Root session launcher. No display access, public socket or doas rule. */
 +#include <sys/types.h>
 +#include <sys/ioctl.h>
@@ -255,8 +280,11 @@ index 0000000000000000000000000000000000000000..5171a8cfe1303e2a536f733b88c8d4f4
 +		return q->op == AUTO;
 +	if (q->op == DISCOVER)
 +		return 1;
++	for (size_t i = 0; i < sizeof(q->ssid) && q->ssid[i]; i++)
++		if ((unsigned char)q->ssid[i] < 0x20 || (unsigned char)q->ssid[i] > 0x7e)
++			return 0;
 +	return q->op == JOIN && q->ssid[0] && !q->ssid[32] && !q->pass[63] &&
-+	    !strpbrk(q->ssid, "\r\n") && !strpbrk(q->pass, "\r\n") &&
++	    !strpbrk(q->pass, "\r\n") &&
 +	    (!q->pass[0] || strlen(q->pass) >= 8);
 +}
 +
@@ -266,9 +294,7 @@ index 0000000000000000000000000000000000000000..5171a8cfe1303e2a536f733b88c8d4f4
 +	struct ifmediareq m = {0};
 +	if (!memchr(q->name, 0, sizeof(q->name))) return 0;
 +	memcpy(m.ifm_name, q->name, sizeof(m.ifm_name));
-+	if (ioctl(fd, SIOCGIFMEDIA, &m))
-+		return 0;
-+	int type = IFM_TYPE(m.ifm_current ? m.ifm_current : m.ifm_active);
++	int type = media_type(fd, &m);
 +	if (!allowed(q, type))
 +		return 0;
 +	char *name = q->name;
@@ -282,15 +308,23 @@ index 0000000000000000000000000000000000000000..5171a8cfe1303e2a536f733b88c8d4f4
 +			return run((char *[]){"/sbin/ifconfig", name, "-wpakey", "nwid", "", "down", NULL}, NULL);
 +		return run((char *[]){"/sbin/ifconfig", name, "down", NULL}, NULL);
 +	}
-+	if (q->op == JOIN && !run((char *[]){"/usr/local/sbin/qubes-wifi-key", name, NULL}, q))
-+		return 0;
++	if (q->op == JOIN) {
++		struct request identity = {0};
++		strlcpy(identity.ssid, q->ssid, sizeof(identity.ssid));
++		if (!run((char *[]){"/usr/local/sbin/qubes-wifi-mac", "join", name, NULL}, &identity) ||
++		    !run((char *[]){"/usr/local/sbin/qubes-wifi-key", name, NULL}, q))
++			return 0;
++		explicit_bzero(q->pass, sizeof(q->pass));
++	}
 +	/* OpenBSD accepts one address family per invocation. */
 +	if (!run((char *[]){"/sbin/ifconfig", name, "inet", "autoconf", "up", NULL}, NULL))
 +		return 0;
 +	/* qubes-wifi-key only stores the key: a wrong passphrase shows up as a
 +	 * link that never comes up, so report it instead of "requested". */
-+	if (q->op == JOIN && !associated(name))
++	if (q->op == JOIN && !associated(name)) {
++		run((char *[]){"/sbin/ifconfig", name, "-wpakey", "nwid", "", NULL}, NULL);
 +		return AUTH_TIMEOUT;
++	}
 +	return run((char *[]){"/sbin/ifconfig", name, "inet6", "autoconf", NULL}, NULL);
 +#endif
 +}
@@ -327,7 +361,8 @@ index 0000000000000000000000000000000000000000..5171a8cfe1303e2a536f733b88c8d4f4
 +		return 1;
 +	for (;;) {
 +		struct request q = {0};
-+		struct result r = {0};
++		struct result r;
++		memset(&r, 0, sizeof(r));
 +		if (transfer(pair[0], &q, sizeof(q), 0)) {
 +			explicit_bzero(&q, sizeof(q));
 +			break;
@@ -338,17 +373,18 @@ index 0000000000000000000000000000000000000000..5171a8cfe1303e2a536f733b88c8d4f4
 +			break;
 +	}
 +	close(pair[0]);
-+	waitpid(pid, NULL, 0);
++	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 +	return 0;
 +}
 diff --git a/bsd/gui5/qubes-network-tray.c b/bsd/gui5/qubes-network-tray.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..f9273f8b822030590d4c4c6f594edd124afee586
+index 0000000000000000000000000000000000000000..f475fe5e02a7fba62d9b862fd65618f4ff88d410
 --- /dev/null
 +++ b/bsd/gui5/qubes-network-tray.c
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,657 @@
 +/* OpenBSD sys-net link indicators. Network requests use an inherited channel. */
 +#include <sys/types.h>
++#include <sys/resource.h>
 +#include <sys/socket.h>
 +#include <sys/ioctl.h>
 +#include <net/if.h>
@@ -435,9 +471,22 @@ index 0000000000000000000000000000000000000000..f9273f8b822030590d4c4c6f594edd12
 +
 +static struct card *busy;
 +static int connected = 1, waiting;
-+static pid_t prompt;
++static volatile sig_atomic_t prompt;
 +static int answer = -1;
 +static struct request request;
++static char response[65];
++
++static void
++terminate_tray(int sig)
++{
++	(void)sig;
++	if (prompt > 0) kill(prompt, SIGTERM);
++	/* Volatile stores and _exit are safe even in an interrupted read. */
++	volatile unsigned char *p = (volatile unsigned char *)&request;
++	for (size_t i = 0; i < sizeof(request); i++) p[i] = 0;
++	for (size_t i = 0; i < sizeof(response); i++) ((volatile char *)response)[i] = 0;
++	_exit(1);
++}
 +
 +static const char *
 +label(const struct card *c)
@@ -616,11 +665,11 @@ index 0000000000000000000000000000000000000000..f9273f8b822030590d4c4c6f594edd12
 +static void
 +answer_ready(void)
 +{
-+	char buf[65] = {0};
++	memset(response, 0, sizeof(response));
 +	int status = 0;
 +	size_t n = 0;
-+	while (n < sizeof(buf)) {
-+		ssize_t got = read(answer, buf+n, sizeof(buf)-n);
++	while (n < sizeof(response)) {
++		ssize_t got = read(answer, response+n, sizeof(response)-n);
 +		if (got < 0 && errno == EINTR) continue;
 +		if (got <= 0) {
 +			if (got < 0) n = 0;
@@ -631,21 +680,22 @@ index 0000000000000000000000000000000000000000..f9273f8b822030590d4c4c6f594edd12
 +	XSelectInput(d, root, NoEventMask);
 +	close(answer);
 +	answer = -1;
-+	pid_t done = waitpid(prompt, &status, 0);
++	pid_t done;
++	do { done = waitpid(prompt, &status, 0); } while (done < 0 && errno == EINTR);
 +	prompt = 0;
 +	if (!busy || done < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
-+		explicit_bzero(buf, sizeof(buf));
++		explicit_bzero(response, sizeof(response));
 +		finish("Sign-in cancelled or unavailable");
 +		return;
 +	}
-+	if (n > 0 && buf[n-1] == '\n') n--;
-+	if (n < 8 || n > 63 || memchr(buf, 0, n) || memchr(buf, '\n', n)) {
-+		explicit_bzero(buf, sizeof(buf));
++	if (n > 0 && response[n-1] == '\n') n--;
++	if (n < 8 || n > 63 || memchr(response, 0, n) || memchr(response, '\n', n) || memchr(response, '\r', n)) {
++		explicit_bzero(response, sizeof(response));
 +		finish("A protected network requires 8 to 63 characters");
 +		return;
 +	}
-+	memcpy(request.pass, buf, n);
-+	explicit_bzero(buf, sizeof(buf));
++	memcpy(request.pass, response, n);
++	explicit_bzero(response, sizeof(response));
 +	submit();
 +}
 +
@@ -816,9 +866,7 @@ index 0000000000000000000000000000000000000000..f9273f8b822030590d4c4c6f594edd12
 +			;
 +		struct ifmediareq m = {0};
 +		strlcpy(m.ifm_name, a->ifa_name, sizeof(m.ifm_name));
-+		int type = 0;
-+		if (ioctl(fd, SIOCGIFMEDIA, &m) == 0)
-+			type = IFM_TYPE(m.ifm_current ? m.ifm_current : m.ifm_active);
++		int type = media_type(fd, &m);
 +		if (!type && c) {
 +			m.ifm_status = 0;
 +			type = c->wifi ? IFM_IEEE80211 : IFM_ETHER;
@@ -921,7 +969,9 @@ index 0000000000000000000000000000000000000000..f9273f8b822030590d4c4c6f594edd12
 +int
 +main(void)
 +{
-+	if (getuid() == 0 || geteuid() == 0)
++	struct rlimit zero = {0, 0};
++	if (setrlimit(RLIMIT_CORE, &zero) || signal(SIGTERM, terminate_tray) == SIG_ERR ||
++	    getuid() == 0 || geteuid() == 0)
 +		return 1;
 +	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 +	if (fd == -1 || !(d = XOpenDisplay(NULL)))
@@ -972,23 +1022,29 @@ index 0000000000000000000000000000000000000000..f9273f8b822030590d4c4c6f594edd12
 +		long long wait = next - millis();
 +		struct pollfd p[] = {
 +			{ .fd = ConnectionNumber(d), .events = POLLIN },
-+			{ .fd = waiting ? STDIN_FILENO : -1, .events = POLLIN },
++			{ .fd = STDIN_FILENO, .events = POLLIN },
 +			{ .fd = answer, .events = POLLIN }
 +		};
 +		if (wait > 0 && poll(p, 3, wait) < 0) {
 +			if (errno == EINTR) continue;
 +			return 1;
 +		}
-+		if (p[1].revents) { reply(); next = 0; }
++		if (p[1].revents) {
++			if (!waiting || (p[1].revents & (POLLHUP | POLLERR | POLLNVAL)))
++				terminate_tray(0);
++			reply();
++			next = 0;
++		}
++		if (!connected) terminate_tray(0);
 +		if (p[2].revents) answer_ready();
 +	}
 +}
 diff --git a/bsd/gui5/test-network-control.c b/bsd/gui5/test-network-control.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a287d988b1969a1cc9406a26cf38934250f5bfc
+index 0000000000000000000000000000000000000000..426cd3d5ccb1fe61e1dd7cf62fe5483d2093702d
 --- /dev/null
 +++ b/bsd/gui5/test-network-control.c
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,67 @@
 +/* No network calls. Test the same filters used by the session controller. */
 +#include <assert.h>
 +#define main controller_main
@@ -1026,6 +1082,10 @@ index 0000000000000000000000000000000000000000..1a287d988b1969a1cc9406a26cf38934
 +	strcpy(q.ssid, "test");
 +	assert(allowed(&q, IFM_IEEE80211));
 +	assert(!allowed(&q, IFM_ETHER));
++	for (int i = 1; i < 256; i++) {
++		q.ssid[0] = (char)i;
++		assert(allowed(&q, IFM_IEEE80211) == (i >= 32 && i <= 126));
++	}
 +	q.ssid[0] = '\n';
 +	assert(!allowed(&q, IFM_IEEE80211));
 +	struct result r = {0};
@@ -1447,12 +1507,10 @@ index a0855578ed637469e3de48501f1f22a935409ef8..f31c3dfd53066f917e5d46f4786584e7
  big=$(find $S -type f -size +$((CAP / 512))); [ -z "$big" ] || die "over the Salt cap: $big"
  # the libraries the agent links (for the install-time check and the log)
 diff --git a/bsd/qubes-run-xorg b/bsd/qubes-run-xorg
-index 80a7a0c8cf9247b56f39516e7c53ecffc9ad7142..07a2620e74e648496b19cee93563dfaa8de467d7 100755
+index 05edda4104859358762757a1430c406463eaf1b9..30af9162f3229a5f4a484b5a9a1c5bc2ba289012 100755
 --- a/bsd/qubes-run-xorg
 +++ b/bsd/qubes-run-xorg
-@@ -101,6 +101,16 @@ chmod 755 "$SS"
- 		echo "$(date) qubes-run-xorg: no X socket /tmp/.X11-unix/X0 after 30 s; no session (see /var/log/Xorg.qubes.log, /var/log/qubes/xorg-start.log)" >> "$SL"
- 		exit 1
+@@ -109,2 +109,15 @@
  	fi
 +	# Network controller only for a GUI network provider without an upstream.
 +	(
@@ -1462,8 +1520,9 @@ index 80a7a0c8cf9247b56f39516e7c53ecffc9ad7142..07a2620e74e648496b19cee93563dfaa
 +		/usr/bin/timeout 3 "$db" /qubes-netvm-gateway >/dev/null || exit 0
 +		ip=$(/usr/bin/timeout 3 "$db" /qubes-ip)
 +		[ "$?" = 2 ] && [ -z "$ip" ] || exit 0
-+		exec /usr/local/libexec/qubes/qubes-network-control "$DEFAULT_USER"
++		while [ -S /tmp/.X11-unix/X0 ]; do
++			/usr/local/libexec/qubes/qubes-network-control "$DEFAULT_USER"
++			sleep 3
++		done
 +	) </dev/null >/dev/null 2>&1 &
  	# wfs5: the session is restarted when it ends, at most 5 starts in all, with
- 	# a growing pause; each start may log at most 1000 lines (head closes the
- 	# pipe, so a session that floods its output dies and counts as one start).

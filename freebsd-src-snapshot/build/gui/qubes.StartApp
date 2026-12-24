@@ -17,6 +17,7 @@ export QUBES_VMSHELL_USER
 if [ -r /opt/qubes/libexec/qubes-vmshell-hook ]; then
 	. /opt/qubes/libexec/qubes-vmshell-hook
 fi
+set -f
 arg=${1:-${QREXEC_SERVICE_ARGUMENT:-}}
 case "$arg" in ''|.*|*[!A-Za-z0-9_.+-]*) exit 1 ;; esac
 exec qubes-desktop-run "$arg"
