@@ -25,12 +25,15 @@ signal sent); every download failed (0/200) until restart.
 Compiled -Werror clean on 0001-0029 (GENERIC.MP flags; also without
 -DMULTIPROCESSOR): 3 mfence in if_xnf.o where there were none.
 
+Review of 2026-12-23 (T-008): the watchdog schedules the interrupt task for the reap instead of calling
+xnf_txeof() itself, beside that task.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
 --- a/sys/dev/pv/if_xnf.c	Sun Dec  6 20:09:45 2026
 +++ b/sys/dev/pv/if_xnf.c	Fri Dec 11 03:16:18 2026
-@@ -633,6 +633,17 @@
+@@ -638,6 +638,17 @@
  			    ((txr->txr_prod - txr->txr_cons) >> 1) + 1;
  		bus_dmamap_sync(sc->sc_dmat, sc->sc_tx_rmap, 0, 0,
  		    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
@@ -48,24 +51,28 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  		if (prod - txr->txr_prod_event < prod - oprod)
  			xen_intr_signal(sc->sc_xih);
  		ifp->if_timer = 5;
-@@ -794,6 +805,16 @@
+@@ -799,6 +810,20 @@
  	printf("%s: tx stuck: prod %u cons %u,%u evt %u,%u\n",
  	    ifp->if_xname, txr->txr_prod, txr->txr_cons, sc->sc_tx_cons,
  	    txr->txr_prod_event, txr->txr_cons_event);
 +	/*
 +	 * Recover from a lost notification instead of only reporting it: tell
 +	 * the backend again and reap what it has done, as the Linux and FreeBSD
-+	 * netfronts do on their timeouts.
++	 * netfronts do on their timeouts.  The reap is left to the interrupt
++	 * task (xen_intr_schedule): xnf_txeof() has no lock of its own, and
++	 * called from here it would walk the ring beside that task, which the
++	 * signal just sent makes likely: two unloads and two frees of one
++	 * buffer.  The timer is set first; the reap clears it when all is done.
 +	 */
 +	virtio_membar_sync();
 +	xen_intr_signal(sc->sc_xih);
-+	xnf_txeof(sc);
 +	if (sc->sc_tx_cons != txr->txr_prod)
 +		ifp->if_timer = 5;
++	xen_intr_schedule(sc->sc_xih);
  }
  
  void
-@@ -985,6 +1006,7 @@
+@@ -990,6 +1015,7 @@
  
  	if ((prod - cons < XNF_RX_MIN) && (ifp->if_flags & IFF_RUNNING))
  		resched = 1;

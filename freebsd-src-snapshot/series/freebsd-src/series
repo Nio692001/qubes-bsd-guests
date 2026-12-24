@@ -6,13 +6,16 @@
 0004-xen-evtchn-fix-race-in-get_evtchn_from_port-upstream-be79ae56.patch
 # 0006: FreeBSD main's 2026-12-15 landing for PR 300921 (e4cc9381, PVH early DELAY).
 0006-x86-xen-early-delay-upstream-e4cc9381.patch
-# 0007 (v2, SHA-256 aef7d33c): xen/netback optional hotplug-status wait (hw.xnb.hotplug_wait="1", vif-route-qubes v2+).
+# 0007 (v3, SHA-256 4e941992): xen/netback optional hotplug-status wait (hw.xnb.hotplug_wait="1", vif-route-qubes v2+).
+#   v3 (2026-12-23 review, T-014): no XenStore read under sc_lock; xnb_shutdown() waits for a connect the callback began.
 0007-xen-netback-optionally-wait-for-the-hotplug-script.patch
 # 0008-0009: xen/gntdev cleanup fixes (c91ea441, c5f0edf9).
 0008-xen-gntdev-avoid-stale-gref_previous-roger-rp25.patch
 0009-xen-gntdev-free-individual-gntdev-elements-roger-rp25.patch
 # 0010-0011: FreeBSD main's 2026-12-15 landings for PRs 301829 (0c10a78d with "!uiomove" ring-wrap fix) and 301831 (0a8ea228).
+#   0010 (2026-12-23 review, T-029): the ring-wrap copy keeps uiomove()'s own return value.
 0010-xen-evtchn-fix-lost-wakeup-upstream-0c10a78d-uiomove-fix.patch
 0011-xen-evtchn-release-bind-mutex-upstream-0a8ea228.patch
-# 0012 (v1, SHA-256 6b99b620): xen/blkfront BIO_DELETE -> BLKIF_OP_DISCARD for UFS TRIM (hw.xbd.xbd_enable_discard).
+# 0012 (v2, SHA-256 beff843d): xen/blkfront BIO_DELETE -> BLKIF_OP_DISCARD for UFS TRIM (hw.xbd.xbd_enable_discard).
+#   v2 (2026-12-23 review, T-044): the response status is read from the shared ring once.
 0012-xen-blkfront-discard-trim.patch

@@ -1,0 +1,72 @@
+# What openbsd/kernel/build-kern.sh applies to OpenBSD 8.0's sys.tar.gz, in this order, and nothing else:
+# sha256 and file name, as sha256sum prints them.  First OpenBSD's errata with a kernel part, up to the
+# level below (the signed files as fetched; the list of openbsd/kernel-patches/SERIES), then the patches
+# of openbsd/kernel-patches and QVHCI_MAJOR.  The build stops if a file is missing, extra, renamed or
+# changed.  Written by "python3 openbsd/kernel/tests/kseries.py manifest openbsd/kernel-patches": write
+# it again after any change to the series, and add a new erratum here and to SERIES before building it.
+# errata-level: 035
+b87a94e71749d687e66ef07826ddf81fd939f91d4b65e75ed404ce9f20c634e9  001_ppp.patch.sig
+4facecb2c7ca25f3154bb51585ae636e7950c121ab0218f8855febeacd31d82c  003_aesgmac.patch.sig
+6f6461784b32a43b0f8acc58bd400279ca1e0b44602d25b591e8d14342da496a  004_video.patch.sig
+1321bae9d4739e649a07f13b9986416eda774e7ffc77202e2bf9f096b45b0532  008_pffq.patch.sig
+04d7138a8a9f97d6527017e06cb261cdff6f7c4c109b4619b815bf33108093d0  009_unveil.patch.sig
+1f42226132f5cb50ad611e47520e8799c49b4c3c15ac61cc7c9915cd76f8d224  012_syszlib.patch.sig
+09903d98e53c7ffa7406fc680861312a5f82a463dc6d49e959bfddba0e5a2799  014_kbind.patch.sig
+71b0b01ebfdc2f1084e2cabcddcdbd300e6a64e8806c9149ff4a8e3f88387b9a  016_tcpsack.patch.sig
+01f25f10d856d6258e712a2216b3b1ed122845a02c7eb71a08f154aa50f51e38  017_tcpsyn.patch.sig
+dba0001243e80684dfba5beee4109577d6b2879ee4f1003e6f1c393c9aa21415  018_nd6dad.patch.sig
+27791be4eb4cbc290b326b95aef12e0ddcb14bb11011d259c7bf95ff2b385046  019_wscons.patch.sig
+cfbd2f9f0584f8ea4e959b68f573200b03f2c06b62b660fc88fe938ca5598813  021_pty.patch.sig
+b1f3b6c353b3e4babb8df1c41130134e34f64937f7d9930d1febdbc3a4b86e72  022_kqueue.patch.sig
+cd3e76b8eb3b57226a9a019160fc461cf01d87e5d77f98399e730596902a8414  023_vnode.patch.sig
+c2dfd9ac2d03011de1f75f8a1dc8acde36d73ad7a5846818357f4ea96d0533c8  024_swpgonly.patch.sig
+83cbd6b5ece10db9ed8873e213c26ef76c400e2588b9148ec90734d67af6653e  025_mxcsr.patch.sig
+8c41efcbcd4044a275829f3d3c57a748e3c6de6f2e8d4ecd429e87d6eaf243d7  026_wsdelete.patch.sig
+7ee44b27a7acfb0f5d4e3ee09e77d736435cfbddea25326ff3a9af0b78b323da  027_sppp.patch.sig
+c725c373821ef06b132f13203d9cfdfd547147c7f8f93f1d2789cce1671e51b8  028_tcpqlen.patch.sig
+c2396b51b4bac1fd408201d659702866d3b2447123dffc23ef731d9ab79a9c97  029_tcpfinwait.patch.sig
+b653124e868627bd52c428e51f5a6ef3e151b7bc58c68961443aae621953aa0d  030_uvmiomin.patch.sig
+1502a23e88a09973e11fcd710dfaab3f5163527718b66af065bcb35933db93da  031_pfkeyunref.patch.sig
+162f6bb362f266cc3a1cb5bd9ff4057c55466b03cbef19606979de8a52b2388f  032_sysvmin.patch.sig
+f3b1f916d367fb66beb9c19e25f265ccb51bdd8dd1ef307801f7a8f71180339d  033_tcpfinkeep.patch.sig
+d228396534dff9c4668b154d90ea90ae6358fd2a7df4ba900c31de4051bdef2e  034_pfscrub.patch.sig
+30bb1eeea99458e622552b9c1d0d5a4fe070d83734414f797849ab3b5644f8e1  035_pfafto.patch.sig
+96637378da1856d3cedd77e09e574d9e48b29b91fd99b62725ad169fdc6c7f81  0001-amd64-tsc-take-the-TSC-and-LAPIC-rates-from-Xen-s-CP.patch
+88b1a8d17075177f2c119101195f11b8876dc17ab6341d18c34ce534de38b0cc  0002-amd64-tsc-without-the-invariant-TSC-flag-use-Xen-s-T.patch
+76a13352dde5434e15a163213e047c6b4dee0aa617f955242127d36df990bac9  0003-acpimadt-cope-with-a-MADT-that-has-no-I-O-APIC-Xen-P.patch
+6abfc2c510cf4b0a2cffda59c86c54a3c95805c78ffe15aeefbcb5749792bf5b  0004-amd64-clock-treat-register-D-0xff-as-no-RTC.patch
+9506619e20d287d5ad895b349d226c3d4d74e1c7dfb67d0c7fdceaf8a162777e  0005-wsdisplay-return-ENXIO-from-write-when-there-is-no-d.patch
+6d77d50af8f9d9ef28ebe7f56a4f521d158175e4982c9aec2ae4193ec75ec74e  0006-xen-clear-stale-grant-entries-when-a-grant-table-fra.patch
+aec6bf9c6b472eedbec109e809e60126b94fc316dd752edd4fede673605508fa  0007-xencons-new-Xen-PV-console-driver.patch
+db4cf7e996cc7047bb17c2447ed148da860605fb6f357498193248a31e5a4192  0008-amd64-xen-power-off-with-SCHEDOP_shutdown-when-there.patch
+92bb3922c1af109ce4cac570412679f68e596d7356a1388fc40634163d48e5ca  0009-xendev-dev-xen-evtchn.patch
+d2a57cee666ac23b8246cb887153eecceab1cebbd6f0d00987f91aaf45412efd  0010-xendev-dev-xen-xenstore.patch
+7ee29733ac6d20880b10be06e5909947bbba82b5e3215c1d6033f6271a1a5425  0011-xendev-dev-xen-gntdev-grant-mapping-and-sharing.patch
+2e21e6d89378af5e536d13ad9edb658c5a32989812b55a3e9faaa4d3043da08d  0012-xendev-status-ioctl.patch
+a4a06d6a385a847a5a4f9b294040d12a4b3bc7a6bdcd6fe1b19651ec39e9d9b3  0013-xendev-xenstore-watches.patch
+06cc75e0e23a78fff7efaa1b8b9f4cc63cbafd3f2f360d96b04387b1cd74a5ab  0014-xendev-bind-event-fix.patch
+62659629ce55b9507c2c04c24326e49a8752f89b4e3ed649a54807f1ab06ec93  0015-xenstore-take-the-xs_intr-lock.patch
+e01dd41e6ef5c7a69d20964d42ffae0162c2b41fb75ceea860691af5735340d6  0016-xnb-new-Xen-netback-driver-grant-copy-only-and-its-k.patch
+df5b718df205c4da70956ffea379357e5e1ee712a55429a59980d1fd4f748f48  0017-xnf-count-transmit-fragments-against-sc_tx_avail-cor.patch
+590edf7873acae9484a0dffa18b4546a42045d35163aab0e856812d73e086a67  0018-xnb-tree-t9-re-attach-and-hardening.patch
+20217d37fbb4ec7c0e965f50637696521ade847b8ea822263962fb20985abdac  0019-xen-set-the-system-clock-from-Xen-s-wall-clock-todr.patch
+c3df8b55c9f6f204545fcca1c91c45bad8f6aad4edf40161edbdc837b13b4a60  0020-xendev-coalesce-a-port-already-waiting-in-the-event-.patch
+4fc3ed70c6b3f2af999a669c3e38a01d9c109b146cda801f44eaed9ff0553f6d  0021-xbf-do-the-close-handshake-with-the-backend-on-detac.patch
+c54d19ecae43c04b3b7cf5f8c210ea5014f67647a8e2fa4995e61a1e7ee7b244  0022-xbf-abort-a-half-finished-attach-xbf_init_abort.patch
+bf2822a9331c1c0301ccdd179a0ca2de7cefdb21e54f770fe65b289f4847b12e  0023-xbf-keep-the-ring-when-the-backend-still-holds-it-on.patch
+82bec848c63fc492d8d14a16c62d8776c9bf560ae4a06aca3249bbf5a3c810e5  0024-xenballoon-a-balloon-driver-for-qmemman.patch
+4839b60ddf88f314ffda0fb09c080476f715df117df420de559ca72359c61546  0025-xen-xengnt-name-the-step-that-refused-a-grant-alloc.patch
+6914bc0a50b2a390592ffdfacec88300d28419c1eedd8d62e6343864e7e5a726  0026-xengnt-arm-the-deferred-release-retry-only-when-not-pending.patch
+99a86f2e4ed6bec3452e7e5507f31da79d39cf1d862eb77336e767af55aa2367  0027-xen-watch-frontend-types-that-did-not-exist-at-boot.patch
+23ea73a5d2398c904c3b1605657ded32916485d6f227b6528b2150d54b0a027d  0028-xen-a-removed-device-subtree-counts-as-empty.patch
+4ad48c545a004150681b2e47ed71c9fd00fab5e3991f22f4de44d140fa19f9d6  0029-xnf-close-down-with-the-backend-and-free-rings-only-after-it-closed.patch
+b7cba960dbe5f890c812766305fd4df313b5235bc21b620715fa5fda1bf22e29  0030-xnf-full-barrier-before-the-notify-check-and-a-watchdog-that-recovers.patch
+d59a78bf2e3a93fed66a6c42457998036f01cc7fc134f1adb0e1333d23f66ab1  0031-qvhci-usb-host-controller.patch
+8a6b74f656ae25949cdbc6a906e4516cc387ca8aa7a0c2941b6ff2751e967d77  0032-xengnt-gui-caps.patch
+baac952765719104503a5ac9cbc904b2e9d5ae91f23cff6c65dfff3c6bd95a3b  0033-xengnt-gui-window-limit-caps.patch
+eb7cd51af5de60ea1be46a47d285f0a43df599ab2a16235e6910bc77f022535e  0036.patch
+26daf0e3e806f3a6a5ba818aa1eb84a22dc097c754a28a2cab00fe29ed98a399  0037-xbf-detach-never-revoke-a-held-grant.patch
+219fa10a31ad2476f303f618f682c604f98a47ef6e17c172c0291dd192e00202  0038-arp-proxy-answer-with-the-requesting-interface-entry.patch
+88ad9a4288a688cfaaee205ad20bd560b5c7b7cccbba627bfdf9ac24369a4015  0039-xenballoon-one-console-line-per-target-change.patch
+2a02331dc616d4bca724495304157d1c3f6d1a82ec406198b2f83758bd895798  0040-xen-mask-evtchn-before-disestablish-and-fix-unmask-race.patch
+77a60c200656e08ac5403f38b58657ecec155293323bd5313290399b75cf1c3d  QVHCI_MAJOR

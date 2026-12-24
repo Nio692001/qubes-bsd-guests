@@ -28,6 +28,12 @@ One console line when a detach is deferred, one when it finishes, one if
 pages are kept.  Replaces the earlier patches 0034 and 0035 (8.0.35.5/.6),
 written on 8.0.35.7 (035.4 + 0036).
 
+Review of 2026-12-23 (T-007, T-009, T-010): xnf(4) detach revokes its grants with xen_bus_dmamap_tryunload and
+keeps rings and buffers the backend still holds, whatever state it reports; a failed attach releases the ring
+through xbf_ring_release; the deferred detach runs on the xenstore watch thread (the thread of xen_hotplug) and
+is taken off its queue before the softc is freed, one detach runs at a time, and a forced detach of a deferred
+device waits instead of returning EBUSY.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
@@ -41,7 +47,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  
  #include <machine/bus.h>
  
-@@ -182,6 +183,14 @@
+@@ -182,6 +183,15 @@
  	struct task		 sc_betask;
  	int			 sc_bewatch;
  	int			 sc_beclosed;	/* backend seen Closed (t14) */
@@ -51,15 +57,16 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 +	int			 sc_keep_left;	/* commands still held */
 +	int			 sc_keep_ticks;
 +	int			 sc_kept;	/* detach deferred */
++	int			 sc_detaching;	/* a detach is in xbf_detach */
 +	int			 sc_stopped;	/* xbf_stop ran */
 +	int			 sc_leaked;	/* bounce buffers kept */
  
  	int			 sc_caps;
  #define  XBF_CAP_BARRIER	  0x0001
-@@ -262,9 +271,10 @@
- int	xbf_ring_create(struct xbf_softc *);
+@@ -263,9 +273,10 @@
  void	xbf_ring_destroy(struct xbf_softc *);
  void	xbf_init_abort(struct xbf_softc *);
+ int	xbf_discard_ok(struct xbf_softc *, struct scsi_xfer *);
 -void	xbf_stop(struct xbf_softc *);
 -void	xbf_stop_keep(struct xbf_softc *);
 -int	xbf_backend_closed(struct xbf_softc *);
@@ -70,7 +77,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  void	xbf_backend_changed(void *);
  
  int	xbf_alloc_ccbs(struct xbf_softc *);
-@@ -293,6 +303,8 @@
+@@ -294,6 +305,8 @@
  	sc->sc_parent = parent;
  	sc->sc_dmat = xa->xa_dmat;
  	sc->sc_domid = xa->xa_domid;
@@ -79,21 +86,42 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  
  	memcpy(sc->sc_node, xa->xa_node, XEN_MAX_NODE_LEN);
  	memcpy(sc->sc_backend, xa->xa_backend, XEN_MAX_BACKEND_LEN);
-@@ -345,6 +357,13 @@
+@@ -346,6 +359,34 @@
  	struct xbf_softc *sc = (struct xbf_softc *)self;
  	int ostate = sc->sc_state;
  
-+	/* Second pass, from xbf_keep_detach: nothing is held any more. */
++	/*
++	 * One detach at a time.  Both callers, xen_hotplug and the deferred
++	 * xbf_keep_detach, run on the xenstore watch thread, so this only
++	 * turns away a caller from elsewhere while a detach sleeps.
++	 */
++	if (sc->sc_detaching)
++		return (EBUSY);
++	sc->sc_detaching = 1;
++
++	/* A later pass: xbf_keep_detach once nothing is held, or by force. */
 +	if (sc->sc_kept) {
-+		if (sc->sc_keep_left > 0)
++		if (sc->sc_keep_left > 0 && !(flags & DETACH_FORCE)) {
++			sc->sc_detaching = 0;
 +			return (EBUSY);
++		}
++		if (sc->sc_keep_left > 0) {
++			/*
++			 * A forced detach can't fail: stop the retry timer
++			 * and wait here, never spin.
++			 */
++			timeout_del_barrier(&sc->sc_keep_to);
++			while ((sc->sc_keep_left = xbf_stop(sc)) > 0)
++				tsleep_nsec(&sc->sc_keep_left, PRIBIO,
++				    "xbfkeep", SEC_TO_NSEC(1));
++		}
 +		goto release;
 +	}
 +
  	if (sc->sc_bewatch) {
  		xs_unwatch(sc->sc_parent, &sc->sc_betask);
  		sc->sc_bewatch = 0;
-@@ -357,12 +376,39 @@
+@@ -358,12 +399,52 @@
  
  	if (ostate == XBF_CONNECTED || ostate == XBF_CLOSING) {
  		xen_intr_disestablish(sc->sc_xih);
@@ -122,22 +150,37 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 +			    "detach deferred until it lets go\n",
 +			    sc->sc_dev.dv_xname, sc->sc_keep_left);
 +			timeout_add_sec(&sc->sc_keep_to, 1);
++			sc->sc_detaching = 0;
 +			return (EBUSY);
 +		}
  	}
  
+-	if (sc->sc_scsibus)
+-		return (config_detach(sc->sc_scsibus, flags | DETACH_FORCE));
 + release:
++	/*
++	 * No retry and no deferred detach may run once this returns: the
++	 * softc is freed.  The task can only be queued here, not running:
++	 * it runs on this thread (or this is the task).
++	 */
 +	timeout_del_barrier(&sc->sc_keep_to);
++	xs_task_del(sc->sc_parent, &sc->sc_keep_task);
 +	if (sc->sc_stopped && (xbf_ring_release(sc) || sc->sc_leaked))
 +		printf("%s: backend still holds %s%s%d bounce buffers; "
 +		    "kept for good\n", sc->sc_dev.dv_xname,
 +		    sc->sc_xr != NULL ? "the ring" : "",
 +		    sc->sc_xr != NULL ? " and " : "", sc->sc_leaked);
 +
- 	if (sc->sc_scsibus)
- 		return (config_detach(sc->sc_scsibus, flags | DETACH_FORCE));
++	if (sc->sc_scsibus) {
++		int error;
++
++		error = config_detach(sc->sc_scsibus, flags | DETACH_FORCE);
++		if (error)
++			sc->sc_detaching = 0;
++		return (error);
++	}
  
-@@ -443,6 +489,10 @@
+@@ -445,6 +526,10 @@
  			xbf_scsi_done(xs, XS_NOERROR);
  			return;
  		}
@@ -148,7 +191,30 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  		break;
  	case INQUIRY:
  		xbf_scsi_inq(xs);
-@@ -1327,66 +1377,103 @@
+@@ -1329,7 +1414,9 @@
+  * Initialised, even while the toolstack is removing the device).  Report
+  * Closed and free the ring only once the backend reads Closed, i.e. it has
+  * unmapped everything.  If it doesn't, keep the ring: a few leaked pages are
+- * better than freeing grants dom0 holds (t13).
++ * better than freeing grants dom0 holds (t13).  Closed is only what the
++ * backend says: the ring goes through xbf_ring_release, which keeps it when
++ * its grants cannot be revoked, as on detach (0037).
+  */
+ void
+ xbf_init_abort(struct xbf_softc *sc)
+@@ -1338,7 +1425,10 @@
+ 	    strlen(XEN_STATE_CLOSED)) == 0 &&
+ 	    xs_await_transition(sc->sc_parent, sc->sc_backend, "state",
+ 	    XEN_STATE_CLOSED, 15000) == 0) {
+-		xbf_ring_destroy(sc);
++		if (xbf_ring_release(sc) == 0)
++			return;
++		printf("%s: backend reports Closed but still holds the ring, "
++		    "keeping it\n", sc->sc_dev.dv_xname);
+ 		return;
+ 	}
+ 	printf("%s: backend did not close, keeping the ring\n",
+@@ -1354,66 +1444,109 @@
  }
  
  /*
@@ -248,8 +314,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  {
 -	struct xbf_ccb *ccb, *nccb;
 -	bus_dmamap_t map;
-+	struct xbf_softc *sc = arg;
- 
+-
 -	bus_dmamap_sync(sc->sc_dmat, sc->sc_xr_dma.dma_map, 0,
 -	    sc->sc_xr_dma.dma_map->dm_mapsize, BUS_DMASYNC_POSTREAD |
 -	    BUS_DMASYNC_POSTWRITE);
@@ -264,14 +329,15 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 -		bus_dmamap_sync(sc->sc_dmat, map, 0, map->dm_mapsize,
 -		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 -		bus_dmamap_unload(sc->sc_dmat, map);
--
++	struct xbf_softc *sc = arg;
+ 
 -		xbf_reclaim_cmd(ccb->ccb_xfer);
 -		xbf_scsi_done(ccb->ccb_xfer, XS_SELTIMEOUT);
 +	sc->sc_keep_left = xbf_stop(sc);
 +	if (sc->sc_keep_left == 0) {
 +		printf("%s: backend let go, finishing the detach\n",
 +		    sc->sc_dev.dv_xname);
-+		task_add(systq, &sc->sc_keep_task);
++		xs_task_add(sc->sc_parent, &sc->sc_keep_task);
 +		return;
  	}
 +	if (++sc->sc_keep_ticks % 300 == 0)
@@ -281,7 +347,13 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 +}
  
 -	xbf_ring_destroy(sc);
-+/* The deferred detach, on systq once nothing is held. */
++/*
++ * The deferred detach, once nothing is held.  It runs on the xenstore watch
++ * thread (xs_task_add), the thread of xen_hotplug: a hotplug detach of this
++ * device can then not run beside it, and xbf_detach takes this task off the
++ * queue before the softc is freed.  On systq it could be left queued for a
++ * softc that xen_hotplug had already detached and freed.
++ */
 +void
 +xbf_keep_detach(void *arg)
 +{
@@ -341,3 +413,115 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  
  /* xengnt.c: map one page granted by another domain into the kernel. */
  struct xengnt_obj;
+--- a/sys/dev/pv/if_xnf.c
++++ b/sys/dev/pv/if_xnf.c
+@@ -203,6 +203,7 @@
+ void	xnf_backend_changed(void *);
+ int	xnf_backend_closed(struct xnf_softc *);
+ void	xnf_stop_keep(struct xnf_softc *);
++int	xnf_release_grants(struct xnf_softc *);
+ int	xnf_lladdr(struct xnf_softc *);
+ int	xnf_ioctl(struct ifnet *, u_long, caddr_t);
+ int	xnf_media_change(struct ifnet *);
+@@ -344,19 +345,20 @@
+ {
+ 	struct xnf_softc *sc = (struct xnf_softc *)self;
+ 	struct ifnet *ifp = &sc->sc_ac.ac_if;
+-	int closed;
++	int held;
+ 
+ 	if (sc->sc_bewatch) {
+ 		xs_unwatch(sc->sc_parent, &sc->sc_betask);
+ 		sc->sc_bewatch = 0;
+ 	}
+-	closed = sc->sc_beclosed || xnf_backend_closed(sc);
+ 	sc->sc_closing = 1;
+ 
+-	if (closed)
+-		xnf_stop(sc);
+-	else
+-		xnf_stop_keep(sc);
++	/*
++	 * Quiesce only, whatever the backend says its state is: xnf_stop()
++	 * drains the rings and so removes grants with the call that panics
++	 * on a grant the backend still holds.
++	 */
++	xnf_stop_keep(sc);
+ 
+ 	ether_ifdetach(ifp);
+ 	if_detach(ifp);
+@@ -364,19 +366,24 @@
+ 	xen_intr_disestablish(sc->sc_xih);
+ 
+ 	/*
+-	 * Free the rings and buffers only once the backend was seen Closed:
+-	 * until then it may still map them, and removing a grant dom0 still
+-	 * holds panics in xen_grant_table_remove (as for xbf, t14).  A device
+-	 * removed by force leaks its rings and receive buffers.
++	 * "Closed" is only what the backend wrote to xenstore; it can say so
++	 * and still hold our grants (seen with xbf: 0037).  So ask the grant
++	 * table, not the backend: revoke every grant with a call that never
++	 * spins or panics, and free the rings and buffers only if all of
++	 * them went.  The destroy functions then find nothing left to
++	 * revoke.  Otherwise keep everything: the pages are ours and are
++	 * never reused, a few of them leak per such detach.
+ 	 */
+-	if (closed) {
++	held = xnf_release_grants(sc);
++	if (held == 0) {
+ 		if (sc->sc_tx_ring)
+ 			xnf_tx_ring_destroy(sc);
+ 		if (sc->sc_rx_ring)
+ 			xnf_rx_ring_destroy(sc);
+ 	} else
+-		printf("%s: backend did not close, keeping the rings\n",
+-		    sc->sc_dev.dv_xname);
++		printf("%s: backend still holds %d of our grant maps, "
++		    "keeping the rings and buffers\n", sc->sc_dev.dv_xname,
++		    held);
+ 
+ 	return (0);
+ }
+@@ -550,6 +557,42 @@
+ 	return (strcmp(state, XEN_STATE_CLOSED) == 0);
+ }
+ 
++/*
++ * Revoke the grants of every transmit and receive buffer and of both rings
++ * with xen_bus_dmamap_tryunload(), which leaves a grant the backend still
++ * holds alone instead of spinning and panicking in xen_grant_table_remove.
++ * Returns the number of maps still held; 0 means every map is unloaded.
++ * The interface must be quiesced (xnf_stop_keep) and its interrupt gone.
++ */
++int
++xnf_release_grants(struct xnf_softc *sc)
++{
++	int i, held = 0;
++
++	for (i = 0; i < XNF_TX_DESC; i++) {
++		if (sc->sc_tx_buf[i].txb_dmap == NULL)
++			continue;
++		if (xen_bus_dmamap_tryunload(sc->sc_dmat,
++		    sc->sc_tx_buf[i].txb_dmap) != 0)
++			held++;
++	}
++	for (i = 0; i < XNF_RX_DESC; i++) {
++		if (sc->sc_rx_dmap[i] == NULL)
++			continue;
++		if (xen_bus_dmamap_tryunload(sc->sc_dmat,
++		    sc->sc_rx_dmap[i]) != 0)
++			held++;
++	}
++	if (sc->sc_tx_ring != NULL &&
++	    xen_bus_dmamap_tryunload(sc->sc_dmat, sc->sc_tx_rmap) != 0)
++		held++;
++	if (sc->sc_rx_ring != NULL &&
++	    xen_bus_dmamap_tryunload(sc->sc_dmat, sc->sc_rx_rmap) != 0)
++		held++;
++
++	return (held);
++}
++
+ /*
+  * The backend's state changed.  When it goes Closing (or straight to
+  * Closed) stop the interface and answer Closed; the backend then unmaps

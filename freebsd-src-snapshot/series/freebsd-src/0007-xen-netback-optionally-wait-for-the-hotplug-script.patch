@@ -1,5 +1,5 @@
 diff --git a/sys/dev/xen/netback/netback.c b/sys/dev/xen/netback/netback.c
-index 1d07959..773dd4f 100644
+index 1d07959..2ea4da8 100644
 --- a/sys/dev/xen/netback/netback.c
 +++ b/sys/dev/xen/netback/netback.c
 @@ -91,6 +91,20 @@
@@ -23,7 +23,7 @@ index 1d07959..773dd4f 100644
  #define	XNB_SG	1	/* netback driver supports feature-sg */
  #define	XNB_GSO_TCPV4 0	/* netback driver supports feature-gso-tcpv4 */
  #define	XNB_RX_COPY 1	/* netback driver supports feature-rx-copy */
-@@ -503,6 +517,12 @@ struct xnb_softc {
+@@ -503,6 +517,18 @@ struct xnb_softc {
  
  	/** Name of the interface */
  	char			 if_name[IFNAMSIZ];
@@ -33,10 +33,16 @@ index 1d07959..773dd4f 100644
 +
 +	/** The hotplug script has run, or we are not waiting for it. */
 +	bool			hotplug_done;
++
++	/**
++	 * The hotplug callback is inside xnb_connect().  Set and cleared
++	 * under sc_lock; xnb_shutdown() waits for it to clear.
++	 */
++	bool			hotplug_connecting;
  };
  
  /*---------------------------- Debugging functions ---------------------------*/
-@@ -994,7 +1014,8 @@ xnb_connect(struct xnb_softc *xnb)
+@@ -994,7 +1020,8 @@ xnb_connect(struct xnb_softc *xnb)
  {
  	int	error;
  
@@ -46,7 +52,26 @@ index 1d07959..773dd4f 100644
  		return;
  
  	if (xnb_collect_xenstore_info(xnb) != 0)
-@@ -1054,6 +1075,13 @@ xnb_shutdown(struct xnb_softc *xnb)
+@@ -1049,11 +1076,32 @@ xnb_shutdown(struct xnb_softc *xnb)
+ 	if ((xnb->flags & XNBF_IN_SHUTDOWN) != 0)
+ 		return (EAGAIN);
+ 
++	/*
++	 * The hotplug callback connects without sc_lock (connecting
++	 * sleeps).  Let a connect it has begun finish before tearing
++	 * down, so the two never run at once; it begins none once the
++	 * shutdown flags are set below.  The sleep drops sc_lock, so
++	 * look again at who else started a shutdown meanwhile.
++	 */
++	while (xnb->hotplug_connecting) {
++		mtx_sleep(&xnb->hotplug_connecting, &xnb->sc_lock, 0,
++		    "xnbhpc", 0);
++		if ((xnb->flags & XNBF_IN_SHUTDOWN) != 0)
++			return (EAGAIN);
++	}
++
+ 	xnb->flags |= XNBF_SHUTDOWN;
+ 
  	xnb->flags |= XNBF_IN_SHUTDOWN;
  
  	mtx_unlock(&xnb->sc_lock);
@@ -60,7 +85,7 @@ index 1d07959..773dd4f 100644
  	/* Free the network interface */
  	xnb->carrier = 0;
  	if (xnb->xnb_ifp != NULL) {
-@@ -1242,6 +1270,53 @@ create_netdev(device_t dev)
+@@ -1242,6 +1290,66 @@ create_netdev(device_t dev)
  	return err;
  }
  
@@ -75,6 +100,12 @@ index 1d07959..773dd4f 100644
 + * still running, so neither the softc nor the node can go away under us.
 + * This callback runs in the xenwatch thread, but device removal can run
 + * xnb_shutdown() from another thread, hence the checks under sc_lock.
++ *
++ * sc_lock is a mutex and nothing that sleeps may run under it: both
++ * XenStore reads (hotplug-status and the front end's state) are done
++ * before it is taken.  Under it the callback only decides, once, whether
++ * to connect, and says so in hotplug_connecting: xnb_shutdown() then waits
++ * for the connect to finish instead of running beside it.
 + */
 +static void
 +xnb_hotplug_cb(struct xs_watch *watch, const char **vec __unused,
@@ -83,7 +114,7 @@ index 1d07959..773dd4f 100644
 +	device_t dev;
 +	struct xnb_softc *xnb;
 +	char *status;
-+	bool connected;
++	bool connected, fe_connected;
 +
 +	dev = (device_t)watch->callback_data;
 +	xnb = device_get_softc(dev);
@@ -95,6 +126,8 @@ index 1d07959..773dd4f 100644
 +	free(status, M_XENSTORE);
 +	if (!connected)
 +		return;
++	/* A XenStore read too: it sleeps, so not under sc_lock. */
++	fe_connected = xenbus_get_otherend_state(dev) == XenbusStateConnected;
 +
 +	mtx_lock(&xnb->sc_lock);
 +	if (xnb->hotplug_done ||
@@ -103,18 +136,23 @@ index 1d07959..773dd4f 100644
 +		return;
 +	}
 +	xnb->hotplug_done = true;
-+	connected = xenbus_get_otherend_state(dev) == XenbusStateConnected;
++	xnb->hotplug_connecting = fe_connected;
 +	mtx_unlock(&xnb->sc_lock);
 +
 +	/* The front end might be waiting for the backend, connect if so. */
-+	if (connected)
++	if (fe_connected) {
 +		xnb_connect(xnb);
++		mtx_lock(&xnb->sc_lock);
++		xnb->hotplug_connecting = false;
++		wakeup(&xnb->hotplug_connecting);
++		mtx_unlock(&xnb->sc_lock);
++	}
 +}
 +
  /**
   * Attach to a XenBus device that has been claimed by our probe routine.
   *
-@@ -1253,6 +1328,7 @@ static int
+@@ -1253,6 +1361,7 @@ static int
  xnb_attach(device_t dev)
  {
  	struct xnb_softc *xnb;
@@ -122,7 +160,7 @@ index 1d07959..773dd4f 100644
  	int	error;
  	xnb_ring_type_t	i;
  
-@@ -1280,13 +1356,17 @@ xnb_attach(device_t dev)
+@@ -1280,13 +1389,17 @@ xnb_attach(device_t dev)
  	 */
  	xnb_setup_sysctl(xnb);
  
@@ -147,7 +185,7 @@ index 1d07959..773dd4f 100644
  	}
  
  	if ((error = xnb_publish_backend_info(xnb)) != 0) {
-@@ -1304,6 +1384,33 @@ xnb_attach(device_t dev)
+@@ -1304,6 +1417,33 @@ xnb_attach(device_t dev)
  	/* Tell the front end that we are ready to connect. */
  	xenbus_set_state(dev, XenbusStateInitWait);
  

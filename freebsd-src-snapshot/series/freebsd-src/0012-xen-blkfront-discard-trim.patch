@@ -22,12 +22,10 @@
  
  /*---------------------------- Command Processing ----------------------------*/
  static void
-@@ -290,6 +295,25 @@
- 		xbd_flush_requests(sc);
- 
+@@ -292,11 +297,35 @@
  	return;
-+}
-+
+ }
+ 
 +static void
 +xbd_queue_discard(struct xbd_softc *sc, struct xbd_command *cm)
 +{
@@ -45,10 +43,10 @@
 +	cm->cm_nseg = 0;
 +	gnttab_free_grant_references(cm->cm_gref_head);
 +	xbd_enqueue_cm(cm, XBD_Q_BUSY);
- }
- 
++}
++
  static int
-@@ -297,6 +321,11 @@
+ xbd_queue_request(struct xbd_softc *sc, struct xbd_command *cm)
  {
  	int error;
  
@@ -93,16 +91,22 @@
  	if (__predict_false(cm->cm_status != BLKIF_RSP_OKAY)) {
  		disk_err(bp, "disk error" , -1, 0);
  		printf(" status: %x\n", cm->cm_status);
-@@ -516,8 +564,14 @@
+@@ -516,8 +564,20 @@
  			op = BUS_DMASYNC_POSTWRITE;
  		else
  			op = 0;
 -		bus_dmamap_sync(sc->xbd_io_dmat, cm->cm_map, op);
 -		bus_dmamap_unload(sc->xbd_io_dmat, cm->cm_map);
++		/*
++		 * Take the status from the shared ring once: the backend
++		 * can rewrite the response at any time, and the test below
++		 * and the completion must act on the same value.
++		 */
++		cm->cm_status = bret->status;
 +		if (cm->cm_operation != BLKIF_OP_DISCARD) {
 +			bus_dmamap_sync(sc->xbd_io_dmat, cm->cm_map, op);
 +			bus_dmamap_unload(sc->xbd_io_dmat, cm->cm_map);
-+		} else if (bret->status == BLKIF_RSP_EOPNOTSUPP) {
++		} else if (cm->cm_status == BLKIF_RSP_EOPNOTSUPP) {
 +			sc->xbd_flags &= ~XBDF_DISCARD;
 +			device_printf(sc->xbd_dev,
 +			    "backend refused discard, disabling it.\n");
@@ -110,7 +114,15 @@
  
  		/*
  		 * Release any hold this command has on future command
-@@ -1050,6 +1104,11 @@
+@@ -529,7 +589,6 @@
+ 		 * Directly call the i/o complete routine to save an
+ 		 * an indirection in the common case.
+ 		 */
+-		cm->cm_status = bret->status;
+ 		if (cm->cm_bp)
+ 			xbd_bio_complete(sc, cm);
+ 		else if (cm->cm_complete != NULL)
+@@ -1050,6 +1109,11 @@
  		device_printf(sc->xbd_dev,
  		    "synchronize cache commands enabled.\n");
  	}
@@ -122,7 +134,7 @@
  	disk_create(sc->xbd_disk, DISK_VERSION);
  
  	return error;
-@@ -1234,7 +1293,7 @@
+@@ -1234,7 +1298,7 @@
  	blkif_sector_t sectors;
  	unsigned long sector_size, phys_sector_size;
  	unsigned int binfo;
@@ -131,10 +143,11 @@
  	int i, j;
  
  	DPRINTK("blkfront.c:connect:%s.\n", xenbus_get_otherend_path(dev));
-@@ -1309,6 +1368,14 @@
+@@ -1308,6 +1372,14 @@
+ 	if (err == 0 && feature_flush != 0)
  		sc->xbd_flags |= XBDF_FLUSH;
  
- 	err = xs_gather(XST_NIL, xenbus_get_otherend_path(dev),
++	err = xs_gather(XST_NIL, xenbus_get_otherend_path(dev),
 +	     "feature-discard", "%d", &feature_discard,
 +	     NULL);
 +	if (err == 0 && feature_discard != 0 && xbd_enable_discard != 0)
@@ -142,7 +155,6 @@
 +	else
 +		sc->xbd_flags &= ~XBDF_DISCARD;
 +
-+	err = xs_gather(XST_NIL, xenbus_get_otherend_path(dev),
+ 	err = xs_gather(XST_NIL, xenbus_get_otherend_path(dev),
  	    "feature-max-indirect-segments", "%" PRIu32,
  	    &sc->xbd_max_request_segments, NULL);
- 	if ((err != 0) || (xbd_enable_indirect == 0))

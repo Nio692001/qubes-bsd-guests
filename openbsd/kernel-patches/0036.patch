@@ -13,6 +13,9 @@ Without the capability, or without the UNMAP bit, the command fails as before (X
 no TRIM itself; userland sends the command through SCIOCCOMMAND on the raw disk (qubes-fstrim, offline at boot).
 Written on the 035.4 tree (errata 035 + series 0001-0033); touches only xbf.c, so it also applies after 0030.
 
+Review of 2026-12-23 (T-001): the request's ring slot is cleared in full and its id set (the descriptor number);
+a discard of no blocks, or one that does not end inside the disk, is refused.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
@@ -46,13 +49,22 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  
  	uint32_t		 sc_type;
  	uint32_t		 sc_unit;
-@@ -413,6 +427,17 @@
+@@ -248,6 +262,7 @@
+ int	xbf_ring_create(struct xbf_softc *);
+ void	xbf_ring_destroy(struct xbf_softc *);
+ void	xbf_init_abort(struct xbf_softc *);
++int	xbf_discard_ok(struct xbf_softc *, struct scsi_xfer *);
+ void	xbf_stop(struct xbf_softc *);
+ void	xbf_stop_keep(struct xbf_softc *);
+ int	xbf_backend_closed(struct xbf_softc *);
+@@ -413,6 +428,18 @@
  			return;
  		}
  		break;
 +	case WRITE_SAME_16:
 +		if (!ISSET(xs->cmd.bytes[0], WRITE_SAME_F_UNMAP) ||
-+		    !(sc->sc_caps & XBF_CAP_DISCARD) || xs->cmdlen != 16) {
++		    !(sc->sc_caps & XBF_CAP_DISCARD) || xs->cmdlen != 16 ||
++		    !xbf_discard_ok(sc, xs)) {
 +			xbf_scsi_done(xs, XS_DRIVER_STUFFUP);
 +			return;
 +		}
@@ -64,7 +76,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  	case SYNCHRONIZE_CACHE:
  		if (!(sc->sc_caps & (XBF_CAP_BARRIER|XBF_CAP_FLUSH))) {
  			xbf_scsi_done(xs, XS_NOERROR);
-@@ -652,6 +677,10 @@
+@@ -652,6 +679,10 @@
  		else if (sc->sc_caps & XBF_CAP_BARRIER)
  			operation = XBF_OP_BARRIER;
  		break;
@@ -75,7 +87,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  	}
  
  	/*
-@@ -682,6 +711,24 @@
+@@ -682,6 +713,31 @@
  
  	ccb->ccb_want = ccb->ccb_seen = 0;
  
@@ -85,9 +97,16 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 +		desc = sc->sc_xr_prod & (sc->sc_xr_ndesc - 1);
 +		ccb->ccb_first = ccb->ccb_last = desc;
 +		dreq = (struct xbf_dreq *)&sc->sc_xr->xr_desc[desc];
++		/*
++		 * The slot is a union with the response the backend wrote
++		 * there last: clear all of it (req_flag and req_pad too) and
++		 * name the request by its descriptor, which is how the
++		 * completion finds the command (ccb_first..ccb_last).
++		 */
++		memset(dreq, 0, sizeof(*dreq));
 +		dreq->req_op = XBF_OP_DISCARD;
-+		dreq->req_flag = 0;
 +		dreq->req_unit = (uint16_t)sc->sc_unit;
++		dreq->req_id = desc;
 +		dreq->req_sector = lba;
 +		dreq->req_nsect = nblk;
 +		ccb->ccb_want = 1;
@@ -100,7 +119,7 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  	do {
  		desc = (sc->sc_xr_prod + ndesc) & (sc->sc_xr_ndesc - 1);
  		if (ndesc == 0)
-@@ -719,6 +766,7 @@
+@@ -719,6 +775,7 @@
  		xrd->xrd_req.req_nsegs = 0;
  	}
  
@@ -108,17 +127,41 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  	ccb->ccb_xfer = xs;
  
  	bus_dmamap_sync(sc->sc_dmat, ccb->ccb_dmap, 0,
-@@ -1084,6 +1132,13 @@
- 		goto errout;
+@@ -1085,5 +1142,12 @@
  	if (error == 0 && res == 1)
  		sc->sc_caps |= XBF_CAP_FLUSH;
-+
+ 
 +	prop = "feature-discard";
 +	if ((error = xs_getnum(sc->sc_parent, sc->sc_backend, prop, &res)) != 0
 +	    && error != ENOENT)
 +		goto errout;
 +	if (error == 0 && res == 1)
 +		sc->sc_caps |= XBF_CAP_DISCARD;
- 
++
  #ifdef XBF_DEBUG
  	if (sc->sc_caps) {
+@@ -1241,6 +1305,24 @@
+ 	return (0);
+ }
+ 
++/*
++ * A discard (WRITE SAME(16) with UNMAP) names its range in the command, which
++ * comes from userland (SCIOCCOMMAND) and goes to the backend as it is: take
++ * it only if it has at least one block and ends inside the disk.
++ */
++int
++xbf_discard_ok(struct xbf_softc *sc, struct scsi_xfer *xs)
++{
++	struct scsi_rw_16 *rw16 = (struct scsi_rw_16 *)&xs->cmd;
++	uint64_t lba = _8btol(rw16->addr);
++	uint32_t nblk = _4btol(rw16->length);
++
++	if (nblk == 0 || lba >= sc->sc_disk_size ||
++	    nblk > sc->sc_disk_size - lba)
++		return (0);
++	return (1);
++}
++
+ /*
+  * Attach failed after the ring was published (state Initialised): the backend
+  * may already have mapped the ring and its grants (Linux blkback maps on

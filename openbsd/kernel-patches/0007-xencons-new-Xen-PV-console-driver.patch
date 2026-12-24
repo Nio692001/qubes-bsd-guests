@@ -9,6 +9,10 @@ PVH has no UART and no display, so init never had a console. The PV console ring
 
 PVH step 6 (2026-11-20).
 
+Review of 2026-12-23 (T-039): the ring's mapping and address are given back when the interrupt cannot be
+established; an input index the ring cannot have is skipped instead of walked; the output producer index, written
+by the tty and by kernel messages, is serialized.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
@@ -16,8 +20,8 @@ AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
  sys/arch/amd64/conf/GENERIC |   1 +
  sys/dev/pv/files.pv         |   5 +
  sys/dev/pv/xen.c            |  14 ++
- sys/dev/pv/xencons.c        | 416 ++++++++++++++++++++++++++++++++++++
- 5 files changed, 439 insertions(+)
+ sys/dev/pv/xencons.c        | 471 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 494 insertions(+)
  create mode 100644 sys/dev/pv/xencons.c
 
 diff --git a/sys/arch/amd64/amd64/conf.c b/sys/arch/amd64/amd64/conf.c
@@ -110,7 +114,7 @@ new file mode 100644
 index 0000000..bf2fee5
 --- /dev/null
 +++ b/sys/dev/pv/xencons.c
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,471 @@
 +/*	$OpenBSD$	*/
 +
 +/*
@@ -148,6 +152,7 @@ index 0000000..bf2fee5
 +#include <sys/tty.h>
 +#include <sys/proc.h>
 +#include <sys/atomic.h>
++#include <sys/mutex.h>
 +#include <sys/task.h>
 +
 +#include <uvm/uvm_extern.h>
@@ -186,6 +191,7 @@ index 0000000..bf2fee5
 +int	xencons_cngetc(dev_t);
 +void	xencons_cnputc(dev_t, int);
 +void	xencons_cnpollc(dev_t, int);
++int	xencons_outlock(void);
 +
 +cdev_decl(xencons);
 +#if NWSDISPLAY > 0
@@ -202,6 +208,14 @@ index 0000000..bf2fee5
 +};
 +
 +struct xencons_softc *xencons_sc;
++
++/*
++ * The output ring's producer index has two writers: the tty (xencons_start)
++ * and the kernel's own messages (xencons_cnputc), which can come from any
++ * CPU at any level.  Each reads the index, stores bytes and writes it back;
++ * unserialized, one of them undoes the other's update.
++ */
++struct mutex xencons_outmtx = MUTEX_INITIALIZER(IPL_HIGH);
 +
 +struct consdev xencons_consdev = {
 +	NULL, NULL, xencons_cngetc, xencons_cnputc, xencons_cnpollc, NULL,
@@ -278,6 +292,12 @@ index 0000000..bf2fee5
 +	if (xen_intr_establish(sc->sc_port, &sc->sc_xih, 0, xencons_intr,
 +	    sc, sc->sc_dev.dv_xname)) {
 +		printf(": failed to establish the interrupt\n");
++		/* Nothing uses the ring: give its mapping and address back. */
++		pmap_kremove((vaddr_t)sc->sc_ring, PAGE_SIZE);
++		pmap_update(pmap_kernel());
++		km_free((void *)(vaddr_t)sc->sc_ring, PAGE_SIZE, &kv_any,
++		    &kp_none);
++		sc->sc_ring = NULL;
 +		return;
 +	}
 +
@@ -315,6 +335,13 @@ index 0000000..bf2fee5
 +	cons = r->in_cons;
 +	prod = r->in_prod;
 +	membar_consumer();
++	/*
++	 * The backend writes in_prod.  More unread bytes than the ring holds
++	 * is no state of the ring: take no input from it (it would be up to
++	 * 2^32 passes at spltty) and go to where the backend says it is.
++	 */
++	if (prod - cons > sizeof(r->in))
++		cons = prod;
 +	while (cons != prod) {
 +		c = r->in[XC_IDX(cons, sizeof(r->in))];
 +		cons++;
@@ -345,6 +372,7 @@ index 0000000..bf2fee5
 +	if (ISSET(tp->t_state, TS_BUSY | TS_TIMEOUT | TS_TTSTOP))
 +		goto out;
 +
++	mtx_enter(&xencons_outmtx);
 +	prod = r->out_prod;
 +	cons = r->out_cons;
 +	membar_consumer();
@@ -355,6 +383,7 @@ index 0000000..bf2fee5
 +	}
 +	membar_producer();
 +	r->out_prod = prod;
++	mtx_leave(&xencons_outmtx);
 +	if (n > 0)
 +		xen_intr_signal(sc->sc_xih);
 +	if (tp->t_outq.c_cc > 0)
@@ -399,13 +428,32 @@ index 0000000..bf2fee5
 +	return (c);
 +}
 +
++/*
++ * Take the output lock for a console character.  This runs in ddb and in a
++ * panic too, where the lock's holder may be a CPU that has been stopped:
++ * so try for a moment only, and say whether the lock was taken.  Without it
++ * the character is written as before the lock existed.
++ */
++int
++xencons_outlock(void)
++{
++	int i;
++
++	for (i = 0; i < 100; i++) {
++		if (mtx_enter_try(&xencons_outmtx))
++			return (1);
++		delay(1);
++	}
++	return (0);
++}
++
 +void
 +xencons_cnputc(dev_t dev, int c)
 +{
 +	struct xencons_softc *sc = xencons_sc;
 +	volatile struct xencons_ring *r;
 +	uint32_t cons, prod;
-+	int i;
++	int i, locked;
 +
 +	if (sc == NULL)
 +		return;
@@ -414,17 +462,28 @@ index 0000000..bf2fee5
 +		prod = r->out_prod;
 +		cons = r->out_cons;
 +		membar_consumer();
-+		if (prod - cons < sizeof(r->out))
-+			break;
++		if (prod - cons < sizeof(r->out)) {
++			/* Room: look again, with nobody else moving out_prod. */
++			locked = xencons_outlock();
++			prod = r->out_prod;
++			cons = r->out_cons;
++			membar_consumer();
++			if (prod - cons < sizeof(r->out)) {
++				r->out[XC_IDX(prod, sizeof(r->out))] = c;
++				membar_producer();
++				r->out_prod = prod + 1;
++				if (locked)
++					mtx_leave(&xencons_outmtx);
++				xen_intr_signal(sc->sc_xih);
++				return;
++			}
++			if (locked)
++				mtx_leave(&xencons_outmtx);
++		}
 +		xen_intr_signal(sc->sc_xih);
 +		delay(10);
 +	}
-+	if (prod - cons >= sizeof(r->out))
-+		return;		/* backend gone; drop the character */
-+	r->out[XC_IDX(prod, sizeof(r->out))] = c;
-+	membar_producer();
-+	r->out_prod = prod + 1;
-+	xen_intr_signal(sc->sc_xih);
++	/* backend gone; drop the character */
 +}
 +
 +void

@@ -18,7 +18,7 @@ diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
 index 9384360..de7ac93 100644
 --- a/sys/dev/pv/xendev.c
 +++ b/sys/dev/pv/xendev.c
-@@ -257,9 +257,23 @@ xenevt_intr(void *arg)
+@@ -299,9 +299,23 @@ xenevt_intr(void *arg)
  {
  	struct xenevt_port *xp = arg;
  	struct xenevt_user *xu = xp->xp_user;

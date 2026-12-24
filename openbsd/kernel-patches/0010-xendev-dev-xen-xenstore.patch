@@ -29,7 +29,7 @@ index cf95f70..fd6c48c 100644
   *
   * LAB DIAGNOSTIC DRIVER, written with an AI assistant (Claude) in
   * 2026-11 so that the Qubes agents (libxenvchan, qubesdb, qrexec) can
-@@ -53,6 +54,7 @@
+@@ -54,6 +55,7 @@
  #include <dev/pv/xenvar.h>
  
  #define XENDEV_EVTCHN		0
@@ -37,7 +37,7 @@ index cf95f70..fd6c48c 100644
  #define XENDEV_TYPE(dev)	(minor(dev) & ((1 << CLONE_SHIFT) - 1))
  
  /* The libxenevtchn FreeBSD interface. */
-@@ -122,6 +124,23 @@ struct xenevt_user {
+@@ -133,6 +135,23 @@ struct xenevt_user {
  };
  
  LIST_HEAD(, xenevt_user) xenevt_users = LIST_HEAD_INITIALIZER(xenevt_users);
@@ -61,16 +61,16 @@ index cf95f70..fd6c48c 100644
  struct rwlock xendev_lock = RWLOCK_INITIALIZER("xendev");
  
  cdev_decl(xendev);
-@@ -133,6 +152,8 @@ void	xenevt_unbind(struct xenevt_port *);
- struct xenevt_port *xenevt_lookup_port(struct xenevt_user *, evtchn_port_t);
- struct xenevt_user *xenevt_lookup(dev_t);
+@@ -146,6 +165,8 @@ struct xenevt_user *xenevt_lookup(dev_t);
+ struct xenevt_user *xenevt_get(dev_t);
+ void	xenevt_rele(struct xenevt_user *);
  int	xenevt_ioctl(struct xenevt_user *, u_long, caddr_t);
 +struct xenxs_user *xenxs_lookup(dev_t);
 +int	xenxs_request(struct xenxs_user *);
  
  void	filt_xenevtrdetach(struct knote *);
  int	filt_xenevtread(struct knote *, long);
-@@ -327,6 +348,53 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
+@@ -365,6 +386,53 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
  	return (error);
  }
  
@@ -124,7 +124,7 @@ index cf95f70..fd6c48c 100644
  int
  xendevopen(dev_t dev, int flag, int mode, struct proc *p)
  {
-@@ -337,6 +405,22 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
+@@ -375,6 +443,22 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
  		return (ENXIO);
  	if ((error = suser(p)) != 0)
  		return (error);
@@ -147,7 +147,7 @@ index cf95f70..fd6c48c 100644
  	if (XENDEV_TYPE(dev) != XENDEV_EVTCHN)
  		return (ENXIO);
  
-@@ -364,6 +448,16 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
+@@ -403,6 +487,16 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
  	struct xenevt_port *xp;
  
  	rw_enter_write(&xendev_lock);
@@ -164,8 +164,8 @@ index cf95f70..fd6c48c 100644
  	if ((xu = xenevt_lookup(dev)) == NULL) {
  		rw_exit_write(&xendev_lock);
  		return (ENXIO);
-@@ -387,6 +481,23 @@ xendevread(dev_t dev, struct uio *uio, int flag)
- 	u_int n, i;
+@@ -433,6 +527,23 @@ xendevread(dev_t dev, struct uio *uio, int flag)
+ 	u_int n, i, cons, gen;
  	int error;
  
 +	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
@@ -185,10 +185,10 @@ index cf95f70..fd6c48c 100644
 +		return (error);
 +	}
 +
- 	rw_enter_read(&xendev_lock);
- 	xu = xenevt_lookup(dev);
- 	rw_exit_read(&xendev_lock);
-@@ -432,6 +543,52 @@ xendevwrite(dev_t dev, struct uio *uio, int flag)
+ 	if ((xu = xenevt_get(dev)) == NULL)
+ 		return (ENXIO);
+ 	/* Ports come whole: no room for one is an error, not end of file. */
+@@ -503,6 +614,52 @@ xendevwrite(dev_t dev, struct uio *uio, int flag)
  	evtchn_port_t port;
  	int error;
  
@@ -238,27 +238,27 @@ index cf95f70..fd6c48c 100644
 +		return (error);
 +	}
 +
- 	rw_enter_read(&xendev_lock);
- 	xu = xenevt_lookup(dev);
- 	rw_exit_read(&xendev_lock);
-@@ -454,6 +611,8 @@ xendevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
- {
+ 	if ((xu = xenevt_get(dev)) == NULL)
+ 		return (ENXIO);
+ 
+@@ -525,6 +682,8 @@ xendevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
  	struct xenevt_user *xu;
+ 	int error;
  
 +	if (XENDEV_TYPE(dev) != XENDEV_EVTCHN)
 +		return (ENOTTY);
- 	rw_enter_read(&xendev_lock);
- 	xu = xenevt_lookup(dev);
- 	rw_exit_read(&xendev_lock);
-@@ -467,6 +626,8 @@ xendevkqfilter(dev_t dev, struct knote *kn)
+ 	if ((xu = xenevt_get(dev)) == NULL)
+ 		return (ENXIO);
+ 	error = xenevt_ioctl(xu, cmd, data);
+@@ -537,6 +696,8 @@ xendevkqfilter(dev_t dev, struct knote *kn)
  {
  	struct xenevt_user *xu;
  
 +	if (XENDEV_TYPE(dev) != XENDEV_EVTCHN)
 +		return (EINVAL);	/* xenstore replies are synchronous */
- 	rw_enter_read(&xendev_lock);
- 	xu = xenevt_lookup(dev);
- 	rw_exit_read(&xendev_lock);
+ 	if ((xu = xenevt_get(dev)) == NULL)
+ 		return (ENXIO);
+ 
 diff --git a/sys/dev/pv/xenstore.c b/sys/dev/pv/xenstore.c
 index 0c00dbf..0bebb1f 100644
 --- a/sys/dev/pv/xenstore.c

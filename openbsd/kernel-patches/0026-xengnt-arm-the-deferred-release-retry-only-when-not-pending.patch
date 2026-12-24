@@ -18,7 +18,7 @@ diff --git a/sys/dev/pv/xengnt.c b/sys/dev/pv/xengnt.c
 index f29ba32..7ac8682 100644
 --- a/sys/dev/pv/xengnt.c
 +++ b/sys/dev/pv/xengnt.c
-@@ -468,10 +468,17 @@ xengnt_teardown(struct xengnt_obj *go)
+@@ -512,10 +512,17 @@ xengnt_teardown(struct xengnt_obj *go)
  		if (go->go_tries++ == 0)
  			printf("xengnt: domain %u holds %d pages, "
  			    "deferring release\n", go->go_domid, busy);

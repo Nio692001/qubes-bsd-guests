@@ -17,7 +17,7 @@ diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
 index c5523de..9384360 100644
 --- a/sys/dev/pv/xendev.c
 +++ b/sys/dev/pv/xendev.c
-@@ -370,6 +370,15 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
+@@ -417,6 +417,15 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
  			    &ec);
  			break;
  		}

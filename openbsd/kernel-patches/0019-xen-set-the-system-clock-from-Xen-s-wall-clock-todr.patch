@@ -7,12 +7,14 @@ Upstream-Status: Pending [lab]
 
 xen(4) registers a todr that reads the shared-info wall clock plus the vCPU's system time, so a PVH guest without an RTC boots with the right time.
 
+Review of 2026-12-23 (T-039): the time record used is that of the vCPU the TSC is read on.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
- sys/dev/pv/xen.c    | 88 +++++++++++++++++++++++++++++++++++++++++++++
- sys/dev/pv/xenreg.h |  3 ++
- 2 files changed, 91 insertions(+)
+ sys/dev/pv/xen.c    | 101 ++++++++++++++++++++++++++++++++++++++++++++
+ sys/dev/pv/xenreg.h |   3 ++
+ 2 files changed, 104 insertions(+)
 
 diff --git a/sys/dev/pv/xen.c b/sys/dev/pv/xen.c
 index 9481690..3c3f02b 100644
@@ -27,7 +29,7 @@ index 9481690..3c3f02b 100644
  #include <machine/i82489var.h>
  
  #include <dev/pv/pvvar.h>
-@@ -65,6 +67,9 @@ struct xen_softc *xen_sc;
+@@ -65,6 +67,9 @@
  int	xen_init_hypercall(struct xen_softc *);
  int	xen_getfeatures(struct xen_softc *);
  int	xen_init_info_page(struct xen_softc *);
@@ -37,7 +39,7 @@ index 9481690..3c3f02b 100644
  int	xen_init_cbvec(struct xen_softc *);
  int	xen_init_interrupts(struct xen_softc *);
  void	xen_intr_dispatch(void *);
-@@ -164,6 +169,8 @@ xen_attach(struct device *parent, struct device *self, void *aux)
+@@ -164,6 +169,8 @@
  	if (xen_init_info_page(sc))
  		return;
  
@@ -46,7 +48,7 @@ index 9481690..3c3f02b 100644
  	xen_init_cbvec(sc);
  
  	if (xen_init_interrupts(sc))
-@@ -1617,3 +1624,84 @@ xen_unplug_emulated(void *xsc, int what)
+@@ -1617,3 +1624,97 @@
  
  	sc->sc_unplug |= what;
  }
@@ -76,9 +78,10 @@ index 9481690..3c3f02b 100644
 +{
 +	struct xen_softc *sc = handle->cookie;
 +	volatile struct shared_info *s = sc->sc_ipg;
-+	volatile struct vcpu_time_info *ti = &s->vcpu_info[0].time;
++	volatile struct vcpu_time_info *ti;
 +	uint64_t sec, nsec, st, tsc, now, delta, ns;
 +	uint32_t ver, mul;
++	u_int cpu;
 +	int shift, i;
 +
 +	for (i = 0; i < 100; i++) {
@@ -95,6 +98,18 @@ index 9481690..3c3f02b 100644
 +	}
 +	if (i == 100 || (sec == 0 && nsec == 0))
 +		return (EINVAL);
++
++	/*
++	 * The TSC below is read on the CPU this runs on, so the time record
++	 * must be that vCPU's own: each has its own TSC stamp and scale, and
++	 * vCPU 0's record does not fit a TSC read elsewhere.  Nothing here
++	 * sleeps, so the CPU stays the same.  The shared page has records for
++	 * the first vCPUs only; beyond them fall back to vCPU 0's.
++	 */
++	cpu = CPU_INFO_UNIT(curcpu());
++	if (cpu >= nitems(s->vcpu_info))
++		cpu = 0;
++	ti = &s->vcpu_info[cpu].time;
 +
 +	for (i = 0; i < 100; i++) {
 +		ver = ti->version;

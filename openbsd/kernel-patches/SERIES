@@ -51,13 +51,17 @@ preserves the kernel code, with edits to headers, descriptions and comments.
 
 3. Then the patches in this folder, in order, from the same directory:
 
-       for p in 00*.patch; do patch -p1 < $p; done
+       for p in 00*.patch; do patch -p1 -F 0 < $p; done
 
    0001-0030 and 0038 are in git format. The rest are unified diffs with mail headers.
-   `patch -p1` takes all of them.
+   `patch -p1` takes all of them. `-F 0`: a hunk whose context does not match exactly is an error.
 
 `openbsd/kernel/build-kern.sh` does all three steps (it reads the errata from a directory of `.patch.sig`
-files) and builds GENERIC.MP as `bsd.xen`. `QVHCI_MAJOR` holds the character-device major the qvhci(4)
+files) and builds GENERIC.MP as `bsd.xen`. Before it applies anything it checks its inputs against
+`openbsd/pins/kernel-series.sha256`: the sha256 of every erratum above and of every patch here, in this order.
+A missing, extra, renamed or changed file stops the build. After a change to a patch, write that file again
+(`python3 openbsd/kernel/tests/kseries.py manifest openbsd/kernel-patches`); `openbsd/kernel/tests` checks
+that the series still stacks and runs the drivers it creates against a scripted host. `QVHCI_MAJOR` holds the character-device major the qvhci(4)
 patch (0031) takes: 104, the last cdevsw slot after this series; the kernel package installs it and
 `qubes.USBAttach` makes /dev/qvhci with it.
 
@@ -85,3 +89,7 @@ patch (0031) takes: 104, the last cdevsw slot after this series; the kernel pack
 
 OpenBSD 8.0 amd64 GENERIC.MP, bsd.xen SHA-256
 `0e475207d58bb96123ed2f54f129181fc6562189b0199f6b0820df5d88323a6c`.
+
+That is the kernel of qubes-vm-kernel-xen 8.0.35.12 as released. The patches carry, since then, the fixes of
+the review of 2026-12-23 (each patch says which in its description); a kernel built from them is a later
+revision with another hash, and none has been built or released from this state yet.

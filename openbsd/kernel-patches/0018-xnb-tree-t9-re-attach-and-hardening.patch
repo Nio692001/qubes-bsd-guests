@@ -9,19 +9,24 @@ xnb re-attach and hardening (187 changed lines on top of 0016).
 
 xnb step 9 (2026-11-20).
 
+Review of 2026-12-23 (T-005, T-021): a disconnect first stops both data paths (sc_closing, under their locks),
+waits for what is in flight, and only then gives the event channel back; the receive path looks at the transmit
+ring and the event channel only under its lock; after a fatal error it frees what it had staged and writes
+nothing more to the frontend; out of budget with packets left, it starts itself again from the softnet task.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
- sys/dev/pv/if_xnb.c | 185 ++++++++++++++++++++++++++++++++++----------
- 1 file changed, 144 insertions(+), 41 deletions(-)
+ sys/dev/pv/if_xnb.c | 273 +++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 220 insertions(+), 53 deletions(-)
 
 diff --git a/sys/dev/pv/if_xnb.c b/sys/dev/pv/if_xnb.c
 index 8851b15..8a7fb45 100644
 --- a/sys/dev/pv/if_xnb.c
 +++ b/sys/dev/pv/if_xnb.c
-@@ -82,7 +82,10 @@
- #define XNB_TX_BATCH		32		/* requests per copy hypercall */
+@@ -83,7 +83,10 @@
  #define XNB_TX_BUDGET		256		/* requests per pass */
+ #define XNB_TX_MAXERR		256		/* bad requests in a row */
  #define XNB_RX_BUDGET		256		/* packets per pass */
 -#define XNB_RX_OPS		32		/* copy ops per packet */
 +#define XNB_RX_BATCH		32		/* packets per copy hypercall */
@@ -31,7 +36,7 @@ index 8851b15..8a7fb45 100644
  #define XNB_MTU			ETHERMTU
  
  /* io/netif.h */
-@@ -176,6 +179,14 @@ struct xnb_txpkt {
+@@ -177,6 +180,14 @@ struct xnb_txpkt {
  	u_int			 tp_nops;
  };
  
@@ -46,7 +51,7 @@ index 8851b15..8a7fb45 100644
  struct xnb_softc {
  	struct arpcom		 sc_ac;		/* must be first */
  	TAILQ_ENTRY(xnb_softc)	 sc_entry;	/* [xnb_lock] */
-@@ -186,6 +197,8 @@ struct xnb_softc {
+@@ -187,6 +198,8 @@ struct xnb_softc {
  	enum xnb_state		 sc_state;	/* [xnb_lock] */
  	int			 sc_seen;	/* [xnb_lock] */
  	int			 sc_ifattached;
@@ -55,9 +60,23 @@ index 8851b15..8a7fb45 100644
  	struct task		 sc_fetask;	/* frontend "state" watch */
  	struct task		 sc_betask;	/* backend "online" watch */
  	struct task		 sc_fataltask;
-@@ -215,12 +228,12 @@ struct xnb_softc {
- 	uint32_t		 sc_rx_cons;	/* [sc_rxmtx] */
+@@ -205,6 +218,13 @@ struct xnb_softc {
+ 	evtchn_port_t		 sc_port;
+ 	xen_intr_handle_t	 sc_xih;
+ 	int			 sc_xih_ok;
++	/*
++	 * Set while there is no event channel the data paths may use: before
++	 * the first connect and from the start of every disconnect.  Written
++	 * under both sc_rxmtx and sc_txmtx, so either lock is enough to read
++	 * it and to rely on it while the lock is held.
++	 */
++	int			 sc_closing;
+ 
+ 	struct mutex		 sc_txmtx;
+ 	struct xnb_tx_ring	*sc_tx;		/* [sc_txmtx] */
+@@ -221,13 +241,13 @@ struct xnb_softc {
  	uint32_t		 sc_rx_rsp;	/* [sc_rxmtx] */
+ 	uint32_t		 sc_rx_pushed;	/* [sc_rxmtx] */
  	struct gnttab_copy	 sc_rxops[XNB_RX_OPS];
 +	struct xnb_rxpkt	 sc_rxpkt[XNB_RX_BATCH];
  };
@@ -65,11 +84,12 @@ index 8851b15..8a7fb45 100644
  TAILQ_HEAD(, xnb_softc) xnb_list = TAILQ_HEAD_INITIALIZER(xnb_list);
  struct rwlock	xnb_lock = RWLOCK_INITIALIZER("xnb");
  struct task	xnb_scantask;
+ struct timeout	xnb_scantmo;
 -u_int		xnb_nextunit;
  
  void	xnbattach(int);
  void	xnb_init(struct device *);
-@@ -240,13 +253,17 @@ void	xnb_fatal_task(void *);
+@@ -251,13 +271,17 @@ void	xnb_fatal_task(void *);
  void	xnb_rm_tmo(void *);
  void	xnb_rm_task(void *);
  void	xnb_ifattach(struct xnb_softc *);
@@ -88,7 +108,12 @@ index 8851b15..8a7fb45 100644
  void	xnb_rxpush(struct xnb_softc *);
  int	xnb_csum(struct mbuf *);
  int	xnb_kpa(vaddr_t, paddr_t *);
-@@ -370,6 +387,7 @@ xnb_create(domid_t fe, u_int devid)
+@@ -420,10 +444,12 @@ xnb_create(domid_t fe, u_int devid)
+ 	sc->sc_devid = devid;
+ 	sc->sc_seen = 1;
+ 	sc->sc_state = XNB_S_NEW;
++	sc->sc_closing = 1;
+ 	mtx_init(&sc->sc_txmtx, IPL_NET);
  	mtx_init(&sc->sc_rxmtx, IPL_NET);
  	task_set(&sc->sc_fataltask, xnb_fatal_task, sc);
  	task_set(&sc->sc_rmtask, xnb_rm_task, sc);
@@ -96,16 +121,74 @@ index 8851b15..8a7fb45 100644
  	timeout_set(&sc->sc_rmtmo, xnb_rm_tmo, sc);
  	snprintf(sc->sc_bepath, sizeof(sc->sc_bepath), "backend/vif/%u/%u",
  	    fe, devid);
-@@ -626,6 +644,8 @@ xnb_disconnect(struct xnb_softc *sc)
+@@ -725,6 +751,12 @@ xnb_connect(struct xnb_softc *sc)
+ 	sc->sc_xih_ok = 1;
+ 	sc->sc_fatal = 0;
+ 	sc->sc_state = XNB_S_CONNECTED;
++	/* The event channel is ours from here on: the data paths may use it. */
++	mtx_enter(&sc->sc_rxmtx);
++	mtx_enter(&sc->sc_txmtx);
++	sc->sc_closing = 0;
++	mtx_leave(&sc->sc_txmtx);
++	mtx_leave(&sc->sc_rxmtx);
+ 	xen_intr_unmask(sc->sc_xih);
+ 	/* The frontend may have posted work before we listened. */
+ 	xen_intr_schedule(sc->sc_xih);
+@@ -735,15 +767,40 @@ xnb_connect(struct xnb_softc *sc)
+ 	return (0);
+ }
+ 
+-/* Called with xnb_lock held; safe to call in any state. */
++/*
++ * Called with xnb_lock held; safe to call in any state.
++ *
++ * The order matters.  The two data paths (xnb_txeof() from the interrupt
++ * task, xnb_qstart() from any thread that sends: the interface is
++ * IFXF_MPSAFE) signal and schedule the event channel, and they run until
++ * told otherwise.  So: first tell them (sc_closing, under both of their
++ * locks: whoever is inside finishes its pass first, nobody starts another),
++ * then wait for what is still in flight, and only then give the event
++ * channel back.  Closed first, a send on its way would signal a port that
++ * is no longer ours, and that Xen may have given to something else.
++ */
+ void
+ xnb_disconnect(struct xnb_softc *sc)
+ {
+ 	struct ifnet *ifp = &sc->sc_ac.ac_if;
+ 	struct xengnt_obj *tx, *rx;
+ 
+-	if (sc->sc_xih_ok) {
++	if (sc->sc_xih_ok)
+ 		xen_intr_mask(sc->sc_xih);
++	mtx_enter(&sc->sc_rxmtx);
++	mtx_enter(&sc->sc_txmtx);
++	sc->sc_closing = 1;
++	mtx_leave(&sc->sc_txmtx);
++	mtx_leave(&sc->sc_rxmtx);
++	if (sc->sc_xih_ok)
++		xen_intr_barrier(sc->sc_xih);
++	if (sc->sc_ifattached) {
++		/* Closing, so nothing adds the task again. */
++		taskq_del_barrier(ifp->if_snd.ifq_softnet, &sc->sc_starttask);
++		ifq_barrier(&ifp->if_snd);
++		ifq_purge(&ifp->if_snd);
++	}
++	if (sc->sc_xih_ok) {
+ 		xen_intr_disestablish(sc->sc_xih);
+ 		sc->sc_xih_ok = 0;
+ 		if (sc->sc_port != 0) {
+@@ -755,10 +812,6 @@ xnb_disconnect(struct xnb_softc *sc)
+ 			sc->sc_port = 0;
  		}
  	}
- 	if (sc->sc_ifattached) {
-+		/* The interrupt is gone, so nothing adds the task again. */
-+		taskq_del_barrier(ifp->if_snd.ifq_softnet, &sc->sc_starttask);
- 		ifq_barrier(&ifp->if_snd);
- 		ifq_purge(&ifp->if_snd);
- 	}
-@@ -686,7 +706,8 @@ xnb_ifattach(struct xnb_softc *sc)
+-	if (sc->sc_ifattached) {
+-		ifq_barrier(&ifp->if_snd);
+-		ifq_purge(&ifp->if_snd);
+-	}
+ 	mtx_enter(&sc->sc_txmtx);
+ 	sc->sc_tx = NULL;
+ 	tx = sc->sc_txmap;
+@@ -816,7 +869,8 @@ xnb_ifattach(struct xnb_softc *sc)
  
  	if (sc->sc_ifattached)
  		return;
@@ -115,7 +198,7 @@ index 8851b15..8a7fb45 100644
  	ifp->if_softc = sc;
  	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
  	ifp->if_xflags = IFXF_MPSAFE;
-@@ -701,6 +722,25 @@ xnb_ifattach(struct xnb_softc *sc)
+@@ -831,6 +885,25 @@ xnb_ifattach(struct xnb_softc *sc)
  	sc->sc_ifattached = 1;
  }
  
@@ -141,19 +224,24 @@ index 8851b15..8a7fb45 100644
  int
  xnb_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
  {
-@@ -745,9 +785,37 @@ xnb_intr(void *arg)
+@@ -875,9 +948,45 @@ xnb_intr(void *arg)
  	if (sc->sc_fatal)
  		return;
  	xnb_txeof(sc);
 -	/* New receive buffers may be waiting for queued packets. */
+-	if (!ifq_empty(&ifp->if_snd))
+-		ifq_start(&ifp->if_snd);
 +	/*
 +	 * New receive buffers may be waiting for queued packets.  Fill them
 +	 * from a softnet task: run here, a long receive pass would hold this
-+	 * (masked) interrupt and leave transmit requests unanswered.
++	 * (masked) interrupt and leave transmit requests unanswered.  Under
++	 * the lock, so the task is not added once xnb_disconnect() has begun
++	 * (it then waits for the task one last time).
 +	 */
- 	if (!ifq_empty(&ifp->if_snd))
--		ifq_start(&ifp->if_snd);
++	mtx_enter(&sc->sc_rxmtx);
++	if (!sc->sc_closing && !ifq_empty(&ifp->if_snd))
 +		task_add(ifp->if_snd.ifq_softnet, &sc->sc_starttask);
++	mtx_leave(&sc->sc_rxmtx);
 +}
 +
 +void
@@ -165,23 +253,51 @@ index 8851b15..8a7fb45 100644
 +}
 +
 +/*
-+ * Called from the receive path: if transmit requests are waiting, let the
-+ * interrupt task answer them now.  A hint only; xnb_txeof() reads the
-+ * ring again under its lock.  sc_tx stays valid while the receive path
-+ * runs: xnb_disconnect() waits for it (ifq_barrier) before clearing sc_tx.
++ * Called from the receive path, with sc_rxmtx held: if transmit requests
++ * are waiting, let the interrupt task answer them now.  A hint only;
++ * xnb_txeof() reads the ring again under its own lock.  The transmit ring
++ * and the event channel are safe to use here for as long as sc_rxmtx is
++ * held and sc_closing is clear: xnb_disconnect() sets sc_closing under this
++ * lock before it closes the one or unmaps the other.  (ifq_barrier alone
++ * does not give that: the stack may start the queue again right after it.)
 + */
 +void
 +xnb_txkick(struct xnb_softc *sc)
 +{
-+	struct xnb_tx_ring *tx = sc->sc_tx;
++	MUTEX_ASSERT_LOCKED(&sc->sc_rxmtx);
 +
-+	if (tx != NULL && !sc->sc_fatal &&
-+	    tx->txr_hdr.r_req_prod != sc->sc_tx_cons)
++	if (sc->sc_closing || sc->sc_fatal || sc->sc_tx == NULL)
++		return;
++	if (sc->sc_tx->txr_hdr.r_req_prod != sc->sc_tx_cons)
 +		xen_intr_schedule(sc->sc_xih);
  }
  
  int
-@@ -986,29 +1054,32 @@ xnb_csum(struct mbuf *m)
+@@ -936,7 +1045,7 @@ xnb_txeof(struct xnb_softc *sc)
+ 	int ok, more = 0, rv;
+ 
+ 	mtx_enter(&sc->sc_txmtx);
+-	if (sc->sc_tx == NULL || sc->sc_fatal)
++	if (sc->sc_tx == NULL || sc->sc_fatal || sc->sc_closing)
+ 		goto out;
+ 
+ 	for (;;) {
+@@ -1066,11 +1175,12 @@ xnb_txeof(struct xnb_softc *sc)
+ 	 */
+ 	for (i = 0; i < npkt; i++)
+ 		m_freem(sc->sc_txpkt[i].tp_m);
++	/* Still under the lock: not once xnb_disconnect() has begun. */
++	if (more && !sc->sc_fatal)
++		xen_intr_schedule(sc->sc_xih);
+ 	mtx_leave(&sc->sc_txmtx);
+ 	if (!ml_empty(&ml))
+ 		if_input(ifp, &ml);
+-	if (more && !sc->sc_fatal)
+-		xen_intr_schedule(sc->sc_xih);
+ }
+ 
+ /*
+@@ -1155,29 +1265,32 @@ xnb_csum(struct mbuf *m)
  /*
   * Network to frontend: one receive buffer (one page) per packet, filled by
   * grant copy.  Packets larger than a page are dropped (no scatter-gather).
@@ -222,7 +338,7 @@ index 8851b15..8a7fb45 100644
  			op->dest.domid = sc->sc_fedom;
  			op->dest.offset = done;
  			op->len = chunk;
-@@ -1017,16 +1088,45 @@ xnb_rxpkt(struct xnb_softc *sc, struct mbuf *m, struct xnb_rx_req *req)
+@@ -1186,16 +1299,45 @@ xnb_rxpkt(struct xnb_softc *sc, struct mbuf *m, struct xnb_rx_req *req)
  			done += chunk;
  		}
  	}
@@ -278,7 +394,7 @@ index 8851b15..8a7fb45 100644
  }
  
  void
-@@ -1050,10 +1150,10 @@ xnb_qstart(struct ifqueue *ifq)
+@@ -1221,19 +1363,19 @@ xnb_qstart(struct ifqueue *ifq)
  	struct ifnet *ifp = ifq->ifq_if;
  	struct xnb_softc *sc = ifp->if_softc;
  	struct xnb_rx_req req;
@@ -287,11 +403,22 @@ index 8851b15..8a7fb45 100644
  	struct mbuf *m;
  	uint32_t prod;
 -	u_int budget = XNB_RX_BUDGET;
-+	u_int budget = XNB_RX_BUDGET, npkt = 0, nops = 0, sent = 0;
++	u_int budget = XNB_RX_BUDGET, npkt = 0, nops = 0, sent = 0, i;
  	int len;
  
  	mtx_enter(&sc->sc_rxmtx);
-@@ -1089,26 +1189,29 @@ xnb_qstart(struct ifqueue *ifq)
+-	if (sc->sc_rx == NULL || sc->sc_fatal) {
++	if (sc->sc_rx == NULL || sc->sc_fatal || sc->sc_closing) {
+ 		mtx_leave(&sc->sc_rxmtx);
+ 		ifq_purge(ifq);
+ 		return;
+ 	}
+-	while (budget-- > 0) {
++	for (; budget > 0 && !sc->sc_fatal; budget--) {
+ 		prod = sc->sc_rx->rxr_hdr.r_req_prod;
+ 		membar_consumer();
+ 		if ((uint32_t)(prod - sc->sc_rx_cons) > XNB_RING) {
+@@ -1260,26 +1402,51 @@ xnb_qstart(struct ifqueue *ifq)
  		if (ifp->if_bpf)
  			bpf_mtap_ether(ifp->if_bpf, m, BPF_DIRECTION_OUT);
  #endif
@@ -328,11 +455,33 @@ index 8851b15..8a7fb45 100644
 +		nops += rp->rp_nops;
 +		if (++sent % XNB_TX_KICK == 0)
 +			xnb_txkick(sc);
++	}
++	if (sc->sc_fatal) {
++		/*
++		 * The frontend broke the ring rules, on this ring or on the
++		 * other: nothing more is copied to its pages or written to
++		 * its ring.  Free what was staged for it.
++		 */
++		for (i = 0; i < npkt; i++) {
++			m_freem(sc->sc_rxpkt[i].rp_m);
++			sc->sc_rxpkt[i].rp_m = NULL;
++		}
++		mtx_leave(&sc->sc_rxmtx);
++		ifq_purge(ifq);
++		return;
  	}
 +	if (npkt > 0)
 +		xnb_rxflush(sc, npkt, nops);
  	xnb_rxpush(sc);
- 	mtx_leave(&sc->sc_rxmtx);
 +	if (sent > 0)
 +		xnb_txkick(sc);
++	/*
++	 * Out of budget with packets still queued: no event from the
++	 * frontend is due that would start the queue again, so do it from
++	 * the softnet task, after others had their turn.  Added under the
++	 * lock, so not once xnb_disconnect() has begun.
++	 */
++	if (budget == 0 && !ifq_empty(ifq))
++		task_add(ifq->ifq_softnet, &sc->sc_starttask);
+ 	mtx_leave(&sc->sc_rxmtx);
  }

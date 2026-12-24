@@ -9,11 +9,13 @@
 0004-xen-evtchn-fix-race-in-get_evtchn_from_port-upstream-be79ae56.patch
 # 0006: FreeBSD main's 2026-12-15 landing for PR 300921 (e4cc9381, PVH early DELAY).
 0006-x86-xen-early-delay-upstream-e4cc9381.patch
-# 0007 (formerly OPNsense 0002, SHA-256 06b0f665): xnb hotplug wait v2 (hw.xnb.hotplug_wait="1", vif-route-qubes v3+).
+# 0007 (formerly OPNsense 0002, SHA-256 4e941992): xnb hotplug wait v3 (hw.xnb.hotplug_wait="1", vif-route-qubes v3+).
+#   v3 (2026-12-23 review, T-014): no XenStore read under sc_lock; xnb_shutdown() waits for a connect the callback began.
 0007-xen-netback-optionally-wait-for-the-hotplug-script.patch
 # 0008-0009: gntdev cleanup fixes.
 0008-xen-gntdev-avoid-stale-gref_previous-roger-rp25.patch
 0009-xen-gntdev-free-individual-gntdev-elements-roger-rp25.patch
 # 0010-0011: FreeBSD main's 2026-12-15 landings for PRs 301829 (0c10a78d, with the "!uiomove" ring-wrap fix) and 301831 (0a8ea228).
+#   0010 (2026-12-23 review, T-029): the ring-wrap copy keeps uiomove()'s own return value.
 0010-xen-evtchn-fix-lost-wakeup-upstream-0c10a78d-uiomove-fix.patch
 0011-xen-evtchn-release-bind-mutex-upstream-0a8ea228.patch

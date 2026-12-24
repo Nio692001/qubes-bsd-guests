@@ -7,17 +7,21 @@ Upstream-Status: Inappropriate [lab]
 
 xendev step 3: gntdev with xengnt.c and xengntio.h (2026-11-20).
 
+Review of 2026-12-23 (T-024, T-042): the notify port is checked again just before it is signalled at teardown;
+a large request leaves a reserve of each pool for small ones, and a peer that still maps too many pages of
+released objects gets no new ones until it lets go.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
  sys/dev/pv/files.pv   |   1 +
  sys/dev/pv/xen.c      |  26 ++
  sys/dev/pv/xendev.c   |  11 +
- sys/dev/pv/xengnt.c   | 677 ++++++++++++++++++++++++++++++++++++++++++
+ sys/dev/pv/xengnt.c   | 721 ++++++++++++++++++++++++++++++++++++++++++
  sys/dev/pv/xengntio.h |  63 ++++
  sys/dev/pv/xenreg.h   |  48 +++
  sys/dev/pv/xenvar.h   |   6 +
- 7 files changed, 832 insertions(+)
+ 7 files changed, 876 insertions(+)
  create mode 100644 sys/dev/pv/xengnt.c
  create mode 100644 sys/dev/pv/xengntio.h
 
@@ -78,7 +82,7 @@ diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
 index fd6c48c..97f9b9b 100644
 --- a/sys/dev/pv/xendev.c
 +++ b/sys/dev/pv/xendev.c
-@@ -55,6 +55,7 @@
+@@ -56,6 +56,7 @@
  
  #define XENDEV_EVTCHN		0
  #define XENDEV_XENSTORE		1
@@ -86,7 +90,7 @@ index fd6c48c..97f9b9b 100644
  #define XENDEV_TYPE(dev)	(minor(dev) & ((1 << CLONE_SHIFT) - 1))
  
  /* The libxenevtchn FreeBSD interface. */
-@@ -146,6 +147,9 @@ struct rwlock xendev_lock = RWLOCK_INITIALIZER("xendev");
+@@ -157,6 +158,9 @@ struct rwlock xendev_lock = RWLOCK_INITIALIZER("xendev");
  cdev_decl(xendev);
  void	xendevattach(int);
  
@@ -96,7 +100,7 @@ index fd6c48c..97f9b9b 100644
  void	xenevt_intr(void *);
  int	xenevt_bind(struct xenevt_user *, evtchn_port_t, int);
  void	xenevt_unbind(struct xenevt_port *);
-@@ -172,6 +176,7 @@ const struct filterops xenevtread_filtops = {
+@@ -185,6 +189,7 @@ const struct filterops xenevtread_filtops = {
  void
  xendevattach(int n)
  {
@@ -104,7 +108,7 @@ index fd6c48c..97f9b9b 100644
  }
  
  struct xenevt_user *
-@@ -405,6 +410,8 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
+@@ -443,6 +448,8 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
  		return (ENXIO);
  	if ((error = suser(p)) != 0)
  		return (error);
@@ -113,7 +117,7 @@ index fd6c48c..97f9b9b 100644
  	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
  		struct xenxs_user *xx;
  
-@@ -447,6 +454,8 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
+@@ -486,6 +493,8 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
  	struct xenevt_user *xu;
  	struct xenevt_port *xp;
  
@@ -122,21 +126,21 @@ index fd6c48c..97f9b9b 100644
  	rw_enter_write(&xendev_lock);
  	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
  		struct xenxs_user *xx;
-@@ -611,6 +620,8 @@ xendevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
- {
+@@ -682,6 +691,8 @@ xendevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
  	struct xenevt_user *xu;
+ 	int error;
  
 +	if (XENDEV_TYPE(dev) == XENDEV_GNTDEV)
 +		return (xengnt_ioctl(cmd, data, p));
  	if (XENDEV_TYPE(dev) != XENDEV_EVTCHN)
  		return (ENOTTY);
- 	rw_enter_read(&xendev_lock);
+ 	if ((xu = xenevt_get(dev)) == NULL)
 diff --git a/sys/dev/pv/xengnt.c b/sys/dev/pv/xengnt.c
 new file mode 100644
 index 0000000..f05635f
 --- /dev/null
 +++ b/sys/dev/pv/xengnt.c
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,721 @@
 +/*	$OpenBSD$	*/
 +
 +/*
@@ -211,6 +215,16 @@ index 0000000..f05635f
 +
 +#define XENGNT_STATUS_NONE	1	/* not a GNTST_* value */
 +
++/*
++ * Sharing the pools (xengnt_reserve).  A request of at most XENGNT_SMALL
++ * pages (a vchan ring) may use all of a pool; a larger one (a window) must
++ * leave XENGNT_RESERVE pages of it.  A peer that still maps XENGNT_MAXHELD
++ * pages of objects we have released gets no new ones until it lets go.
++ */
++#define XENGNT_SMALL		64
++#define XENGNT_RESERVE		(XENGNT_MAXTOTAL / 64)
++#define XENGNT_MAXHELD		(XENGNT_MAXTOTAL / 8)
++
 +struct xengnt_obj {
 +	struct uvm_object	 go_uobj;	/* must be first */
 +	TAILQ_ENTRY(xengnt_obj)	 go_entry;	/* retry list */
@@ -234,7 +248,7 @@ index 0000000..f05635f
 +void	xengnt_init(void);
 +int	xengnt_ioctl(u_long, caddr_t, struct proc *);
 +
-+int	xengnt_reserve(u_int *, u_int);
++int	xengnt_reserve(u_int *, u_int, domid_t);
 +void	xengnt_unreserve(u_int *, u_int);
 +struct xengnt_obj *
 +	xengnt_obj_alloc(int, u_int, domid_t, int, uint32_t, uint32_t);
@@ -242,6 +256,7 @@ index 0000000..f05635f
 +int	xengnt_pages_alloc(struct xengnt_obj *, int);
 +void	xengnt_pages_free(struct xengnt_obj *);
 +int	xengnt_check_notify(struct xengnt_obj *);
++int	xengnt_check_port(struct xengnt_obj *);
 +int	xengnt_memop(int, xen_pfn_t *, u_int);
 +int	xengnt_do_map(struct xengnt_obj *);
 +void	xengnt_do_unmap(struct xengnt_obj *);
@@ -278,13 +293,33 @@ index 0000000..f05635f
 +	timeout_set_proc(&xengnt_tmo, xengnt_retry, NULL);
 +}
 +
++/*
++ * Take n pages of a pool for an object of peer domid.
++ *
++ * With one plain limit two users could starve all others: a large request
++ * may take three quarters of a pool, and the pages of an object we released
++ * stay counted for as long as the peer keeps them mapped (xengnt_held), so
++ * a peer that never unmaps could fill the pool for good, one small object
++ * after the other.  So a large request leaves a reserve that only small
++ * ones may use, and a peer that holds too much is refused until it lets go;
++ * the other peers keep their share.
++ */
 +int
-+xengnt_reserve(u_int *counter, u_int n)
++xengnt_reserve(u_int *counter, u_int n, domid_t domid)
 +{
++	struct xengnt_obj *go;
++	u_int limit = XENGNT_MAXTOTAL, held = 0;
 +	int error = 0;
 +
++	if (n > XENGNT_SMALL)
++		limit -= XENGNT_RESERVE;
 +	mtx_enter(&xengnt_mtx);
-+	if (*counter + n > XENGNT_MAXTOTAL)
++	if (counter == &xengnt_nalloc) {
++		TAILQ_FOREACH(go, &xengnt_held, go_entry)
++			if (go->go_domid == domid)
++				held += go->go_count;
++	}
++	if (held >= XENGNT_MAXHELD || n > limit || *counter > limit - n)
 +		error = ENOMEM;
 +	else
 +		*counter += n;
@@ -398,13 +433,25 @@ index 0000000..f05635f
 +int
 +xengnt_check_notify(struct xengnt_obj *go)
 +{
-+	struct evtchn_status es;
-+
 +	if (go->go_notify_off != XENGNT_NONOTIFY &&
 +	    go->go_notify_off >= ptoa(go->go_count))
 +		return (EINVAL);
 +	if (go->go_notify_port == XENGNT_NONOTIFY)
 +		return (0);
++	return (xengnt_check_port(go));
++}
++
++/*
++ * Is the notify port (still) a channel to the object's peer?  Asked when the
++ * request is made and again just before the port is signalled at teardown:
++ * only the number is kept, and by then the process may have closed the port
++ * and Xen may have given the number to a channel of something else.
++ */
++int
++xengnt_check_port(struct xengnt_obj *go)
++{
++	struct evtchn_status es;
++
 +	memset(&es, 0, sizeof(es));
 +	es.dom = DOMID_SELF;
 +	es.port = go->go_notify_port;
@@ -579,7 +626,8 @@ index 0000000..f05635f
 +			membar_sync();
 +		}
 +	}
-+	if (go->go_notify_port != XENGNT_NONOTIFY) {
++	if (go->go_notify_port != XENGNT_NONOTIFY &&
++	    xengnt_check_port(go) == 0) {
 +		es.port = go->go_notify_port;
 +		(void)xen_hypercall(xen_sc, XC_EVTCHN, 2, EVTCHNOP_send, &es);
 +	}
@@ -747,7 +795,7 @@ index 0000000..f05635f
 +	if (n == 0 || n > XENGNT_MAXPAGES ||
 +	    (gm->gm_flags & ~XENGNT_F_RO) != 0 || gm->gm_domid >= DOMID_SELF)
 +		return (EINVAL);
-+	if ((error = xengnt_reserve(&xengnt_nmap, n)) != 0)
++	if ((error = xengnt_reserve(&xengnt_nmap, n, gm->gm_domid)) != 0)
 +		return (error);
 +	go = xengnt_obj_alloc(XENGNT_KIND_MAP, n, gm->gm_domid,
 +	    gm->gm_flags, gm->gm_notify_off, gm->gm_notify_port);
@@ -780,7 +828,7 @@ index 0000000..f05635f
 +	if (n == 0 || n > XENGNT_MAXPAGES ||
 +	    (ga->ga_flags & ~XENGNT_F_RO) != 0 || ga->ga_domid >= DOMID_SELF)
 +		return (EINVAL);
-+	if ((error = xengnt_reserve(&xengnt_nalloc, n)) != 0)
++	if ((error = xengnt_reserve(&xengnt_nalloc, n, ga->ga_domid)) != 0)
 +		return (error);
 +	go = xengnt_obj_alloc(XENGNT_KIND_ALLOC, n, ga->ga_domid,
 +	    ga->ga_flags, ga->ga_notify_off, ga->ga_notify_port);

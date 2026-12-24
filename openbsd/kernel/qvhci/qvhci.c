@@ -12,6 +12,7 @@
 #include <sys/conf.h>
 #include <sys/uio.h>
 #include <sys/queue.h>
+#include <sys/rwlock.h>
 #include <sys/timeout.h>
 #include <sys/fcntl.h>
 #include <sys/proc.h>
@@ -43,7 +44,15 @@ struct qvhci_softc {
 	uint8_t			c_connect, c_reset;
 	int			sc_open;
 	uint32_t		sc_nextid;
+	/*
+	 * Counts unplugs and closes.  A read that waits for a request gives
+	 * up (ENXIO) when it changes: the device it waited for is gone, and
+	 * requests of the next one are not for a reader left over from this.
+	 */
+	uint32_t		sc_gen;
 	TAILQ_HEAD(, qvhci_xfer) sc_pend;
+	/* One buffer each for read(2) and write(2): one caller at a time. */
+	struct rwlock		sc_rlock, sc_wlock;
 	uint8_t			*sc_rbuf, *sc_wbuf;
 };
 
@@ -72,9 +81,13 @@ void		qvhci_root_intr_abort(struct usbd_xfer *);
 usbd_status	qvhci_dev_transfer(struct usbd_xfer *);
 usbd_status	qvhci_dev_start(struct usbd_xfer *);
 void		qvhci_dev_abort(struct usbd_xfer *);
+void		qvhci_dev_done(struct usbd_xfer *);
 void		qvhci_noop_xfer(struct usbd_xfer *);
 void		qvhci_noop_pipe(struct usbd_pipe *);
 void		qvhci_timeout(void *);
+void		qvhci_queue(struct qvhci_softc *, struct qvhci_xfer *);
+void		qvhci_complete(struct qvhci_xfer *, usbd_status);
+void		qvhci_complete_locked(struct qvhci_xfer *, usbd_status);
 
 const struct usbd_bus_methods qvhci_bus_methods = {
 	.open_pipe = qvhci_open_pipe,
@@ -104,7 +117,7 @@ const struct usbd_pipe_methods qvhci_dev_methods = {
 	.abort = qvhci_dev_abort,
 	.close = qvhci_noop_pipe,
 	.cleartoggle = qvhci_noop_pipe,
-	.done = qvhci_noop_xfer,
+	.done = qvhci_dev_done,
 };
 
 static const usb_device_descriptor_t qvhci_devd = {
@@ -147,6 +160,8 @@ qvhci_attach(struct device *parent, struct device *self, void *aux)
 	sc->sc_bus.pipe_size = sizeof(struct usbd_pipe);
 	sc->sc_bus.dmatag = &pci_bus_dma_tag;
 	sc->p_powered = 1;
+	rw_init(&sc->sc_rlock, "qvhcird");
+	rw_init(&sc->sc_wlock, "qvhciwr");
 	sc->sc_rbuf = malloc(sizeof(struct qvhci_req) + QVHCI_MAXLEN, M_DEVBUF, M_WAITOK | M_ZERO);
 	sc->sc_wbuf = malloc(QVHCI_MAXLEN, M_DEVBUF, M_WAITOK | M_ZERO);
 	sc->sc_bus.usbctl = config_found(self, &sc->sc_bus, usbctlprint);
@@ -464,20 +479,61 @@ qvhci_root_ctrl_start(struct usbd_xfer *xfer)
 }
 
 /* ---------------------------------------------------------------- device transfers */
+/*
+ * Complete a transfer that is on sc_pend.  Called at splusb, and the caller
+ * must not have left splusb since it found the transfer: the write path, the
+ * timeout, an abort and an unplug all complete transfers, and the first one
+ * to get here takes it (id 0 marks a transfer that is not pending).  A second
+ * one finds id 0 and leaves it alone: it was removed from the queue once
+ * already, and may have been freed or submitted again by its callback.
+ */
 void
-qvhci_complete(struct qvhci_xfer *qx, usbd_status st)
+qvhci_complete_locked(struct qvhci_xfer *qx, usbd_status st)
 {
 	struct usbd_xfer *xfer = &qx->xfer;
 	struct qvhci_softc *sc = (struct qvhci_softc *)xfer->device->bus;
-	int s;
 
-	s = splusb();
+	splassert(IPL_USB);
+	if (qx->id == 0)
+		return;
 	TAILQ_REMOVE(&sc->sc_pend, qx, q);
 	qx->id = 0;
 	timeout_del(&xfer->timeout_handle);
 	xfer->status = st;
 	usb_transfer_complete(xfer);
+}
+
+void
+qvhci_complete(struct qvhci_xfer *qx, usbd_status st)
+{
+	int s;
+
+	s = splusb();
+	qvhci_complete_locked(qx, st);
 	splx(s);
+}
+
+/* Put a transfer on sc_pend for the relay, under a new id.  Called at splusb. */
+void
+qvhci_queue(struct qvhci_softc *sc, struct qvhci_xfer *qx)
+{
+	struct usbd_xfer *xfer = &qx->xfer;
+	struct qvhci_xfer *o;
+
+	/* Never 0 (not pending), and never an id still in use after a wrap. */
+	do {
+		qx->id = ++sc->sc_nextid;
+		TAILQ_FOREACH(o, &sc->sc_pend, q)
+			if (o->id == qx->id)
+				break;
+	} while (qx->id == 0 || o != NULL);
+	qx->sent = 0;
+	TAILQ_INSERT_TAIL(&sc->sc_pend, qx, q);
+	if (xfer->timeout) {
+		timeout_set(&xfer->timeout_handle, qvhci_timeout, qx);
+		timeout_add_msec(&xfer->timeout_handle, xfer->timeout);
+	}
+	wakeup(sc);
 }
 
 usbd_status
@@ -498,8 +554,19 @@ qvhci_dev_start(struct usbd_xfer *xfer)
 	struct qvhci_xfer *qx = (struct qvhci_xfer *)xfer;
 	int s;
 
-	if (sc->sc_bus.dying || !sc->p_connected || !sc->sc_open)
+	if (sc->sc_bus.dying || !sc->p_connected || !sc->p_enabled ||
+	    !sc->sc_open) {
+		/*
+		 * The transfer is at the head of the pipe's queue already
+		 * (usb_insert_transfer): complete it, or it stays there, the
+		 * pipe stays busy and no later transfer on it is ever started.
+		 */
+		xfer->status = USBD_IOERROR;
+		s = splusb();
+		usb_transfer_complete(xfer);
+		splx(s);
 		return (USBD_IOERROR);
+	}
 	if ((xfer->rqflags & URQ_REQUEST) &&
 	    xfer->request.bmRequestType == UT_WRITE_DEVICE &&
 	    xfer->request.bRequest == UR_SET_ADDRESS) {
@@ -511,18 +578,34 @@ qvhci_dev_start(struct usbd_xfer *xfer)
 		return (USBD_NORMAL_COMPLETION);
 	}
 	s = splusb();
-	qx->id = ++sc->sc_nextid;
-	if (qx->id == 0)
-		qx->id = ++sc->sc_nextid;
-	qx->sent = 0;
-	TAILQ_INSERT_TAIL(&sc->sc_pend, qx, q);
-	if (xfer->timeout) {
-		timeout_set(&xfer->timeout_handle, qvhci_timeout, qx);
-		timeout_add_msec(&xfer->timeout_handle, xfer->timeout);
-	}
+	qvhci_queue(sc, qx);
 	splx(s);
-	wakeup(sc);
 	return (USBD_IN_PROGRESS);
+}
+
+/*
+ * A pipe opened with repeat (an interrupt pipe: HID, hubs) keeps its one
+ * transfer on the pipe's queue, and the stack leaves it to the controller to
+ * start it again after each completion (as ehci_device_intr_done does).
+ * Without this only the first interrupt transfer was ever asked of the
+ * device.  Called by usb_transfer_complete() at splusb, after the callback.
+ * An abort clears pipe->repeat first; an unplug or close ends it here.
+ */
+void
+qvhci_dev_done(struct usbd_xfer *xfer)
+{
+	struct qvhci_softc *sc = (struct qvhci_softc *)xfer->device->bus;
+	struct qvhci_xfer *qx = (struct qvhci_xfer *)xfer;
+
+	if (!xfer->pipe->repeat || qx->id != 0)
+		return;
+	if (sc->sc_bus.dying || !sc->p_connected || !sc->p_enabled ||
+	    !sc->sc_open || xfer->status == USBD_CANCELLED ||
+	    xfer->status == USBD_IOERROR)
+		return;
+	xfer->status = USBD_IN_PROGRESS;
+	xfer->done = 0;
+	qvhci_queue(sc, qx);
 }
 
 void
@@ -530,8 +613,8 @@ qvhci_timeout(void *arg)
 {
 	struct qvhci_xfer *qx = arg;
 
-	if (qx->id != 0)
-		qvhci_complete(qx, USBD_TIMEOUT);
+	/* Whether it is still pending is looked at inside, at splusb. */
+	qvhci_complete(qx, USBD_TIMEOUT);
 }
 
 void
@@ -540,14 +623,14 @@ qvhci_dev_abort(struct usbd_xfer *xfer)
 	struct qvhci_xfer *qx = (struct qvhci_xfer *)xfer;
 	int s;
 
-	if (qx->id != 0) {
-		qvhci_complete(qx, USBD_CANCELLED);
-		return;
-	}
-	/* queued behind another transfer, never started: still has to leave the pipe queue */
-	xfer->status = USBD_CANCELLED;
 	s = splusb();
-	usb_transfer_complete(xfer);
+	if (qx->id != 0)
+		qvhci_complete_locked(qx, USBD_CANCELLED);
+	else {
+		/* queued behind another transfer, never started: still has to leave the pipe queue */
+		xfer->status = USBD_CANCELLED;
+		usb_transfer_complete(xfer);
+	}
 	splx(s);
 }
 
@@ -560,6 +643,7 @@ qvhci_sc(dev_t dev)
 	return (qvhci_cd.cd_devs[minor(dev)]);
 }
 
+/* Called at splusb. */
 static void
 qvhci_unplug(struct qvhci_softc *sc)
 {
@@ -571,17 +655,24 @@ qvhci_unplug(struct qvhci_softc *sc)
 	sc->p_enabled = 0;
 	sc->c_connect = 1;
 	while ((qx = TAILQ_FIRST(&sc->sc_pend)) != NULL)
-		qvhci_complete(qx, USBD_IOERROR);
+		qvhci_complete_locked(qx, USBD_IOERROR);
 	qvhci_root_intr(sc);
+	/* Readers waiting for a request of this device: it is gone. */
+	sc->sc_gen++;
+	wakeup(sc);
 }
 
 int
 qvhciopen(dev_t dev, int flags, int mode, struct proc *p)
 {
 	struct qvhci_softc *sc = qvhci_sc(dev);
+	int error;
 
 	if (sc == NULL)
 		return (ENXIO);
+	/* Whoever holds this device is the USB device: root only, whatever the node's mode. */
+	if ((error = suser(p)) != 0)
+		return (error);
 	if (sc->sc_open)
 		return (EBUSY);
 	sc->sc_open = 1;
@@ -592,9 +683,14 @@ int
 qvhciclose(dev_t dev, int flags, int mode, struct proc *p)
 {
 	struct qvhci_softc *sc = qvhci_sc(dev);
+	int s;
 
+	s = splusb();
 	qvhci_unplug(sc);
 	sc->sc_open = 0;
+	/* A reader still inside (a forced close) leaves, connected or not. */
+	sc->sc_gen++;
+	splx(s);
 	wakeup(sc);
 	return (0);
 }
@@ -603,13 +699,18 @@ int
 qvhciread(dev_t dev, struct uio *uio, int ioflag)
 {
 	struct qvhci_softc *sc = qvhci_sc(dev);
-	struct qvhci_req *rq = (struct qvhci_req *)sc->sc_rbuf;
+	struct qvhci_req *rq;
 	struct qvhci_xfer *qx;
 	struct usbd_xfer *xfer;
-	uint32_t off;
+	uint32_t off, id, gen;
 	int s, error;
 
+	/* sc_rbuf is one buffer: one reader at a time builds a request in it. */
+	if ((error = rw_enter(&sc->sc_rlock, RW_WRITE | RW_INTR)) != 0)
+		return (error);
+	rq = (struct qvhci_req *)sc->sc_rbuf;
 	s = splusb();
+	gen = sc->sc_gen;
 	for (;;) {
 		TAILQ_FOREACH(qx, &sc->sc_pend, q)
 			if (!qx->sent)
@@ -617,13 +718,16 @@ qvhciread(dev_t dev, struct uio *uio, int ioflag)
 		if (qx != NULL)
 			break;
 		if (ioflag & IO_NDELAY) {
-			splx(s);
-			return (EWOULDBLOCK);
+			error = EWOULDBLOCK;
+			goto out;
 		}
 		error = tsleep_nsec(sc, PRIBIO | PCATCH, "qvhcird", INFSLP);
-		if (error) {
-			splx(s);
-			return (error);
+		if (error)
+			goto out;
+		if (sc->sc_gen != gen) {
+			/* Unplugged or closed while we waited: nothing more comes. */
+			error = ENXIO;
+			goto out;
 		}
 	}
 	xfer = &qx->xfer;
@@ -641,19 +745,46 @@ qvhciread(dev_t dev, struct uio *uio, int ioflag)
 		rq->dir = UE_GET_DIR(xfer->pipe->endpoint->edesc->bEndpointAddress) == UE_DIR_IN;
 	off = sizeof(*rq);
 	if (rq->len > QVHCI_MAXLEN) {
-		splx(s);
-		qvhci_complete(qx, USBD_INVAL);
-		return (EAGAIN);
+		qvhci_complete_locked(qx, USBD_INVAL);
+		error = EAGAIN;
+		goto out;
 	}
-	if (!rq->dir && rq->len) {
-		memcpy(sc->sc_rbuf + off, KERNADDR(&xfer->dmabuf, 0), rq->len);
+	if (!rq->dir)
 		off += rq->len;
+	/*
+	 * A request counts as sent only once the caller has it.  Too small a
+	 * buffer takes nothing, and after a failed copy the request is made
+	 * available again: marked sent without being delivered it would never
+	 * be answered, and with no timeout of its own (interrupt transfers)
+	 * it would stay pending for good.
+	 */
+	if (uio->uio_resid < off) {
+		error = EMSGSIZE;
+		goto out;
 	}
+	if (!rq->dir && rq->len)
+		memcpy(sc->sc_rbuf + sizeof(*rq), KERNADDR(&xfer->dmabuf, 0),
+		    rq->len);
+	id = qx->id;
 	qx->sent = 1;
 	splx(s);
-	if (uio->uio_resid < off)
-		return (EMSGSIZE);
-	return (uiomove(sc->sc_rbuf, off, uio));
+	error = uiomove(sc->sc_rbuf, off, uio);
+	if (error) {
+		/* Found again by id: it may have been completed meanwhile. */
+		s = splusb();
+		TAILQ_FOREACH(qx, &sc->sc_pend, q)
+			if (qx->id == id) {
+				qx->sent = 0;
+				break;
+			}
+		splx(s);
+	}
+	rw_exit_write(&sc->sc_rlock);
+	return (error);
+ out:
+	splx(s);
+	rw_exit_write(&sc->sc_rlock);
+	return (error);
 }
 
 static usbd_status
@@ -683,27 +814,37 @@ qvhciwrite(dev_t dev, struct uio *uio, int ioflag)
 		return (error);
 	if (rs.magic != QVHCI_MAGIC || rs.actual > QVHCI_MAXLEN || rs.actual != uio->uio_resid)
 		return (EINVAL);
-	if (rs.actual && (error = uiomove(sc->sc_wbuf, rs.actual, uio)) != 0)
+	/* sc_wbuf is one buffer: one writer at a time. */
+	if ((error = rw_enter(&sc->sc_wlock, RW_WRITE | RW_INTR)) != 0)
 		return (error);
+	if (rs.actual && (error = uiomove(sc->sc_wbuf, rs.actual, uio)) != 0)
+		goto out;
+	/*
+	 * splusb from the lookup to the end of the completion.  Left in
+	 * between, a timeout of this transfer that came due meanwhile runs at
+	 * that point and completes it, and the completion here was a second
+	 * one of the same transfer: removed from the queue twice, its callback
+	 * run twice, on memory the first callback may have freed.
+	 */
 	s = splusb();
 	TAILQ_FOREACH(qx, &sc->sc_pend, q)
 		if (qx->id == rs.id && qx->sent)
 			break;
-	if (qx == NULL) {
-		splx(s);
-		return (0);	/* cancelled or timed out meanwhile */
+	if (qx != NULL) {	/* else cancelled or timed out meanwhile */
+		xfer = &qx->xfer;
+		if ((xfer->rqflags & URQ_REQUEST) ? (xfer->request.bmRequestType & UT_READ) :
+		    UE_GET_DIR(xfer->pipe->endpoint->edesc->bEndpointAddress) == UE_DIR_IN) {
+			xfer->actlen = min(rs.actual, xfer->length);
+			if (xfer->actlen)
+				memcpy(KERNADDR(&xfer->dmabuf, 0), sc->sc_wbuf, xfer->actlen);
+		} else
+			xfer->actlen = xfer->length;
+		qvhci_complete_locked(qx, qvhci_status(rs.status));
 	}
-	xfer = &qx->xfer;
-	if ((xfer->rqflags & URQ_REQUEST) ? (xfer->request.bmRequestType & UT_READ) :
-	    UE_GET_DIR(xfer->pipe->endpoint->edesc->bEndpointAddress) == UE_DIR_IN) {
-		xfer->actlen = min(rs.actual, xfer->length);
-		if (xfer->actlen)
-			memcpy(KERNADDR(&xfer->dmabuf, 0), sc->sc_wbuf, xfer->actlen);
-	} else
-		xfer->actlen = xfer->length;
 	splx(s);
-	qvhci_complete(qx, qvhci_status(rs.status));
-	return (0);
+ out:
+	rw_exit_write(&sc->sc_wlock);
+	return (error);
 }
 
 int
@@ -717,9 +858,11 @@ qvhciioctl(dev_t dev, u_long cmd, caddr_t data, int flags, struct proc *p)
 		speed = *(int *)data;
 		if (speed < QVHCI_SPEED_LOW || speed > QVHCI_SPEED_HIGH)
 			return (EINVAL);
-		if (sc->p_connected)
-			return (EBUSY);
 		s = splusb();
+		if (sc->p_connected) {
+			splx(s);
+			return (EBUSY);
+		}
 		sc->p_connected = 1;
 		sc->p_enabled = 0;
 		sc->p_speed = speed;

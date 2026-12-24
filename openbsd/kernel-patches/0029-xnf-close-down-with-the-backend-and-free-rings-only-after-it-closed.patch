@@ -8,17 +8,20 @@ Upstream-Status: Pending [lab]
 
 xnf(4) watches the backend state, answers Closing with Closed (the close handshake it never did), and frees its rings only after the backend was seen Closed (as xbf's keep path, 0023), so a netvm removed from a running OpenBSD qube lets go cleanly. Shown: 24/24 (PVH) and 20/20 (HVM) removals on the test bench, 3/3 on the test machine (2026-12-06).
 
+Review of 2026-12-23 (T-007): a backend that is Closing only quiesces the interface (xnf_stop_keep); the rings
+are not drained while it may still hold grants.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
- sys/dev/pv/if_xnf.c | 116 ++++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 111 insertions(+), 5 deletions(-)
+ sys/dev/pv/if_xnf.c | 121 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 116 insertions(+), 5 deletions(-)
 
 diff --git a/sys/dev/pv/if_xnf.c b/sys/dev/pv/if_xnf.c
 index 096402d..734f53e 100644
 --- a/sys/dev/pv/if_xnf.c
 +++ b/sys/dev/pv/if_xnf.c
-@@ -189,11 +189,20 @@ struct xnf_softc {
+@@ -189,11 +189,20 @@
  	uint32_t		 sc_tx_next;		  /* next buffer */
  	volatile unsigned int	 sc_tx_avail;
  	struct xnf_tx_buf	 sc_tx_buf[XNF_TX_DESC];
@@ -39,7 +42,7 @@ index 096402d..734f53e 100644
  int	xnf_lladdr(struct xnf_softc *);
  int	xnf_ioctl(struct ifnet *, u_long, caddr_t);
  int	xnf_media_change(struct ifnet *);
-@@ -314,6 +323,18 @@ xnf_attach(struct device *parent, struct device *self, void *aux)
+@@ -314,6 +323,18 @@
  	if_attach(ifp);
  	ether_ifattach(ifp);
  
@@ -58,7 +61,7 @@ index 096402d..734f53e 100644
  	/* Kick out emulated em's and re's */
  	xen_unplug_emulated(parent, XEN_UNPLUG_NIC);
  }
-@@ -323,18 +344,39 @@ xnf_detach(struct device *self, int flags)
+@@ -323,18 +344,39 @@
  {
  	struct xnf_softc *sc = (struct xnf_softc *)self;
  	struct ifnet *ifp = &sc->sc_ac.ac_if;
@@ -103,7 +106,7 @@ index 096402d..734f53e 100644
  
  	return (0);
  }
-@@ -442,6 +484,9 @@ xnf_init(struct xnf_softc *sc)
+@@ -442,6 +484,9 @@
  {
  	struct ifnet *ifp = &sc->sc_ac.ac_if;
  
@@ -113,7 +116,7 @@ index 096402d..734f53e 100644
  	xnf_stop(sc);
  
  	xnf_iff(sc);
-@@ -480,6 +525,67 @@ xnf_stop(struct xnf_softc *sc)
+@@ -480,6 +525,72 @@
  		xnf_rx_ring_drain(sc);
  }
  
@@ -148,6 +151,11 @@ index 096402d..734f53e 100644
 + * our rings and the toolstack removes the device, which detaches us from
 + * xen_hotplug.  Runs in the xenwatch task queue, like xen_hotplug and so
 + * xnf_detach: the two never overlap.
++ *
++ * Only quiesce here (xnf_stop_keep): xnf_stop() drains the rings, which
++ * unloads receive maps and so removes grants, and a backend that is Closing
++ * (or says Closed) may still hold them.  The buffers are given up in
++ * xnf_detach.
 + */
 +void
 +xnf_backend_changed(void *arg)
@@ -169,7 +177,7 @@ index 096402d..734f53e 100644
 +	NET_LOCK();
 +	sc->sc_closing = 1;
 +	if (ifp->if_flags & IFF_RUNNING)
-+		xnf_stop(sc);
++		xnf_stop_keep(sc);
 +	NET_UNLOCK();
 +
 +	if (xs_setprop(sc->sc_parent, sc->sc_node, "state", XEN_STATE_CLOSED,

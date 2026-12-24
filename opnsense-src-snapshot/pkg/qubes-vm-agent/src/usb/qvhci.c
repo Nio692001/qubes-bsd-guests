@@ -86,6 +86,14 @@ struct qvhci_softc {
 	struct selinfo sc_rsel;
 	int sc_open;
 	uint32_t sc_nextid;
+	/*
+	 * sc_gen counts unplugs: a read that waits for a request gives up (ENXIO) when it changes, because the
+	 * device it waited for is gone and the next one's requests are not for a reader left over from this one.
+	 * sc_dying is set for good when the driver detaches. Both under the bus lock.
+	 */
+	uint32_t sc_gen;
+	uint8_t sc_dying;
+	uint8_t sc_mem_ok;	/* usb_bus_mem_alloc_all() succeeded: there is a bus lock, and memory to free */
 	uint8_t *sc_rbuf;
 	uint8_t *sc_wbuf;
 	struct sx sc_rlock, sc_wlock;
@@ -125,6 +133,24 @@ qvhci_data_len(struct usb_xfer *xfer, uint32_t first)
 	return (len);
 }
 
+static struct usb_xfer *qvhci_find(struct qvhci_softc *, uint32_t);
+
+/*
+ * A handle for a transfer about to be queued: never 0, which qvhci_find() takes as "the first one not yet sent"
+ * (a transfer with id 0 could not be completed), and never one a queued transfer still has, once the counter
+ * has wrapped.
+ */
+static uint32_t
+qvhci_newid(struct qvhci_softc *sc)
+{
+	uint32_t id;
+
+	do {
+		id = ++sc->sc_nextid;
+	} while (id == 0 || qvhci_find(sc, id) != NULL);
+	return (id);
+}
+
 static void
 qvhci_start(struct usb_xfer *xfer)
 {
@@ -145,6 +171,11 @@ qvhci_start(struct usb_xfer *xfer)
 			qvhci_done(xfer, USB_ERR_NORMAL_COMPLETION);
 			return;
 		}
+		/* the first frame is the request: look at its length before reading it */
+		if (xfer->nframes == 0 || xfer->frlengths[0] != sizeof(req)) {
+			qvhci_done(xfer, USB_ERR_INVAL);
+			return;
+		}
 		usbd_copy_out(xfer->frbuffers, 0, &req, sizeof(req));
 		if (req.bmRequestType == UT_WRITE_DEVICE &&
 		    req.bRequest == UR_SET_ADDRESS) {
@@ -154,12 +185,12 @@ qvhci_start(struct usb_xfer *xfer)
 			return;
 		}
 		/* otherwise only whole control transfers (setup, data, status in one go) */
-		if (xfer->flags_int.control_act || xfer->frlengths[0] != sizeof(req)) {
+		if (xfer->flags_int.control_act) {
 			qvhci_done(xfer, USB_ERR_INVAL);
 			return;
 		}
 	}
-	td->id = ++sc->sc_nextid;
+	td->id = qvhci_newid(sc);
 	td->sent = 0;
 	usbd_transfer_enqueue(&xfer->xroot->bus->intr_q, xfer);
 	if (xfer->timeout != 0)
@@ -537,16 +568,36 @@ static const struct usb_bus_methods qvhci_bus_methods = {
 /*------------------------------------------------------------------------*
  * /dev/qvhci
  *------------------------------------------------------------------------*/
-static void
+/* The port is tested and taken under the bus lock: of two callers at once, one gets EBUSY. */
+static int
 qvhci_plug(struct qvhci_softc *sc, int speed)
 {
+	int error = 0;
+
 	USB_BUS_LOCK(&sc->sc_bus);
-	sc->p_connected = 1;
-	sc->p_enabled = 0;
-	sc->p_speed = speed;
-	sc->c_connect = 1;
-	qvhci_root_intr(sc);
+	if (sc->sc_dying)
+		error = ENXIO;
+	else if (sc->p_connected)
+		error = EBUSY;
+	else {
+		sc->p_connected = 1;
+		sc->p_enabled = 0;
+		sc->p_speed = speed;
+		sc->c_connect = 1;
+		qvhci_root_intr(sc);
+	}
 	USB_BUS_UNLOCK(&sc->sc_bus);
+	return (error);
+}
+
+/* Wake every reader and poll waiter, with the bus lock held: something they wait for has changed for good. */
+static void
+qvhci_wake_readers(struct qvhci_softc *sc)
+{
+	USB_BUS_LOCK_ASSERT(&sc->sc_bus, MA_OWNED);
+	sc->sc_gen++;
+	wakeup(sc);
+	selwakeuppri(&sc->sc_rsel, PZERO);
 }
 
 static void
@@ -559,6 +610,7 @@ qvhci_unplug(struct qvhci_softc *sc)
 		sc->c_connect = 1;
 		qvhci_fail_all(sc);
 		qvhci_root_intr(sc);
+		qvhci_wake_readers(sc);
 	}
 	USB_BUS_UNLOCK(&sc->sc_bus);
 }
@@ -570,7 +622,9 @@ qvhci_cdev_open(struct cdev *dev, int oflags, int devtype, struct thread *td)
 	int error = 0;
 
 	USB_BUS_LOCK(&sc->sc_bus);
-	if (sc->sc_open)
+	if (sc->sc_dying)
+		error = ENXIO;
+	else if (sc->sc_open)
 		error = EBUSY;
 	else
 		sc->sc_open = 1;
@@ -597,12 +651,17 @@ qvhci_cdev_read(struct cdev *dev, struct uio *uio, int ioflag)
 	struct qvhci_req *rq = (struct qvhci_req *)sc->sc_rbuf;
 	struct usb_xfer *xfer;
 	struct qvhci_td *td;
-	uint32_t len, n, off;
+	uint32_t len, n, off, id, gen;
 	int error = 0;
 
 	sx_xlock(&sc->sc_rlock);
 	USB_BUS_LOCK(&sc->sc_bus);
+	gen = sc->sc_gen;
 	while ((xfer = qvhci_find(sc, 0)) == NULL) {
+		if (sc->sc_dying) {
+			error = ENXIO;
+			goto out_locked;
+		}
 		if (ioflag & O_NONBLOCK) {
 			error = EWOULDBLOCK;
 			goto out_locked;
@@ -610,6 +669,11 @@ qvhci_cdev_read(struct cdev *dev, struct uio *uio, int ioflag)
 		error = mtx_sleep(sc, &sc->sc_bus.bus_mtx, PCATCH, "qvhcird", 0);
 		if (error)
 			goto out_locked;
+		if (sc->sc_dying || sc->sc_gen != gen) {
+			/* unplugged, or the driver is going away, while we waited: nothing more comes */
+			error = ENXIO;
+			goto out_locked;
+		}
 	}
 	td = xfer->td_transfer_first;
 	memset(rq, 0, sizeof(*rq));
@@ -634,6 +698,15 @@ qvhci_cdev_read(struct cdev *dev, struct uio *uio, int ioflag)
 		goto out_locked;
 	}
 	rq->len = len;
+	/*
+	 * A request counts as sent only once the caller has it. Too small a buffer takes nothing, and after a failed
+	 * copy the request is made available again: marked sent without being delivered it is never answered, and
+	 * one without a timeout of its own (an interrupt transfer) would stay queued for good.
+	 */
+	if (uio->uio_resid < sizeof(*rq) + (rq->dir ? 0 : len)) {
+		error = EMSGSIZE;
+		goto out_locked;
+	}
 	off = sizeof(*rq);
 	if (!rq->dir) {
 		for (; n < xfer->nframes; n++) {
@@ -641,12 +714,19 @@ qvhci_cdev_read(struct cdev *dev, struct uio *uio, int ioflag)
 			off += xfer->frlengths[n];
 		}
 	}
+	id = td->id;
 	td->sent = 1;
 	USB_BUS_UNLOCK(&sc->sc_bus);
-	if (uio->uio_resid < off)
-		error = EMSGSIZE;	/* the request is lost; it times out */
-	else
-		error = uiomove(sc->sc_rbuf, off, uio);
+	error = uiomove(sc->sc_rbuf, off, uio);
+	if (error) {
+		/* found again by its id: it may have been completed (timeout, unplug) while the lock was dropped */
+		USB_BUS_LOCK(&sc->sc_bus);
+		if ((xfer = qvhci_find(sc, id)) != NULL) {
+			((struct qvhci_td *)xfer->td_transfer_first)->sent = 0;
+			selwakeuppri(&sc->sc_rsel, PZERO);
+		}
+		USB_BUS_UNLOCK(&sc->sc_bus);
+	}
 	sx_xunlock(&sc->sc_rlock);
 	return (error);
 out_locked:
@@ -734,10 +814,7 @@ qvhci_cdev_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag, struct t
 		speed = *(int *)data;
 		if (speed < QVHCI_SPEED_LOW || speed > QVHCI_SPEED_HIGH)
 			return (EINVAL);
-		if (sc->p_connected)
-			return (EBUSY);
-		qvhci_plug(sc, speed);
-		return (0);
+		return (qvhci_plug(sc, speed));
 	case QVHCI_DETACH:
 		qvhci_unplug(sc);
 		return (0);
@@ -751,14 +828,16 @@ qvhci_cdev_poll(struct cdev *dev, int events, struct thread *td)
 	struct qvhci_softc *sc = dev->si_drv1;
 	int revents = events & (POLLOUT | POLLWRNORM);
 
-	if (events & (POLLIN | POLLRDNORM)) {
-		USB_BUS_LOCK(&sc->sc_bus);
+	USB_BUS_LOCK(&sc->sc_bus);
+	if (sc->sc_dying)
+		revents |= POLLHUP;	/* the driver is going away: a read gets ENXIO */
+	else if (events & (POLLIN | POLLRDNORM)) {
 		if (qvhci_find(sc, 0) != NULL)
 			revents |= events & (POLLIN | POLLRDNORM);
 		else
 			selrecord(td, &sc->sc_rsel);
-		USB_BUS_UNLOCK(&sc->sc_bus);
 	}
+	USB_BUS_UNLOCK(&sc->sc_bus);
 	return (revents);
 }
 
@@ -796,18 +875,36 @@ qvhci_detach(device_t dev)
 	struct qvhci_softc *sc = device_get_softc(dev);
 	int error;
 
+	/*
+	 * The bus below first: if it will not go, nothing has been taken away yet and /dev/qvhci still works.
+	 * (Destroyed first, a failed detach left a controller without its device node.)
+	 */
+	error = bus_generic_detach(dev);
+	if (error)
+		return (error);
+	/*
+	 * Then the readers. destroy_dev() waits for every thread inside the device's methods, and a read waiting
+	 * for a request would wait for ever: mark the driver dying and wake them, they return ENXIO.
+	 */
+	if (sc->sc_mem_ok) {
+		USB_BUS_LOCK(&sc->sc_bus);
+		sc->sc_dying = 1;
+		qvhci_wake_readers(sc);
+		USB_BUS_UNLOCK(&sc->sc_bus);
+	}
 	if (sc->sc_cdev != NULL) {
 		destroy_dev(sc->sc_cdev);
 		sc->sc_cdev = NULL;
 	}
-	error = bus_generic_detach(dev);
-	if (error)
-		return (error);
 	if (sc->sc_bus.bdev != NULL) {
 		device_delete_child(dev, sc->sc_bus.bdev);
 		sc->sc_bus.bdev = NULL;
 	}
-	usb_bus_mem_free_all(&sc->sc_bus, NULL);
+	/* only what was allocated: after a failed usb_bus_mem_alloc_all() there is nothing, and no bus lock */
+	if (sc->sc_mem_ok) {
+		usb_bus_mem_free_all(&sc->sc_bus, NULL);
+		sc->sc_mem_ok = 0;
+	}
 	seldrain(&sc->sc_rsel);
 	free(sc->sc_rbuf, M_QVHCI);
 	free(sc->sc_wbuf, M_QVHCI);
@@ -837,6 +934,7 @@ qvhci_attach(device_t dev)
 		error = ENOMEM;
 		goto fail;
 	}
+	sc->sc_mem_ok = 1;
 	sc->sc_bus.usbrev = USB_REV_2_0;
 	sc->sc_bus.methods = &qvhci_bus_methods;
 	sc->p_powered = 1;

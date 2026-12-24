@@ -17,7 +17,7 @@ diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
 index 97f9b9b..d80a827 100644
 --- a/sys/dev/pv/xendev.c
 +++ b/sys/dev/pv/xendev.c
-@@ -91,6 +91,14 @@ struct ioctl_evtchn_notify {
+@@ -92,6 +92,14 @@ struct ioctl_evtchn_notify {
  #define IOCTL_EVTCHN_NOTIFY	_IOW('E', 8, struct ioctl_evtchn_notify)
  #define IOCTL_EVTCHN_RESET	_IO('E', 9)
  
@@ -32,7 +32,7 @@ index 97f9b9b..d80a827 100644
  /* Not in OpenBSD's xenreg.h. */
  struct xendev_bind_interdomain {
  	domid_t		remote_dom;
-@@ -338,6 +346,17 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
+@@ -375,6 +383,17 @@ xenevt_ioctl(struct xenevt_user *xu, u_long cmd, caddr_t data)
  		}
  		xen_intr_signal(xp->xp_xih);
  		break;

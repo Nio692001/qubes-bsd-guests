@@ -32,12 +32,15 @@ MFC after: 1 week
 Local series fix on top of upstream 0c10a78d (pending upstream fix on PR 301829):
 drop the accidental "!" in ((bytes2 != 0) && !uiomove(...)) on the wrap-around
 copy path, since uiomove() returns 0 on success and non-zero (EFAULT) on error.
+Review of 2026-12-23 (T-029): the copy is now written as two calls whose own
+return value is kept in "error" (the function already returned EFAULT here,
+set before the copy; the consumer index is, as before, only moved on success).
 ---
- sys/dev/xen/evtchn/evtchn_dev.c | 22 +++++++++++++++-------
- 1 file changed, 15 insertions(+), 7 deletions(-)
+ sys/dev/xen/evtchn/evtchn_dev.c | 30 ++++++++++++++++++++++--------
+ 1 file changed, 22 insertions(+), 8 deletions(-)
 
 diff --git a/sys/dev/xen/evtchn/evtchn_dev.c b/sys/dev/xen/evtchn/evtchn_dev.c
-index 5a54a406882dc2..3796c8c9c611b2 100644
+index 5a54a40..119486e 100644
 --- a/sys/dev/xen/evtchn/evtchn_dev.c
 +++ b/sys/dev/xen/evtchn/evtchn_dev.c
 @@ -253,8 +253,10 @@ evtchn_read(struct cdev *dev, struct uio *uio, int ioflag)
@@ -69,19 +72,27 @@ index 5a54a406882dc2..3796c8c9c611b2 100644
  
  	/* Byte lengths of two chunks. Chunk split (if any) is at ring wrap. */
  	if (((c ^ p) & EVTCHN_RING_SIZE) != 0) {
-@@ -297,13 +302,16 @@ evtchn_read(struct cdev *dev, struct uio *uio, int ioflag)
+@@ -296,14 +301,23 @@ evtchn_read(struct cdev *dev, struct uio *uio, int ioflag)
+ 	error = EFAULT;
  	rmb(); /* Ensure that we see the port before we copy it. */
  
- 	if (uiomove(&u->ring[EVTCHN_RING_MASK(c)], bytes1, uio) ||
+-	if (uiomove(&u->ring[EVTCHN_RING_MASK(c)], bytes1, uio) ||
 -	    ((bytes2 != 0) && uiomove(&u->ring[0], bytes2, uio)))
 -		goto unlock_out;
-+	    ((bytes2 != 0) && uiomove(&u->ring[0], bytes2, uio)))
++	/*
++	 * Return what uiomove() itself reports, for either part of a
++	 * wrapped ring, rather than testing it only as true or false.  On
++	 * failure the consumer index stays where it is: no event is lost.
++	 */
++	error = uiomove(&u->ring[EVTCHN_RING_MASK(c)], bytes1, uio);
++	if (error == 0 && bytes2 != 0)
++		error = uiomove(&u->ring[0], bytes2, uio);
++	if (error != 0)
 +		goto unlock_sx;
  
--	u->ring_cons += (bytes1 + bytes2) / sizeof(evtchn_port_t);
- 	error = 0;
 +	mtx_lock(&u->ring_prod_mutex);
-+	u->ring_cons += (bytes1 + bytes2) / sizeof(evtchn_port_t);
+ 	u->ring_cons += (bytes1 + bytes2) / sizeof(evtchn_port_t);
+-	error = 0;
  
  unlock_out:
 +	mtx_unlock(&u->ring_prod_mutex);

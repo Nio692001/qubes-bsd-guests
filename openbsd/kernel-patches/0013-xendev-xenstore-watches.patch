@@ -7,25 +7,34 @@ Upstream-Status: Inappropriate [lab]
 
 xendev step 5: xenstore watches (2026-11-20).
 
+Review of 2026-12-23 (T-016, T-025): replies are queued in order, at most 16, instead of one buffer that the next
+request overwrote; a reply or event leaves its queue only once copied to the caller; UNWATCH keeps the watch
+record when xenstored answers with an error (other than ENOENT), so close still removes the watch; an open is
+referenced and close waits, as for the event channel device.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
- sys/dev/pv/xendev.c   | 301 +++++++++++++++++++++++++++++++++++++++---
- sys/dev/pv/xenstore.c |  25 +++-
+ sys/dev/pv/xendev.c   | 437 +++++++++++++++++++++++++++++++++++++++---
+ sys/dev/pv/xenstore.c |  25 ++-
  sys/dev/pv/xenvar.h   |   5 +
- 3 files changed, 314 insertions(+), 17 deletions(-)
+ 3 files changed, 435 insertions(+), 32 deletions(-)
 
 diff --git a/sys/dev/pv/xendev.c b/sys/dev/pv/xendev.c
 index d80a827..c5523de 100644
 --- a/sys/dev/pv/xendev.c
 +++ b/sys/dev/pv/xendev.c
-@@ -134,22 +134,58 @@ struct xenevt_user {
+@@ -145,22 +145,65 @@ struct xenevt_user {
  
  LIST_HEAD(, xenevt_user) xenevt_users = LIST_HEAD_INITIALIZER(xenevt_users);
  
 -/* xenstore: one request at a time; the reply is kept until read. */
 +/*
-+ * xenstore: one request at a time; the reply is kept until read.  Watch
++ * xenstore: one request at a time; its reply is queued until read, behind
++ * the replies of earlier requests (a program may send several requests
++ * before it reads; with one reply buffer the second request overwrote the
++ * first reply, or the part of it not yet read).  At most XENXS_MAXREP
++ * replies wait: past that the writer waits for the reader.  Watch
 + * events are queued per open and handed out between replies, the way
 + * libxenstore's reader thread expects them.  Each open's watch tokens are
 + * rewritten into its own namespace ("xendev/<id>/<token>"), so opens
@@ -35,6 +44,7 @@ index d80a827..c5523de 100644
  #define XENXS_MAXLEN		1024	/* xenstore.c's XS_MAX_PAYLOAD */
 +#define XENXS_MAXWATCH		128	/* per open */
 +#define XENXS_MAXEV		256	/* queued events per open */
++#define XENXS_MAXREP		16	/* queued replies per open */
 +
 +struct xenxs_watch {
 +	LIST_ENTRY(xenxs_watch)	 xw_entry;
@@ -57,14 +67,17 @@ index d80a827..c5523de 100644
 +	struct rwlock		 xx_rlock;	/* one reader at a time */
  	uint8_t			 xx_req[XENXS_HDRLEN + XENXS_MAXLEN];
  	u_int			 xx_reqlen;
+-	uint8_t			 xx_rep[XENXS_HDRLEN + XENXS_MAXLEN];
+-	u_int			 xx_replen;
+-	u_int			 xx_repoff;
 +	uint8_t			 xx_wreq[XENXS_MAXLEN];	/* rewritten */
 +	uint8_t			 xx_bounce[XENXS_HDRLEN + XENXS_MAXLEN];
 +	LIST_HEAD(, xenxs_watch) xx_watches;	/* [xx_lock] */
 +	u_int			 xx_nwatch;	/* [xx_lock] */
 +	/* [xenxs_mtx] */
- 	uint8_t			 xx_rep[XENXS_HDRLEN + XENXS_MAXLEN];
- 	u_int			 xx_replen;
- 	u_int			 xx_repoff;
++	SIMPLEQ_HEAD(, xenxs_ev) xx_repq;	/* replies, oldest first */
++	u_int			 xx_nrep;
++	u_int			 xx_repoff;	/* read so far of the first */
 +	SIMPLEQ_HEAD(, xenxs_ev) xx_evq;
 +	u_int			 xx_nev;
 +	u_int			 xx_evoff;
@@ -72,6 +85,8 @@ index d80a827..c5523de 100644
 +#define XENXS_CUR_NONE		0
 +#define XENXS_CUR_REP		1
 +#define XENXS_CUR_EV		2
++	int			 xx_dying;	/* closing, as xu_dying */
++	struct refcnt		 xx_refs;
  };
  
  LIST_HEAD(, xenxs_user) xenxs_users = LIST_HEAD_INITIALIZER(xenxs_users);
@@ -80,9 +95,13 @@ index d80a827..c5523de 100644
  struct rwlock xendev_lock = RWLOCK_INITIALIZER("xendev");
  
  cdev_decl(xendev);
-@@ -166,6 +202,11 @@ struct xenevt_user *xenevt_lookup(dev_t);
+@@ -178,7 +221,15 @@ struct xenevt_user *xenevt_get(dev_t);
+ void	xenevt_rele(struct xenevt_user *);
  int	xenevt_ioctl(struct xenevt_user *, u_long, caddr_t);
  struct xenxs_user *xenxs_lookup(dev_t);
++struct xenxs_user *xenxs_get(dev_t);
++void	xenxs_rele(struct xenxs_user *);
++int	xenxs_room(struct xenxs_user *, int);
  int	xenxs_request(struct xenxs_user *);
 +int	xenxs_rewrite(struct xenxs_user *, const uint8_t *, u_int, uint8_t *,
 +	    u_int *);
@@ -92,7 +111,7 @@ index d80a827..c5523de 100644
  
  void	filt_xenevtrdetach(struct knote *);
  int	filt_xenevtread(struct knote *, long);
-@@ -185,6 +226,7 @@ void
+@@ -198,6 +249,7 @@ void
  xendevattach(int n)
  {
  	xengnt_init();
@@ -100,13 +119,73 @@ index d80a827..c5523de 100644
  }
  
  struct xenevt_user *
-@@ -395,30 +437,242 @@ xenxs_request(struct xenxs_user *xx)
+@@ -421,9 +473,56 @@ xenxs_lookup(dev_t dev)
+ 	return (NULL);
+ }
+ 
++/* Look an open up and hold it until xenxs_rele(): close waits for that. */
++struct xenxs_user *
++xenxs_get(dev_t dev)
++{
++	struct xenxs_user *xx;
++
++	rw_enter_read(&xendev_lock);
++	if ((xx = xenxs_lookup(dev)) != NULL)
++		refcnt_take(&xx->xx_refs);
++	rw_exit_read(&xendev_lock);
++	return (xx);
++}
++
++void
++xenxs_rele(struct xenxs_user *xx)
++{
++	refcnt_rele_wake(&xx->xx_refs);
++}
++
++/*
++ * Before a new request is taken: wait until its reply will fit in the
++ * queue (EAGAIN instead for a non-blocking write).  Called with xx_lock
++ * held; the reader does not need that lock to make room.
++ */
++int
++xenxs_room(struct xenxs_user *xx, int flag)
++{
++	int error = 0;
++
++	mtx_enter(&xenxs_mtx);
++	while (xx->xx_nrep >= XENXS_MAXREP && !xx->xx_dying) {
++		if (flag & IO_NDELAY) {
++			error = EAGAIN;
++			break;
++		}
++		error = msleep_nsec(&xx->xx_nrep, &xenxs_mtx, PCATCH,
++		    "xenxswr", INFSLP);
++		if (error)
++			break;
++	}
++	if (error == 0 && xx->xx_dying)
++		error = ENXIO;
++	mtx_leave(&xenxs_mtx);
++	return (error);
++}
++
+ /*
+- * Send the complete request in xx_req, keep the reply in xx_rep with the
+- * caller's request and transaction ids.  Called with xx_lock held.
++ * Send the complete request in xx_req and queue the reply, with the
++ * caller's request and transaction ids, behind the replies not yet read.
++ * Called with xx_lock held.
+  */
+ int
+ xenxs_request(struct xenxs_user *xx)
+@@ -433,30 +532,277 @@ xenxs_request(struct xenxs_user *xx)
  	static const char einval[] = "EINVAL";
  	int error;
  
 +	uint8_t *req = xx->xx_req + XENXS_HDRLEN;
 +	uint8_t rep[XENXS_MAXLEN];
 +	struct xenxs_watch *xw = NULL;
++	struct xenxs_ev *xe;
 +	u_int reqlen;
 +
  	memcpy(hdr, xx->xx_req, sizeof(hdr));
@@ -146,7 +225,16 @@ index d80a827..c5523de 100644
 +		xw->xw_len = reqlen;
 +		LIST_INSERT_HEAD(&xx->xx_watches, xw, xw_entry);
 +		xx->xx_nwatch++;
-+	} else if (hdr[0] == XS_UNWATCH && req == xx->xx_wreq) {
++	} else if (hdr[0] == XS_UNWATCH && req == xx->xx_wreq &&
++	    (reptype != XS_ERROR || (replen == sizeof("ENOENT") &&
++	    memcmp(rep, "ENOENT", replen) == 0))) {
++		/*
++		 * Forget the watch only when xenstored removed it, or says it
++		 * has none such.  After any other error it may still be set
++		 * there: keep the record, so that close removes it
++		 * (xenxs_unwatch_all), instead of leaving a watch behind that
++		 * nothing knows about.
++		 */
 +		LIST_FOREACH(xw, &xx->xx_watches, xw_entry)
 +			if (xw->xw_len == reqlen &&
 +			    memcmp(xw->xw_req, req, reqlen) == 0)
@@ -162,11 +250,16 @@ index d80a827..c5523de 100644
  	rhdr[1] = hdr[1];
  	rhdr[2] = hdr[2];
  	rhdr[3] = replen;
+-	memcpy(xx->xx_rep, rhdr, sizeof(rhdr));
+-	xx->xx_replen = XENXS_HDRLEN + replen;
+-	xx->xx_repoff = 0;
++	xe = malloc(sizeof(*xe), M_DEVBUF, M_WAITOK);
++	memcpy(xe->xe_msg, rhdr, sizeof(rhdr));
++	memcpy(xe->xe_msg + XENXS_HDRLEN, rep, replen);
++	xe->xe_len = XENXS_HDRLEN + replen;
 +	mtx_enter(&xenxs_mtx);
- 	memcpy(xx->xx_rep, rhdr, sizeof(rhdr));
-+	memcpy(xx->xx_rep + XENXS_HDRLEN, rep, replen);
- 	xx->xx_replen = XENXS_HDRLEN + replen;
- 	xx->xx_repoff = 0;
++	SIMPLEQ_INSERT_TAIL(&xx->xx_repq, xe, xe_entry);
++	xx->xx_nrep++;
 +	wakeup(xx);
 +	mtx_leave(&xenxs_mtx);
  	return (0);
@@ -284,22 +377,31 @@ index d80a827..c5523de 100644
 +
 +/*
 + * Hand out whole messages: the rest of the one being read, else the
-+ * pending reply, else the oldest event.  Blocks unless non-blocking.
++ * oldest reply, else the oldest event.  Blocks unless non-blocking.
++ * A message is taken off its queue only when its last byte has been copied
++ * out: a copy that fails leaves the read position where it was.  Only this
++ * function, one caller at a time (xx_rlock), takes messages off the queues,
++ * so the first one is still the first after the copy.
 + */
 +int
 +xenxs_read(struct xenxs_user *xx, struct uio *uio, int flag)
 +{
 +	struct xenxs_ev *xe, *done = NULL;
-+	u_int n;
++	u_int n, off;
 +	int error = 0;
 +
 +	rw_enter_write(&xx->xx_rlock);
 +	mtx_enter(&xenxs_mtx);
 +	for (;;) {
++		if (xx->xx_dying) {
++			error = ENXIO;
++			goto out;
++		}
 +		if (xx->xx_cur == XENXS_CUR_NONE) {
-+			if (xx->xx_repoff < xx->xx_replen)
++			if (!SIMPLEQ_EMPTY(&xx->xx_repq)) {
 +				xx->xx_cur = XENXS_CUR_REP;
-+			else if (!SIMPLEQ_EMPTY(&xx->xx_evq)) {
++				xx->xx_repoff = 0;
++			} else if (!SIMPLEQ_EMPTY(&xx->xx_evq)) {
 +				xx->xx_cur = XENXS_CUR_EV;
 +				xx->xx_evoff = 0;
 +			}
@@ -316,28 +418,42 @@ index d80a827..c5523de 100644
 +			goto out;
 +	}
 +	if (xx->xx_cur == XENXS_CUR_REP) {
-+		n = MIN(xx->xx_replen - xx->xx_repoff, uio->uio_resid);
-+		memcpy(xx->xx_bounce, xx->xx_rep + xx->xx_repoff, n);
-+		xx->xx_repoff += n;
-+		if (xx->xx_repoff == xx->xx_replen)
-+			xx->xx_cur = XENXS_CUR_NONE;
++		xe = SIMPLEQ_FIRST(&xx->xx_repq);
++		off = xx->xx_repoff;
 +	} else {
 +		xe = SIMPLEQ_FIRST(&xx->xx_evq);
-+		n = MIN(xe->xe_len - xx->xx_evoff, uio->uio_resid);
-+		memcpy(xx->xx_bounce, xe->xe_msg + xx->xx_evoff, n);
-+		xx->xx_evoff += n;
-+		if (xx->xx_evoff == xe->xe_len) {
-+			SIMPLEQ_REMOVE_HEAD(&xx->xx_evq, xe_entry);
-+			xx->xx_nev--;
-+			xx->xx_cur = XENXS_CUR_NONE;
-+			done = xe;
-+		}
++		off = xx->xx_evoff;
 +	}
++	n = MIN(xe->xe_len - off, uio->uio_resid);
++	memcpy(xx->xx_bounce, xe->xe_msg + off, n);
 +	mtx_leave(&xenxs_mtx);
++
++	error = uiomove(xx->xx_bounce, n, uio);
++	if (error == 0) {
++		mtx_enter(&xenxs_mtx);
++		if (xx->xx_cur == XENXS_CUR_REP) {
++			xx->xx_repoff += n;
++			if (xx->xx_repoff == xe->xe_len) {
++				SIMPLEQ_REMOVE_HEAD(&xx->xx_repq, xe_entry);
++				xx->xx_nrep--;
++				xx->xx_cur = XENXS_CUR_NONE;
++				done = xe;
++				wakeup(&xx->xx_nrep);	/* room for a reply */
++			}
++		} else {
++			xx->xx_evoff += n;
++			if (xx->xx_evoff == xe->xe_len) {
++				SIMPLEQ_REMOVE_HEAD(&xx->xx_evq, xe_entry);
++				xx->xx_nev--;
++				xx->xx_cur = XENXS_CUR_NONE;
++				done = xe;
++			}
++		}
++		mtx_leave(&xenxs_mtx);
++	}
++	rw_exit_write(&xx->xx_rlock);
 +	if (done != NULL)
 +		free(done, M_DEVBUF, sizeof(*done));
-+	error = uiomove(xx->xx_bounce, n, uio);
-+	rw_exit_write(&xx->xx_rlock);
 +	return (error);
 + out:
 +	mtx_leave(&xenxs_mtx);
@@ -348,13 +464,15 @@ index d80a827..c5523de 100644
  int
  xendevopen(dev_t dev, int flag, int mode, struct proc *p)
  {
-@@ -437,13 +691,19 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
+@@ -475,13 +821,21 @@ xendevopen(dev_t dev, int flag, int mode, struct proc *p)
  		xx = malloc(sizeof(*xx), M_DEVBUF, M_WAITOK | M_ZERO);
  		xx->xx_dev = dev;
  		rw_init(&xx->xx_lock, "xenxs");
 +		rw_init(&xx->xx_rlock, "xenxsr");
 +		LIST_INIT(&xx->xx_watches);
++		SIMPLEQ_INIT(&xx->xx_repq);
 +		SIMPLEQ_INIT(&xx->xx_evq);
++		refcnt_init(&xx->xx_refs);
  		rw_enter_write(&xendev_lock);
  		if (xenxs_lookup(dev) != NULL) {
  			rw_exit_write(&xendev_lock);
@@ -368,7 +486,7 @@ index d80a827..c5523de 100644
  		rw_exit_write(&xendev_lock);
  		return (0);
  	}
-@@ -479,11 +739,28 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
+@@ -518,11 +872,39 @@ xendevclose(dev_t dev, int flag, int mode, struct proc *p)
  	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
  		struct xenxs_user *xx;
  
@@ -378,15 +496,26 @@ index d80a827..c5523de 100644
 +			mtx_enter(&xenxs_mtx);
  			LIST_REMOVE(xx, xx_entry);
 -			free(xx, M_DEVBUF, sizeof(*xx));
++			xx->xx_dying = 1;
++			wakeup(xx);		/* readers */
++			wakeup(&xx->xx_nrep);	/* a writer waiting for room */
 +			mtx_leave(&xenxs_mtx);
  		}
  		rw_exit_write(&xendev_lock);
 +		if (xx == NULL)
 +			return (0);
++		/* Nobody finds it any more; wait for whoever is still inside. */
++		refcnt_finalize(&xx->xx_refs, "xenxscl");
 +		rw_enter_write(&xx->xx_lock);
 +		xenxs_unwatch_all(xx);
 +		rw_exit_write(&xx->xx_lock);
 +		mtx_enter(&xenxs_mtx);
++		while ((xe = SIMPLEQ_FIRST(&xx->xx_repq)) != NULL) {
++			SIMPLEQ_REMOVE_HEAD(&xx->xx_repq, xe_entry);
++			mtx_leave(&xenxs_mtx);
++			free(xe, M_DEVBUF, sizeof(*xe));
++			mtx_enter(&xenxs_mtx);
++		}
 +		while ((xe = SIMPLEQ_FIRST(&xx->xx_evq)) != NULL) {
 +			SIMPLEQ_REMOVE_HEAD(&xx->xx_evq, xe_entry);
 +			mtx_leave(&xenxs_mtx);
@@ -398,9 +527,15 @@ index d80a827..c5523de 100644
  		return (0);
  	}
  	if ((xu = xenevt_lookup(dev)) == NULL) {
-@@ -517,13 +794,7 @@ xendevread(dev_t dev, struct uio *uio, int flag)
- 		rw_exit_read(&xendev_lock);
- 		if (xx == NULL)
+@@ -558,17 +940,10 @@ xendevread(dev_t dev, struct uio *uio, int flag)
+ 	if (XENDEV_TYPE(dev) == XENDEV_XENSTORE) {
+ 		struct xenxs_user *xx;
+ 
+-		rw_enter_read(&xendev_lock);
+-		xx = xenxs_lookup(dev);
+-		rw_exit_read(&xendev_lock);
+-		if (xx == NULL)
++		if ((xx = xenxs_get(dev)) == NULL)
  			return (ENXIO);
 -		rw_enter_write(&xx->xx_lock);
 -		n = MIN(xx->xx_replen - xx->xx_repoff, uio->uio_resid);
@@ -408,11 +543,39 @@ index d80a827..c5523de 100644
 -		if (error == 0)
 -			xx->xx_repoff += n;
 -		rw_exit_write(&xx->xx_lock);
--		return (error);
-+		return (xenxs_read(xx, uio, flag));
++		error = xenxs_read(xx, uio, flag);
++		xenxs_rele(xx);
+ 		return (error);
  	}
  
- 	rw_enter_read(&xendev_lock);
+@@ -647,14 +1022,15 @@ xendevwrite(dev_t dev, struct uio *uio, int flag)
+ 		uint32_t hdr[4];
+ 		u_int n;
+ 
+-		rw_enter_read(&xendev_lock);
+-		xx = xenxs_lookup(dev);
+-		rw_exit_read(&xendev_lock);
+-		if (xx == NULL)
++		if ((xx = xenxs_get(dev)) == NULL)
+ 			return (ENXIO);
+ 		rw_enter_write(&xx->xx_lock);
+ 		error = 0;
+ 		while (uio->uio_resid > 0 && error == 0) {
++			/* A new request: is there room for its reply? */
++			if (xx->xx_reqlen == 0 &&
++			    (error = xenxs_room(xx, flag)) != 0)
++				break;
+ 			if (xx->xx_reqlen < XENXS_HDRLEN)
+ 				n = XENXS_HDRLEN - xx->xx_reqlen;
+ 			else {
+@@ -685,6 +1061,7 @@ xendevwrite(dev_t dev, struct uio *uio, int flag)
+ 			}
+ 		}
+ 		rw_exit_write(&xx->xx_lock);
++		xenxs_rele(xx);
+ 		return (error);
+ 	}
+ 
 diff --git a/sys/dev/pv/xenstore.c b/sys/dev/pv/xenstore.c
 index 0bebb1f..4eb61c3 100644
 --- a/sys/dev/pv/xenstore.c

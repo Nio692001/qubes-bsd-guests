@@ -9,14 +9,18 @@ The xendev pseudo-device, step 1: event channels for userland (vchan, qubesdb, q
 
 xendev step 1 (2026-11-20).
 
+Review of 2026-12-23 (T-016, T-038): an open is referenced while a thread is inside the driver for it, and close
+marks it dying, wakes its sleepers and waits for them before it is freed; a read with room for less than one port
+is EINVAL, not end of file; ports leave the ring only once they were copied to the caller.
+
 Written with an AI assistant (Claude); not reviewed by an OpenBSD developer. OpenBSD does not take
 AI-written code, so the upstream route is bug reports to bugs@openbsd.org.
 ---
  sys/arch/amd64/amd64/conf.c |   3 +
  sys/arch/amd64/conf/GENERIC |   1 +
  sys/dev/pv/files.pv         |   4 +
- sys/dev/pv/xendev.c         | 528 ++++++++++++++++++++++++++++++++++++
- 4 files changed, 536 insertions(+)
+ sys/dev/pv/xendev.c         | 598 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 606 insertions(+)
  create mode 100644 sys/dev/pv/xendev.c
 
 diff --git a/sys/arch/amd64/amd64/conf.c b/sys/arch/amd64/amd64/conf.c
@@ -69,7 +73,7 @@ new file mode 100644
 index 0000000..cf95f70
 --- /dev/null
 +++ b/sys/dev/pv/xendev.c
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,598 @@
 +/*	$OpenBSD$	*/
 +
 +/*
@@ -113,6 +117,7 @@ index 0000000..cf95f70
 +#include <sys/mutex.h>
 +#include <sys/proc.h>
 +#include <sys/queue.h>
++#include <sys/refcnt.h>
 +#include <sys/rwlock.h>
 +#include <sys/specdev.h>
 +#include <sys/task.h>
@@ -187,7 +192,17 @@ index 0000000..cf95f70
 +	evtchn_port_t		 xu_ring[XENEVT_RING];
 +	u_int			 xu_cons;
 +	u_int			 xu_prod;
++	u_int			 xu_gen;	/* ring resets */
 +	int			 xu_overflow;
++	/*
++	 * An open can be closed under a thread that is inside the driver for
++	 * it (revoke(2), a forced unmount): the lookup takes a reference,
++	 * close marks the open dying, wakes its sleepers and frees it only
++	 * when the last of them has left.  xu_dying is written under both
++	 * xendev_lock and xu_mtx.
++	 */
++	int			 xu_dying;
++	struct refcnt		 xu_refs;
 +	struct klist		 xu_klist;
 +	LIST_HEAD(, xenevt_port) xu_ports;	/* [xendev_lock] */
 +	int			 xu_nports;	/* [xendev_lock] */
@@ -204,6 +219,8 @@ index 0000000..cf95f70
 +void	xenevt_unbind(struct xenevt_port *);
 +struct xenevt_port *xenevt_lookup_port(struct xenevt_user *, evtchn_port_t);
 +struct xenevt_user *xenevt_lookup(dev_t);
++struct xenevt_user *xenevt_get(dev_t);
++void	xenevt_rele(struct xenevt_user *);
 +int	xenevt_ioctl(struct xenevt_user *, u_long, caddr_t);
 +
 +void	filt_xenevtrdetach(struct knote *);
@@ -234,6 +251,25 @@ index 0000000..cf95f70
 +		if (xu->xu_dev == dev)
 +			return (xu);
 +	return (NULL);
++}
++
++/* Look an open up and hold it until xenevt_rele(): close waits for that. */
++struct xenevt_user *
++xenevt_get(dev_t dev)
++{
++	struct xenevt_user *xu;
++
++	rw_enter_read(&xendev_lock);
++	if ((xu = xenevt_lookup(dev)) != NULL)
++		refcnt_take(&xu->xu_refs);
++	rw_exit_read(&xendev_lock);
++	return (xu);
++}
++
++void
++xenevt_rele(struct xenevt_user *xu)
++{
++	refcnt_rele_wake(&xu->xu_refs);
 +}
 +
 +struct xenevt_port *
@@ -317,6 +353,11 @@ index 0000000..cf95f70
 +	int error = 0;
 +
 +	rw_enter_write(&xendev_lock);
++	if (xu->xu_dying) {
++		/* Being closed: its ports are gone, none may be added. */
++		rw_exit_write(&xendev_lock);
++		return (ENXIO);
++	}
 +	switch (cmd) {
 +	case IOCTL_EVTCHN_BIND_UNBOUND_PORT:
 +		bu = (struct ioctl_evtchn_bind_unbound_port *)data;
@@ -387,6 +428,7 @@ index 0000000..cf95f70
 +	case IOCTL_EVTCHN_RESET:
 +		mtx_enter(&xu->xu_mtx);
 +		xu->xu_cons = xu->xu_prod = 0;
++		xu->xu_gen++;
 +		xu->xu_overflow = 0;
 +		mtx_leave(&xu->xu_mtx);
 +		break;
@@ -415,6 +457,7 @@ index 0000000..cf95f70
 +	xu = malloc(sizeof(*xu), M_DEVBUF, M_WAITOK | M_ZERO);
 +	xu->xu_dev = dev;
 +	mtx_init(&xu->xu_mtx, IPL_NET);
++	refcnt_init(&xu->xu_refs);
 +	klist_init_mutex(&xu->xu_klist, &xu->xu_mtx);
 +	LIST_INIT(&xu->xu_ports);
 +
@@ -443,7 +486,14 @@ index 0000000..cf95f70
 +	while ((xp = LIST_FIRST(&xu->xu_ports)) != NULL)
 +		xenevt_unbind(xp);
 +	LIST_REMOVE(xu, xu_entry);
++	mtx_enter(&xu->xu_mtx);
++	xu->xu_dying = 1;
++	wakeup(xu);
++	mtx_leave(&xu->xu_mtx);
 +	rw_exit_write(&xendev_lock);
++
++	/* Nobody finds it any more; wait for whoever is still inside. */
++	refcnt_finalize(&xu->xu_refs, "xenevtcl");
 +
 +	klist_invalidate(&xu->xu_klist);
 +	klist_free(&xu->xu_klist);
@@ -456,31 +506,36 @@ index 0000000..cf95f70
 +{
 +	struct xenevt_user *xu;
 +	evtchn_port_t buf[64];
-+	u_int n, i;
++	u_int n, i, cons, gen;
 +	int error;
 +
-+	rw_enter_read(&xendev_lock);
-+	xu = xenevt_lookup(dev);
-+	rw_exit_read(&xendev_lock);
-+	if (xu == NULL)
++	if ((xu = xenevt_get(dev)) == NULL)
 +		return (ENXIO);
++	/* Ports come whole: no room for one is an error, not end of file. */
++	if (uio->uio_resid < sizeof(evtchn_port_t)) {
++		xenevt_rele(xu);
++		return (EINVAL);
++	}
 +
 +	mtx_enter(&xu->xu_mtx);
-+	while (xu->xu_cons == xu->xu_prod && !xu->xu_overflow) {
++	while (xu->xu_cons == xu->xu_prod && !xu->xu_overflow &&
++	    !xu->xu_dying) {
 +		if (flag & IO_NDELAY) {
-+			mtx_leave(&xu->xu_mtx);
-+			return (EAGAIN);
++			error = EAGAIN;
++			goto unlock;
 +		}
 +		error = msleep_nsec(xu, &xu->xu_mtx, PCATCH, "xenevt",
 +		    INFSLP);
-+		if (error) {
-+			mtx_leave(&xu->xu_mtx);
-+			return (error);
-+		}
++		if (error)
++			goto unlock;
++	}
++	if (xu->xu_dying) {
++		error = ENXIO;
++		goto unlock;
 +	}
 +	if (xu->xu_overflow) {
-+		mtx_leave(&xu->xu_mtx);
-+		return (EFBIG);
++		error = EFBIG;
++		goto unlock;
 +	}
 +	n = xu->xu_prod - xu->xu_cons;
 +	if (n > nitems(buf))
@@ -489,10 +544,30 @@ index 0000000..cf95f70
 +		n = uio->uio_resid / sizeof(evtchn_port_t);
 +	for (i = 0; i < n; i++)
 +		buf[i] = xu->xu_ring[(xu->xu_cons + i) % XENEVT_RING];
-+	xu->xu_cons += n;
++	cons = xu->xu_cons;
++	gen = xu->xu_gen;
 +	mtx_leave(&xu->xu_mtx);
 +
-+	return (uiomove(buf, n * sizeof(evtchn_port_t), uio));
++	/*
++	 * The ports leave the ring only once the caller has them: a copy that
++	 * fails (EFAULT) loses no event, the next read gets them again.  If
++	 * the ring was reset or another reader took them meanwhile, leave it
++	 * as it is: an event seen twice is harmless, a lost one is not.
++	 */
++	error = uiomove(buf, n * sizeof(evtchn_port_t), uio);
++	if (error == 0) {
++		mtx_enter(&xu->xu_mtx);
++		if (xu->xu_gen == gen && xu->xu_cons == cons)
++			xu->xu_cons += n;
++		mtx_leave(&xu->xu_mtx);
++	}
++	xenevt_rele(xu);
++	return (error);
++
++ unlock:
++	mtx_leave(&xu->xu_mtx);
++	xenevt_rele(xu);
++	return (error);
 +}
 +
 +/* Writing ports unmasks them; xen(4) already unmasks after each event. */
@@ -504,34 +579,33 @@ index 0000000..cf95f70
 +	evtchn_port_t port;
 +	int error;
 +
-+	rw_enter_read(&xendev_lock);
-+	xu = xenevt_lookup(dev);
-+	rw_exit_read(&xendev_lock);
-+	if (xu == NULL)
++	if ((xu = xenevt_get(dev)) == NULL)
 +		return (ENXIO);
 +
++	error = 0;
 +	while (uio->uio_resid >= sizeof(port)) {
 +		if ((error = uiomove(&port, sizeof(port), uio)) != 0)
-+			return (error);
++			break;
 +		rw_enter_read(&xendev_lock);
 +		if ((xp = xenevt_lookup_port(xu, port)) != NULL)
 +			xen_intr_unmask(xp->xp_xih);
 +		rw_exit_read(&xendev_lock);
 +	}
-+	return (0);
++	xenevt_rele(xu);
++	return (error);
 +}
 +
 +int
 +xendevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
 +{
 +	struct xenevt_user *xu;
++	int error;
 +
-+	rw_enter_read(&xendev_lock);
-+	xu = xenevt_lookup(dev);
-+	rw_exit_read(&xendev_lock);
-+	if (xu == NULL)
++	if ((xu = xenevt_get(dev)) == NULL)
 +		return (ENXIO);
-+	return (xenevt_ioctl(xu, cmd, data));
++	error = xenevt_ioctl(xu, cmd, data);
++	xenevt_rele(xu);
++	return (error);
 +}
 +
 +int
@@ -539,10 +613,7 @@ index 0000000..cf95f70
 +{
 +	struct xenevt_user *xu;
 +
-+	rw_enter_read(&xendev_lock);
-+	xu = xenevt_lookup(dev);
-+	rw_exit_read(&xendev_lock);
-+	if (xu == NULL)
++	if ((xu = xenevt_get(dev)) == NULL)
 +		return (ENXIO);
 +
 +	switch (kn->kn_filter) {
@@ -550,10 +621,13 @@ index 0000000..cf95f70
 +		kn->kn_fop = &xenevtread_filtops;
 +		break;
 +	default:
++		xenevt_rele(xu);
 +		return (EINVAL);
 +	}
 +	kn->kn_hook = xu;
++	/* Close invalidates the list after its wait for this reference. */
 +	klist_insert(&xu->xu_klist, kn);
++	xenevt_rele(xu);
 +	return (0);
 +}
 +

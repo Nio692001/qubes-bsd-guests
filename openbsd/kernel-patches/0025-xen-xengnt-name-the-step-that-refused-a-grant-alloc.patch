@@ -44,7 +44,7 @@ index 695226f..f29ba32 100644
  
  #include <uvm/uvm.h>
  
-@@ -631,6 +632,28 @@ xengnt_map(struct xengnt_map *gm, struct proc *p)
+@@ -675,6 +676,28 @@ xengnt_map(struct xengnt_map *gm, struct proc *p)
  	return (xengnt_install(go, p, &gm->gm_addr));
  }
  
@@ -73,19 +73,19 @@ index 695226f..f29ba32 100644
  int
  xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
  {
-@@ -641,8 +664,10 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
+@@ -685,8 +708,10 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
  	if (n == 0 || n > XENGNT_MAXPAGES ||
  	    (ga->ga_flags & ~XENGNT_F_RO) != 0 || ga->ga_domid >= DOMID_SELF)
  		return (EINVAL);
--	if ((error = xengnt_reserve(&xengnt_nalloc, n)) != 0)
-+	if ((error = xengnt_reserve(&xengnt_nalloc, n)) != 0) {
+-	if ((error = xengnt_reserve(&xengnt_nalloc, n, ga->ga_domid)) != 0)
++	if ((error = xengnt_reserve(&xengnt_nalloc, n, ga->ga_domid)) != 0) {
 +		xengnt_diag("pool", n);
  		return (error);
 +	}
  	go = xengnt_obj_alloc(XENGNT_KIND_ALLOC, n, ga->ga_domid,
  	    ga->ga_flags, ga->ga_notify_off, ga->ga_notify_port);
  	if ((error = xengnt_check_notify(go)) != 0) {
-@@ -651,6 +676,7 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
+@@ -695,6 +720,7 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
  		return (error);
  	}
  	if ((error = xengnt_pages_alloc(go, 1)) != 0) {
@@ -93,7 +93,7 @@ index 695226f..f29ba32 100644
  		xengnt_unreserve(&xengnt_nalloc, n);
  		xengnt_obj_free(go);
  		return (error);
-@@ -658,6 +684,7 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
+@@ -702,6 +728,7 @@ xengnt_alloc(struct xengnt_alloc *ga, struct proc *p)
  	if ((error = xengnt_do_grant(go)) != 0 ||
  	    (error = copyout(go->go_refs, ga->ga_refs,
  	    n * sizeof(*go->go_refs))) != 0) {
