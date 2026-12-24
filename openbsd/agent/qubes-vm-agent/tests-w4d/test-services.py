@@ -675,9 +675,10 @@ esac
         finally:
             cleanup_launches()
 
-        # 1i. Child wait() reaps an exited master rather than leaving a zombie.
+        # 1i. Child wait() is invoked for both zombie and missing-from-pgrep exited masters.
         reset_state()
         (self.t / "qa-exit").touch()
+        (self.t / "waited").unlink(missing_ok=True)
         self.env["MAX_TICKS"] = "2"
         self.env["ZOMBIE_CHECK_TICK"] = "2"
         self.stub("pgrep", r'''
@@ -703,17 +704,38 @@ ppid=*) echo 1 ;;
 pgid=*) echo "$p" ;;
 esac
 ''')
+        wait_wrap = ('child= dbchild=',
+                     'wait() { printf "%s\\n" "$*" >> "$T/waited"; builtin wait "$@"; }\n\tchild= dbchild=')
         try:
             rc = self.invoke(sup, shell=shell,
-                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent")])
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent"), wait_wrap])
             self.assertEqual(rc, 0)
+            m1 = (self.t / "launches").read_text().splitlines()[0]
+            waited = (self.t / "waited").read_text().splitlines() if (self.t / "waited").exists() else []
+            self.assertIn(m1, waited, f"zombie wait() not called for {m1}: {waited}")
             zstate = (self.t / "zcheck").read_text().strip()
             self.assertNotEqual(zstate, "Z", f"exited master remained zombie: {zstate}")
         finally:
             cleanup_launches()
             self.env.pop("ZOMBIE_CHECK_TICK", None)
 
-        # 1j. Restart backoff waits 60s after 3 quick exits in a row.
+        # 1i-ii. Also verify wait() on the non-Z missing-from-pgrep branch.
+        reset_state()
+        (self.t / "qa-exit").touch()
+        (self.t / "waited").unlink(missing_ok=True)
+        self.env["MAX_TICKS"] = "2"
+        self.stub("ps", 'case "$2:$4" in state=*) echo S ;; ppid=*) echo 1 ;; pgid=*) echo "$4" ;; esac')
+        try:
+            rc = self.invoke(sup, shell=shell,
+                             changes=[("$X/qrexec-agent", f"{self.t}/qrexec-agent"), wait_wrap])
+            self.assertEqual(rc, 0)
+            m1 = (self.t / "launches").read_text().splitlines()[0]
+            waited = (self.t / "waited").read_text().splitlines() if (self.t / "waited").exists() else []
+            self.assertIn(m1, waited, f"missing-from-pgrep wait() not called for {m1}: {waited}")
+        finally:
+            cleanup_launches()
+
+        # 1j. Restart backoff waits the full 60s after 3 quick exits in a row.
         reset_state()
         (self.t / "qa-exit-all").touch()
         self.env["MAX_TICKS"] = "7"
@@ -722,6 +744,8 @@ if [ "${1:-}" = "+%s" ]; then
     t=$(cat "$T/tick" 2>/dev/null || echo 0)
     if [ "$t" -ge 7 ]; then
         echo 1700000060
+    elif [ "$t" -eq 6 ]; then
+        echo 1700000059
     else
         echo 1700000000
     fi
