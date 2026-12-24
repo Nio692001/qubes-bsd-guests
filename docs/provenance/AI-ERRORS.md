@@ -340,3 +340,10 @@ were read directly on 20 December to check them.
 2. **What was wrong:** `freebsd-src-snapshot/build/image/mkimg-tmplx-freebsd-rel.sh` (lines 36 and 98) invoked `sha256 -C SHA256`, an OpenBSD-only flag; FreeBSD's `sha256(1)` fails with `sha256: invalid option -- C`.
 3. **How it was caught:** Phase 5A-2 native FreeBSD dual-boot template image build on FreeBSD 15.1 (`MKIMG-FBSD-REL FAIL: unverified package`).
 4. **Fix:** added strict `verify_sha256_entry()` using literal `LC_ALL=C awk` matching (requiring exactly one 64-hex entry, rejecting symlinked catalogues/targets, supporting BSD-tag, `sha256 -r`, and two-space formats) plus `test-mkimg-fbsd-sha256.sh`.
+
+### 24 December: Phase 5A-1 FreeBSD `sndio` build omitted `--enable-static`
+
+1. **Model:** Gemini (`gemini-flash-worker-agy`, Phase 5A-1 native FreeBSD audio build).
+2. **What was wrong:** FreeBSD `sndio` was configured without `--enable-static`, linking `fbsd-qubes-audio-agent-v34` and `aucat` dynamically against `libsndio.so.9.0`, which is absent in FreeBSD guest images.
+3. **How it was caught:** Phase 5A-2 `mkimg-tmplx-freebsd-rel.sh` (`pkg -r "$M" add -f qubes-vm-agent-0.1.4.19.pkg` failed with `Missing shlib libsndio.so.9.0`).
+4. **Fix:** rebuilt FreeBSD `sndiod` and `aucat` with `./configure --enable-static --enable-qubes --prefix=/usr/local` (`_sndio` privsep user kept), verified zero `libsndio`/missing entries in `ldd` and clean `bl_release_guard`, and updated the two audio SHA-256 pins in `freebsd-src-snapshot/pkg/qubes-vm-agent/build-pkg.sh`.

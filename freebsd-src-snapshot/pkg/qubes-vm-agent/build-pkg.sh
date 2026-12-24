@@ -146,9 +146,9 @@ fi
 # 2d. Optional audio binaries when AUDIO dir is supplied
 audiopost=
 if [ -n "${AUDIO:-}" ]; then
-	for x in c63d4b22f89b9bb8ad80aee278e4bbded31df4dbaa8d68619e3da90627a1d58a:v34/out/fbsd-qubes-audio-agent-v34:opt-x:usr/local/libexec/qubes/qubes-audio-agent:755 \
+	for x in 70bfe0c400dd971a4aa1197622f67109daea3544bf7725ff82254c9ed7466db2:v34/out/fbsd-qubes-audio-agent-v34:opt-x:usr/local/libexec/qubes/qubes-audio-agent:755 \
 	         cffb33344ea908de44f8d1533bccf5629040018637df909d1241dd299a6b3ce4:virtual_oss/virtual_oss:opt-x:usr/local/libexec/qubes/virtual_oss:755 \
-	         26e7fae4d278789d4ecdfa2dc3a2c833292fbccc04bdf34257aed59afc6d71aa:v31/out/aucat:opt-x:usr/local/bin/aucat:755 \
+	         cf1ec6046a290c4c2f17cbc616d97add5de667a42d27e7526e13d750e2bcb4c1:v31/out/aucat:opt-x:usr/local/bin/aucat:755 \
 	         4dd53cfc36610820b01bdb15e038a72ba64954c3ba980cdf651979948af52917:v3/rc/freebsd/qubes_audio:opt-x:usr/local/etc/rc.d/qubes_audio:555; do
 		h=${x%%:*}; r=${x#*:}; src=${r%%:opt-x:*}; r=${r#*:opt-x:}; dst=${r%:*}; m=${r##*:}
 		[ "$(sha256 -q "$AUDIO/$src")" = "$h" ] || die "audio hash $src"
