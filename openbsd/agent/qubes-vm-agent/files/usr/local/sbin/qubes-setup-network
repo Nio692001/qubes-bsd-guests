@@ -9,6 +9,34 @@ PATH=/sbin:/usr/sbin:/bin:/usr/bin
 QDB=${QDB:-/usr/local/bin/qubesdb-read}
 [ -x "$QDB" ] || QDB=/usr/local/bin/qubesdb-read
 q() { $QDB "$1" 2>/dev/null; }
+valid_ip6() {
+	awk -v a="$1" 'BEGIN {
+		if (length(a) < 2 || length(a) > 39) exit 1
+		if (a !~ /^[0-9a-fA-F:]+$/) exit 1
+		if (index(a, ":::") > 0) exit 1
+		pos = index(a, "::")
+		if (pos > 0) {
+			left = substr(a, 1, pos - 1)
+			right = substr(a, pos + 2)
+			if (index(right, "::") > 0) exit 1
+			if (left ~ /^:/ || left ~ /:$/) exit 1
+			if (right ~ /^:/ || right ~ /:$/) exit 1
+			nl = (left == "") ? 0 : split(left, L, ":")
+			nr = (right == "") ? 0 : split(right, R, ":")
+			if (nl + nr >= 8) exit 1
+			for (i = 1; i <= nl; i++)
+				if (length(L[i]) < 1 || length(L[i]) > 4) exit 1
+			for (i = 1; i <= nr; i++)
+				if (length(R[i]) < 1 || length(R[i]) > 4) exit 1
+			exit 0
+		}
+		if (a ~ /^:/ || a ~ /:$/) exit 1
+		if (split(a, H, ":") != 8) exit 1
+		for (i = 1; i <= 8; i++)
+			if (length(H[i]) < 1 || length(H[i]) > 4) exit 1
+		exit 0
+	}'
+}
 IF=${QUBES_IF:-xnf0}
 case "$IF" in ''|[!a-zA-Z]*|*[!a-zA-Z0-9]*) logger -t qubes-setup-network "invalid interface name: $IF"; exit 2 ;; esac
 GWLL=fe80::fcff:ffff:feff:ffff
@@ -37,7 +65,10 @@ cleanup() {
 	[ "$(cat "$MK" 2>/dev/null)" = "$$" ] && rm -f "$MK"
 	[ "$(cat "$LOCKDIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCKDIR"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 printf '%s\n' "$$" > "$MK" 2>/dev/null
 
 stop_ra6_routes() {
@@ -119,8 +150,8 @@ fi
 # IPv6
 stop_ra6_routes
 ip6=$(q /qubes-ip6); gw6=$(q /qubes-gateway6)
-printf '%s\n' "$ip6" | grep -Eqx '[0-9a-fA-F:]{2,39}' || ip6=""
-printf '%s\n' "$gw6" | grep -Eqx '[0-9a-fA-F:]{2,39}' || gw6=""
+[ -z "$ip6" ] || valid_ip6 "$ip6" || ip6=""
+[ -z "$gw6" ] || valid_ip6 "$gw6" || gw6=""
 if [ -z "$ip6" ]; then
 	if ra6_pf; then
 		ifconfig "$IF" inet6 autoconf > /dev/null 2>&1
@@ -151,7 +182,9 @@ fi
 d1=$(q /qubes-primary-dns); d2=$(q /qubes-secondary-dns)
 if [ "$(q /qubes-service/disable-dns-server)" != 1 ] && [ -n "$d1$d2" ]; then
 	_rtmp="${RESOLV}.tmp.$$"
-	{ [ -n "$d1" ] && printf 'nameserver %s\n' "$d1"; [ -n "$d2" ] && printf 'nameserver %s\n' "$d2"; } > "$_rtmp" &&
-		chmod 644 "$_rtmp" && mv -f "$_rtmp" "$RESOLV" || rm -f "$_rtmp"
+	{
+		{ [ -z "$d1" ] || printf 'nameserver %s\n' "$d1"; } &&
+		{ [ -z "$d2" ] || printf 'nameserver %s\n' "$d2"; }
+	} > "$_rtmp" && chmod 644 "$_rtmp" && mv -f "$_rtmp" "$RESOLV" || rm -f "$_rtmp"
 fi
 logger -t qubes-setup-network "$IF $ip/$mask gateway ${gw:-none} ipv6 ${ip6:-autoconf (v10)} gateway6 ${gw6:-none} dns ${d1:-none} ${d2}"

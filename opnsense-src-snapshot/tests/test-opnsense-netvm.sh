@@ -490,5 +490,19 @@ brc=0
 QUBES_ROOT="$NROOT" QUBES_TEST_ROOT="$NROOT" sh "$OPN_NETVM" boot >/dev/null 2>&1 || brc=$?
 check 'T-097 qubes-opn-netvm boot returns nonzero on checksum mismatch' test "$brc" != 0
 
+for scr in guest/qubes-netvm-setup-opnsense guest/50-qubes pkg/qubes-vm-agent/opn-guest/50-qubes; do
+    vfn=$(sed -n '/^valid_ip6() {/,/^}/p' "$scr")
+    bad_ok=1
+    for bad in ':::' '1:2' '1::2::3' '12345::1'; do
+        if sh -c "$vfn; valid_ip6 \"\$1\"" _ "$bad"; then bad_ok=0; fi
+    done
+    good_ok=1
+    for good in 'fd09::1' '2001:db8:0:0:0:0:0:1'; do
+        if ! sh -c "$vfn; valid_ip6 \"\$1\"" _ "$good"; then good_ok=0; fi
+    done
+    check "N2/T-088 $scr valid_ip6 rejects malformed and accepts valid IPv6" \
+        sh -c 'test "$1" = 1 && test "$2" = 1' _ "$bad_ok" "$good_ok"
+done
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

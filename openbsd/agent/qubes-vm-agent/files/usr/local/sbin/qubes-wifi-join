@@ -120,6 +120,9 @@ OpenBSD)
 	ifconfig "$WIF" >/dev/null 2>&1 || { S=""; P=""; echo "JOIN-FAILED $H no-$WIF"; exit 3; }
 	# Clear any stale IPv4 lease before joining so an old address cannot produce false success.
 	ifconfig "$WIF" -inet >/dev/null 2>&1
+	for _old in $(ifconfig "$WIF" 2>/dev/null | awk '$1 == "inet" {print $2}'); do
+		ifconfig "$WIF" inet "$_old" delete >/dev/null 2>&1
+	done
 	# Apply and verify private MAC before joining.
 	if [ ! -x "$QWM" ] || ! { print -r -- "$S" | "$QWM" join "$WIF" >/dev/null 2>&1; }; then
 		S=""; P=""
@@ -138,16 +141,15 @@ OpenBSD)
 	ifconfig "$WIF" inet autoconf >/dev/null 2>&1
 	_shex=$(hex_encode "$S")
 	for i in $(jot 45); do
+		assoc=0
 		_out=$(ifconfig "$WIF" 2>/dev/null)
 		st=$(printf '%s\n' "$_out" | awk '/status:/ {print $2, $3}' | tr ' ' _)
 		a=$(printf '%s\n' "$_out" | awk '$1 == "inet" {print $2; exit}')
-		_nwid=$(printf '%s\n' "$_out" | sed -n 's/^[[:space:]]*ieee80211:.*nwid "\([^"]*\)".*/\1/p; s/^[[:space:]]*ieee80211:.*nwid \([^[:space:]"]*\).*/\1/p' | head -1)
+		_nwid=$(printf '%s\n' "$_out" | sed -n 's/^[[:space:]]*ieee80211:.*nwid "\([^"]*\)".*/\1/p; s/^[[:space:]]*ieee80211:.*nwid \([^[:space:]"][^[:space:]"]*\).*/\1/p' | head -1)
 		if [ "$st" = active_ ] || [ "$st" = active ]; then
-			if [ -z "$_nwid" ] || [ "$_nwid" = "$S" ] || [ "$_nwid" = "0x$_shex" ]; then
+			if [ -n "$_nwid" ] && { [ "$_nwid" = "$S" ] || [ "$_nwid" = "0x$_shex" ]; }; then
 				assoc=1
 			fi
-		else
-			assoc=0
 		fi
 		[ "$assoc" = 1 ] && [ -n "$a" ] && break
 		sleep 2
@@ -164,7 +166,10 @@ FreeBSD)
 		exit 4
 	fi
 	mkdir -p "$D" && { mount | grep -q " $D " || mount -t tmpfs -o size=1m,mode=700 tmpfs "$D"; } || { S=""; P=""; echo "JOIN-FAILED $H no-tmpfs"; exit 3; }
-	trap 'rm -P -f "$D/wpa.conf" 2>/dev/null || rm -f "$D/wpa.conf"' EXIT HUP INT TERM
+	trap 'rm -P -f "$D/wpa.conf" 2>/dev/null || rm -f "$D/wpa.conf"' EXIT
+	trap 'rm -P -f "$D/wpa.conf" 2>/dev/null || rm -f "$D/wpa.conf"; exit 129' HUP
+	trap 'rm -P -f "$D/wpa.conf" 2>/dev/null || rm -f "$D/wpa.conf"; exit 130' INT
+	trap 'rm -P -f "$D/wpa.conf" 2>/dev/null || rm -f "$D/wpa.conf"; exit 143' TERM
 	_shex=$(hex_encode "$S")
 	{
 		echo 'network={'
@@ -196,16 +201,15 @@ FreeBSD)
 	fi
 	pgrep -U 0 -f '^dhclient: wlan0([[:space:]]|$)' >/dev/null || dhclient -b wlan0 >/dev/null 2>&1
 	for i in $(seq 45); do
+		assoc=0
 		_out=$(ifconfig wlan0 2>/dev/null)
 		st=$(printf '%s\n' "$_out" | awk '/status:/ {print $2, $3}' | tr ' ' _)
 		a=$(printf '%s\n' "$_out" | awk '$1 == "inet" {print $2; exit}')
-		_ssid=$(printf '%s\n' "$_out" | sed -n 's/^[[:space:]]*ssid "\([^"]*\)".*/\1/p; s/^[[:space:]]*ssid \([^[:space:]"]*\).*/\1/p' | head -1)
+		_ssid=$(printf '%s\n' "$_out" | sed -n 's/^[[:space:]]*ssid "\([^"]*\)".*/\1/p; s/^[[:space:]]*ssid \([^[:space:]"][^[:space:]"]*\).*/\1/p' | head -1)
 		if [ "$st" = associated_ ] || [ "$st" = associated ]; then
-			if [ -z "$_ssid" ] || [ "$_ssid" = "$S" ]; then
+			if [ -n "$_ssid" ] && { [ "$_ssid" = "$S" ] || [ "$_ssid" = "0x$_shex" ]; }; then
 				assoc=1
 			fi
-		else
-			assoc=0
 		fi
 		[ "$assoc" = 1 ] && [ -n "$a" ] && break
 		sleep 2

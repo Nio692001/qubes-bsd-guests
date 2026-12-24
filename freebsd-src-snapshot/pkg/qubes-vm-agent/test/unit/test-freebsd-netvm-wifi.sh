@@ -254,6 +254,38 @@ check 'T-083 qubes-setup-network picks xn0 by MAC over earlier physical em0' \
     sh -c 'grep -q "ifconfig xn0 inet 10.137.0.10" "$1" && ! grep -q "ifconfig em0 inet" "$1"' _ "$T/sn.log"
 check 'T-089 qubes-setup-network pkill uses -U 0 anchored pattern' \
     grep -q 'pkill -U 0 -f \^dhclient: xn0' "$T/sn.log"
+check 'M4/T-083 FreeBSD qubes-setup-network writes single primary DNS' \
+    sh -c 'test -f "$1" && test "$(cat "$1")" = "nameserver 10.139.1.1"' _ "$SN/etc/resolv.conf"
+cat > "$SN/bin/qubesdb-read" <<'SH'
+#!/bin/sh
+case "$1" in
+/net-config/02:00:00:00:00:01/ip) echo 10.137.0.10 ;;
+/qubes-secondary-dns) echo 10.139.1.2 ;;
+*) exit 2 ;;
+esac
+SH
+chmod +x "$SN/bin/qubesdb-read"
+rm -f "$SN/etc/resolv.conf"
+QUBES_BIN="$SN/bin" QUBES_RESOLV="$SN/etc/resolv.conf" PATH="$SN/bin:/usr/bin:/bin" \
+    sh "$FB_GUEST/qubes-setup-network" >/dev/null
+check 'M4/T-083 FreeBSD qubes-setup-network writes single secondary DNS' \
+    sh -c 'test -f "$1" && test "$(cat "$1")" = "nameserver 10.139.1.2"' _ "$SN/etc/resolv.conf"
+
+for pair in "qubes-netvm-setup:$FB_BIN/qubes-netvm-setup" "guest/qubes-setup-network:$FB_GUEST/qubes-setup-network" "freebsd/vif-route-qubes:$FB_VIF" "opnsense/vif-route-qubes:$OPN_VIF"; do
+    lbl=${pair%%:*}
+    scr=${pair#*:}
+    vfn=$(sed -n '/^valid_ip6() {/,/^}/p' "$scr")
+    bad_ok=1
+    for bad in ':::' '1:2' '1::2::3' '12345::1'; do
+        if sh -c "$vfn; valid_ip6 \"\$1\"" _ "$bad"; then bad_ok=0; fi
+    done
+    good_ok=1
+    for good in 'fd09::1' '2001:db8:0:0:0:0:0:1'; do
+        if ! sh -c "$vfn; valid_ip6 \"\$1\"" _ "$good"; then good_ok=0; fi
+    done
+    check "N2/T-088 $lbl valid_ip6 rejects malformed and accepts valid IPv6" \
+        sh -c 'test "$1" = 1 && test "$2" = 1' _ "$bad_ok" "$good_ok"
+done
 
 # ---- 4. FreeBSD qubes-uplink + qubes-wifi-mac + qubes-ipv6-privacy (T-092, T-099) ----
 UP="$T/up"

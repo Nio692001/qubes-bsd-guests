@@ -135,7 +135,7 @@ EOF
 mkdir -p "$T/fwd/qubesagent"
 : > "$T/fwd/qubes-firewall-pf"
 : > "$T/fwd/qubesagent/firewall.py"
-sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin|PATH=$B:/usr/bin:/bin|" "$SBIN/qubes-xnb-net" > "$T/qubes-xnb-net.sh"
+sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/sbin|PATH=$B:/usr/bin:/bin|" "$SBIN/qubes-xnb-net" > "$T/qubes-xnb-net.sh"
 chmod +x "$T/qubes-xnb-net.sh"
 export T
 PATH="$B:/usr/bin:/bin" \
@@ -164,6 +164,261 @@ check 'T-099 OpenBSD p2p ifconfig publishes /32 and /128' \
     sh -c 'grep -q "inet 198.51.100.20/32" "$1" && grep -q "inet6 2001:db8::2/128" "$1"' _ "$T/ext-ip"
 check 'T-089 OpenBSD pgrep/pkill always pass -U 0' \
     sh -c '! grep -q "MISSING_U0" "$1"' _ "$T/proc.log"
+
+# ---- 1b. M6: versioned Python fallback under set -f without QUBES_PY ----
+PYBIN="$T/pybin"
+NOPYBIN="$T/nopybin"
+mkdir -p "$PYBIN" "$NOPYBIN" "$T/run-m6" "$T/vif-m6" "$T/map-m6" "$T/paf-m6" "$T/log-m6"
+for _cmd in sh awk sed grep ls sort tr cat rm mkdir mv chmod cut head tail cksum env dirname basename seq; do
+    _path=$(command -v "$_cmd" 2>/dev/null || true)
+    [ -n "$_path" ] && ln -sf "$_path" "$NOPYBIN/$_cmd"
+done
+printf '#!/bin/sh\nexit 0\n' > "$PYBIN/python3.12"
+printf '#!/bin/sh\nexit 0\n' > "$PYBIN/python3.12-config"
+chmod +x "$PYBIN/python3.12" "$PYBIN/python3.12-config"
+sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/sbin|PATH=$B:$NOPYBIN|" "$SBIN/qubes-xnb-net" > "$T/qubes-xnb-net-m6.sh"
+chmod +x "$T/qubes-xnb-net-m6.sh"
+: > "$T/proc.log"
+env -u QUBES_PY PATH="$B:$NOPYBIN" \
+    QDB="$B/qubesdb-read" QLS="$B/qubesdb-list" QWR="$B/qubesdb-write" \
+    QUBES_RUN="$T/run-m6" QUBES_VIF_DIR="$T/vif-m6" QUBES_VIF_MAP="$T/map-m6" QUBES_PAF_DIR="$T/paf-m6" \
+    QUBES_RESOLV="$T/etc/resolv.conf" QUBES_PF_CONF="$T/run-m6/qubes-pf.conf" QUBES_LOG_DIR="$T/log-m6" \
+    QUBES_FWD="$T/fwd" QUBES_PY_DIR="$PYBIN" QUBES_PA=/nonexistent QUBES_XNB_ONCE=1 \
+    sh "$T/qubes-xnb-net-m6.sh"
+check 'M6/T-095 OpenBSD finds versioned python3.12 without QUBES_PY under set -f' \
+    sh -c 'grep -q "anchor \"qubes-firewall/\*\"" "$1" && grep -q "pgrep -U 0 -f \^$2/python3.12 " "$3"' _ "$T/run-m6/qubes-pf.conf" "$PYBIN" "$T/proc.log"
+
+# ---- 1c. M5: two-client XenStore discovery (reversed order, prefix safety, ambiguity refusal) ----
+M5B="$T/m5bin"
+mkdir -p "$M5B" "$T/m5-run" "$T/m5-vif" "$T/m5-map" "$T/m5-paf" "$T/m5-log"
+cp "$B"/* "$M5B/"
+cat > "$M5B/ifconfig" <<'SH'
+#!/bin/sh
+case "$1" in
+-a)
+    printf 'pppoe0: flags=8843\n\tinet 198.51.100.20 --> 198.51.100.1 netmask 0xffffffff\n'
+    printf 'xnb0: flags=8843\n\tlladdr 02:00:00:00:00:01\n'
+    printf 'xnb1: flags=8843\n\tlladdr 02:00:00:00:00:01\n' ;;
+pppoe0) printf 'pppoe0: flags=8843\n\tinet 198.51.100.20 --> 198.51.100.1 netmask 0xffffffff\n' ;;
+xnb0) printf 'xnb0: flags=8843\n\tgroups: qubes_vif\n\tinet 169.254.0.1 netmask 0xffffffff\n' ;;
+xnb1) printf 'xnb1: flags=8843\n\tgroups: qubes_vif\n\tinet 169.254.0.2 netmask 0xffffffff\n' ;;
+lo1|vether127) printf 'vether127: flags=8843\n\tinet 10.137.0.1 netmask 0xffffffff\n' ;;
+'') printf 'vether127: flags=8843\n\tinet 10.137.0.1 netmask 0xffffffff\n' ;;
+*) exit 0 ;;
+esac
+SH
+cat > "$M5B/hostctl" <<'SH'
+#!/bin/sh
+case "$1" in
+backend/vif) printf '6\n5\n' ;;
+backend/vif/5) echo 0 ;;
+backend/vif/6) echo 0 ;;
+backend/vif/5/0/ip) echo '10.137.0.10' ;;
+backend/vif/6/0/ip) echo '10.137.0.11' ;;
+backend/vif/*/0/mac) echo '02:00:00:00:00:01' ;;
+*) exit 1 ;;
+esac
+SH
+cat > "$M5B/route" <<'SH'
+#!/bin/sh
+case "$*" in
+*"-inet default"*) printf '   interface: pppoe0\n' ;;
+*"-host 10.137.0.10"*) printf '   interface: xnb0\n' ;;
+*"-host 10.137.0.11"*) printf '   interface: xnb1\n' ;;
+*) exit 1 ;;
+esac
+SH
+chmod +x "$M5B"/*
+sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/sbin|PATH=$M5B:/usr/bin:/bin|" "$SBIN/qubes-xnb-net" > "$T/qubes-xnb-net-m5.sh"
+PATH="$M5B:/usr/bin:/bin" \
+QDB="$M5B/qubesdb-read" QLS="$M5B/qubesdb-list" QWR="$M5B/qubesdb-write" \
+QUBES_RUN="$T/m5-run" QUBES_VIF_DIR="$T/m5-vif" QUBES_VIF_MAP="$T/m5-map" QUBES_PAF_DIR="$T/m5-paf" \
+QUBES_RESOLV="$T/etc/resolv.conf" QUBES_PF_CONF="$T/m5-run/qubes-pf.conf" QUBES_LOG_DIR="$T/m5-log" \
+QUBES_FWD="$T/fwd" QUBES_PY=/usr/local/bin/python3 QUBES_PA=/nonexistent QUBES_XNB_ONCE=1 \
+sh "$T/qubes-xnb-net-m5.sh"
+check 'M5/T-095 OpenBSD two-client reversed XenStore maps by confirmed route' \
+    sh -c 'test "$(cat "$1/xnb0")" = "5 0" && test "$(cat "$1/xnb1")" = "6 0"' _ "$T/m5-map"
+
+# Prefix safety: xnb1 vs xnb10
+rm -rf "$T/m5-map"/* "$T/m5-vif"/*
+cat > "$M5B/ifconfig" <<'SH'
+#!/bin/sh
+case "$1" in
+-a)
+    printf 'pppoe0: flags=8843\n\tinet 198.51.100.20 --> 198.51.100.1 netmask 0xffffffff\n'
+    printf 'xnb1: flags=8843\n\tlladdr 02:00:00:00:00:01\n'
+    printf 'xnb10: flags=8843\n\tlladdr 02:00:00:00:00:01\n' ;;
+pppoe0) printf 'pppoe0: flags=8843\n\tinet 198.51.100.20 --> 198.51.100.1 netmask 0xffffffff\n' ;;
+xnb1) printf 'xnb1: flags=8843\n\tgroups: qubes_vif\n\tinet 169.254.0.2 netmask 0xffffffff\n' ;;
+xnb10) printf 'xnb10: flags=8843\n\tgroups: qubes_vif\n\tinet 169.254.0.11 netmask 0xffffffff\n' ;;
+lo1|vether127) printf 'vether127: flags=8843\n\tinet 10.137.0.1 netmask 0xffffffff\n' ;;
+'') printf 'vether127: flags=8843\n\tinet 10.137.0.1 netmask 0xffffffff\n' ;;
+*) exit 0 ;;
+esac
+SH
+cat > "$M5B/route" <<'SH'
+#!/bin/sh
+case "$*" in
+*"-inet default"*) printf '   interface: pppoe0\n' ;;
+*"-host 10.137.0.10"*) printf '   interface: xnb1\n' ;;
+*"-host 10.137.0.11"*) printf '   interface: xnb10\n' ;;
+*) exit 1 ;;
+esac
+SH
+chmod +x "$M5B/ifconfig" "$M5B/route"
+PATH="$M5B:/usr/bin:/bin" \
+QDB="$M5B/qubesdb-read" QLS="$M5B/qubesdb-list" QWR="$M5B/qubesdb-write" \
+QUBES_RUN="$T/m5-run" QUBES_VIF_DIR="$T/m5-vif" QUBES_VIF_MAP="$T/m5-map" QUBES_PAF_DIR="$T/m5-paf" \
+QUBES_RESOLV="$T/etc/resolv.conf" QUBES_PF_CONF="$T/m5-run/qubes-pf.conf" QUBES_LOG_DIR="$T/m5-log" \
+QUBES_FWD="$T/fwd" QUBES_PY=/usr/local/bin/python3 QUBES_PA=/nonexistent QUBES_XNB_ONCE=1 \
+sh "$T/qubes-xnb-net-m5.sh"
+check 'M5/T-095 OpenBSD route matching distinguishes xnb1 from xnb10' \
+    sh -c 'test "$(cat "$1/xnb1")" = "5 0" && test "$(cat "$1/xnb10")" = "6 0"' _ "$T/m5-map"
+
+# Ambiguous: two unmapped interfaces and zero routes -> refuses to guess
+rm -rf "$T/m5-map"/* "$T/m5-vif"/*
+: > "$T/calls.log"
+cat > "$M5B/route" <<'SH'
+#!/bin/sh
+case "$*" in
+*"-inet default"*) printf '   interface: pppoe0\n' ;;
+*) exit 1 ;;
+esac
+SH
+chmod +x "$M5B/route"
+PATH="$M5B:/usr/bin:/bin" \
+QDB="$M5B/qubesdb-read" QLS="$M5B/qubesdb-list" QWR="$M5B/qubesdb-write" \
+QUBES_RUN="$T/m5-run" QUBES_VIF_DIR="$T/m5-vif" QUBES_VIF_MAP="$T/m5-map" QUBES_PAF_DIR="$T/m5-paf" \
+QUBES_RESOLV="$T/etc/resolv.conf" QUBES_PF_CONF="$T/m5-run/qubes-pf.conf" QUBES_LOG_DIR="$T/m5-log" \
+QUBES_FWD="$T/fwd" QUBES_PY=/usr/local/bin/python3 QUBES_PA=/nonexistent QUBES_XNB_ONCE=1 \
+sh "$T/qubes-xnb-net-m5.sh"
+check 'M5/T-095 OpenBSD refuses ambiguous two-client discovery without routes' \
+    sh -c 'test ! -e "$1/xnb1" && test ! -e "$1/xnb10" && grep -q "ambiguous XenStore client discovery" "$2"' _ "$T/m5-map" "$T/calls.log"
+
+# ---- 1d. M4: OpenBSD qubes-setup-network single primary/secondary DNS ----
+SNB="$T/snbin"
+mkdir -p "$SNB" "$T/snetc" "$T/snrun"
+cp "$B/logger" "$B/sleep" "$B/jot" "$B/arp" "$B/ndp" "$B/route" "$SNB/"
+cat > "$SNB/ifconfig" <<'SH'
+#!/bin/sh
+exit 0
+SH
+cat > "$SNB/qubesdb-read" <<'SH'
+#!/bin/sh
+case "$1" in
+/qubes-ip) echo 10.137.0.10 ;;
+/qubes-gateway) echo 10.137.0.1 ;;
+/qubes-ip6) echo "${MOCK_IP6:-}" ;;
+/qubes-gateway6) echo "${MOCK_GW6:-}" ;;
+/qubes-primary-dns) echo "${MOCK_DNS1:-}" ;;
+/qubes-secondary-dns) echo "${MOCK_DNS2:-}" ;;
+/qubes-service/disable-dns-server) echo 0 ;;
+*) exit 2 ;;
+esac
+SH
+cat > "$SNB/pfctl" <<'SH'
+#!/bin/sh
+exit 0
+SH
+cat > "$SNB/pgrep" <<'SH'
+#!/bin/sh
+exit 0
+SH
+cat > "$SNB/slaacd" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod +x "$SNB"/*
+sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin|PATH=$SNB:/usr/bin:/bin|" "$SBIN/qubes-setup-network" > "$T/qubes-setup-network.sh"
+rm -f "$T/snetc/resolv.conf"
+MOCK_DNS1=10.139.1.1 MOCK_DNS2="" MOCK_IP6=fd09::10 MOCK_GW6=fd09::1 \
+    PATH="$SNB:/usr/bin:/bin" QDB="$SNB/qubesdb-read" QUBES_RESOLV="$T/snetc/resolv.conf" \
+    QUBES_SN_MARK="$T/snrun/mk" QUBES_SN_LOCK="$T/snrun/lock" QUBES_RA6_PID="$T/snrun/ra6.pid" \
+    QUBES_XNB_PF="$T/snrun/xnb-pf" sh "$T/qubes-setup-network.sh"
+check 'M4/T-083 OpenBSD qubes-setup-network writes single primary DNS' \
+    sh -c 'test -f "$1" && test "$(cat "$1")" = "nameserver 10.139.1.1"' _ "$T/snetc/resolv.conf"
+rm -f "$T/snetc/resolv.conf"
+MOCK_DNS1="" MOCK_DNS2=10.139.1.2 MOCK_IP6=fd09::10 MOCK_GW6=fd09::1 \
+    PATH="$SNB:/usr/bin:/bin" QDB="$SNB/qubesdb-read" QUBES_RESOLV="$T/snetc/resolv.conf" \
+    QUBES_SN_MARK="$T/snrun/mk" QUBES_SN_LOCK="$T/snrun/lock" QUBES_RA6_PID="$T/snrun/ra6.pid" \
+    QUBES_XNB_PF="$T/snrun/xnb-pf" sh "$T/qubes-setup-network.sh"
+check 'M4/T-083 OpenBSD qubes-setup-network writes single secondary DNS' \
+    sh -c 'test -f "$1" && test "$(cat "$1")" = "nameserver 10.139.1.2"' _ "$T/snetc/resolv.conf"
+
+# ---- 1e. N1: SIGTERM exits (143) and releases lock instead of continuing ----
+SIGB="$T/sigbin"
+mkdir -p "$SIGB" "$T/sigrun" "$T/sig-xnb-run"
+cp "$SNB"/* "$SIGB/"
+cat > "$SIGB/ifconfig" <<'SH'
+#!/bin/sh
+if [ ! -e "$T/sn_sig_once" ]; then
+    : > "$T/sn_sig_once"
+    /bin/sleep 2
+fi
+exit 0
+SH
+cat > "$SIGB/qubesdb-read" <<'SH'
+#!/bin/sh
+if [ "$1" = /qubes-ip ]; then : > "$T/sn_after_sig"; fi
+exit 2
+SH
+chmod +x "$SIGB"/*
+rm -f "$T/sn_sig_once" "$T/sn_after_sig" "$T/sigrun/mk"
+rm -rf "$T/sigrun/lock"
+sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin|PATH=$SIGB:/usr/bin:/bin|" "$SBIN/qubes-setup-network" > "$T/sn-sig.sh"
+PATH="$SIGB:/usr/bin:/bin" QDB="$SIGB/qubesdb-read" QUBES_RESOLV="$T/snetc/resolv.conf" \
+    QUBES_SN_MARK="$T/sigrun/mk" QUBES_SN_LOCK="$T/sigrun/lock" QUBES_RA6_PID="$T/sigrun/ra6.pid" \
+    sh "$T/sn-sig.sh" &
+snpid=$!
+i=0; while [ ! -f "$T/sn_sig_once" ] && [ "$i" -lt 40 ]; do /bin/sleep 0.05; i=$((i + 1)); done
+kill -TERM "$snpid" 2>/dev/null || true
+snrc=0; wait "$snpid" || snrc=$?
+check 'N1/T-095 OpenBSD qubes-setup-network exits 143 on SIGTERM and removes lock/marker' \
+    sh -c 'test "$1" = 143 && test ! -e "$2" && test ! -e "$3" && test ! -e "$4"' _ "$snrc" "$T/sigrun/lock" "$T/sigrun/mk" "$T/sn_after_sig"
+
+XB="$T/xsigbin"
+mkdir -p "$XB"
+cp "$B"/* "$XB/"
+cat > "$XB/qubesdb-read" <<'SH'
+#!/bin/sh
+if [ ! -e "$T/xnb_sig_once" ]; then
+    : > "$T/xnb_sig_once"
+    /bin/sleep 2
+else
+    : > "$T/xnb_after_sig"
+fi
+exit 2
+SH
+chmod +x "$XB"/*
+rm -f "$T/xnb_sig_once" "$T/xnb_after_sig"
+rm -rf "$T/sig-xnb-run/xnb-net.lock"
+sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/sbin|PATH=$XB:/usr/bin:/bin|" "$SBIN/qubes-xnb-net" > "$T/xnb-sig.sh"
+PATH="$XB:/usr/bin:/bin" QDB="$XB/qubesdb-read" QLS="$XB/qubesdb-list" QWR="$XB/qubesdb-write" \
+    QUBES_RUN="$T/sig-xnb-run" QUBES_VIF_DIR="$T/vif" QUBES_VIF_MAP="$T/map" QUBES_PAF_DIR="$T/paf" \
+    QUBES_RESOLV="$T/etc/resolv.conf" QUBES_PF_CONF="$T/sig-xnb-run/qubes-pf.conf" QUBES_LOG_DIR="$T/log" \
+    sh "$T/xnb-sig.sh" &
+xpid=$!
+i=0; while [ ! -f "$T/xnb_sig_once" ] && [ "$i" -lt 40 ]; do /bin/sleep 0.05; i=$((i + 1)); done
+kill -TERM "$xpid" 2>/dev/null || true
+xrc=0; wait "$xpid" || xrc=$?
+check 'N1/T-099 OpenBSD qubes-xnb-net exits 143 on SIGTERM and removes lock' \
+    sh -c 'test "$1" = 143 && test ! -e "$2" && test ! -e "$3"' _ "$xrc" "$T/sig-xnb-run/xnb-net.lock" "$T/xnb_after_sig"
+
+# ---- 1f. N2: strict RFC 4291 valid_ip6 in qubes-xnb-net and qubes-setup-network ----
+for scr in "$SBIN/qubes-xnb-net" "$SBIN/qubes-setup-network"; do
+    sbase=$(basename "$scr")
+    vfn=$(sed -n '/^valid_ip6() {/,/^}/p' "$scr")
+    bad_ok=1
+    for bad in ':::' '1:2' '1::2::3' '1:2:3:4::5:6:7:8' '12345::1' ':1::2'; do
+        if sh -c "$vfn; valid_ip6 \"\$1\"" _ "$bad"; then bad_ok=0; fi
+    done
+    good_ok=1
+    for good in 'fd09::1' '::1' '2001:db8:0:0:0:0:0:1'; do
+        if ! sh -c "$vfn; valid_ip6 \"\$1\"" _ "$good"; then good_ok=0; fi
+    done
+    check "N2/T-088 OpenBSD $sbase valid_ip6 rejects malformed and accepts valid IPv6" \
+        sh -c 'test "$1" = 1 && test "$2" = 1' _ "$bad_ok" "$good_ok"
+done
 
 # ---- 2. qubes-wifi-mac (T-092): reject invalid IF, symlink secret, boottime-immune seed, no up on failure ----
 MDIR="$T/wmac"
@@ -294,6 +549,69 @@ check 'T-093 qubes-wifi-join rejects stale IPv4 lease when disconnected' test "$
 check 'T-092 qubes-wifi-join hex-encodes SSID and P-escapes PSK without quote breakout' \
     sh -c 'grep -q "^ ssid=43616665202231225c2378$" "$1" && grep -q "^ psk=P\"\\\\x70" "$1"' _ "$T/wpa.captured"
 check 'T-092 qubes-wifi-join deletes wpa.conf after run' test ! -e "$JDIR/tmpfs/wpa.conf"
+
+# ---- 3b. M7: OpenBSD branch qubes-wifi-join tests (with print builtin shim) ----
+OJDIR="$T/owjoin"
+mkdir -p "$OJDIR/bin"
+cp "$JDIR/bin/qubesdb-read" "$JDIR/bin/qubes-wifi-mac" "$JDIR/bin/qubes-wifi-key" "$JDIR/bin/jot" "$JDIR/bin/sleep" "$JDIR/bin/logger" "$JDIR/bin/sha256" "$OJDIR/bin/"
+cat > "$OJDIR/bin/print" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = -rn ] && [ "${2:-}" = -- ]; then shift 2; printf '%s' "$*";
+elif [ "${1:-}" = -r ] && [ "${2:-}" = -- ]; then shift 2; printf '%s\n' "$*";
+else printf '%s\n' "$*"; fi
+SH
+cat > "$OJDIR/bin/ifconfig" <<'SH'
+#!/bin/sh
+echo "ifconfig $*" >> "$T/owjoin.log"
+if [ "$1" = -a ]; then printf 'iwm0: flags=8843\n\tieee80211:\n'; exit 0; fi
+if [ "$#" = 1 ]; then
+    cnt=$(cat "$T/owjoin.cnt" 2>/dev/null || echo 0)
+    cnt=$((cnt + 1))
+    echo "$cnt" > "$T/owjoin.cnt"
+    case "${OWJ_MODE:-}" in
+    missing_nwid)
+        printf 'iwm0: flags=8843\n\tstatus: active\n\tinet 198.51.100.42 netmask 0xffffff00\n' ;;
+    switch_net)
+        if [ "$cnt" -le 2 ]; then
+            printf 'iwm0: flags=8843\n\tstatus: active\n\tieee80211: nwid "TestNet"\n'
+        else
+            printf 'iwm0: flags=8843\n\tstatus: active\n\tieee80211: nwid "OtherNet"\n\tinet 198.51.100.42 netmask 0xffffff00\n'
+        fi ;;
+    stale_lease)
+        printf 'iwm0: flags=8843\n\tstatus: no network\n\tinet 198.51.100.42 netmask 0xffffff00\n' ;;
+    ok)
+        printf 'iwm0: flags=8843\n\tstatus: active\n\tieee80211: nwid "TestNet"\n\tinet 198.51.100.42 netmask 0xffffff00\n' ;;
+    esac
+fi
+SH
+cat > "$OJDIR/bin/jot" <<'SH'
+#!/bin/sh
+if [ "${OWJ_MODE:-}" = switch_net ]; then printf '1\n2\n'; else echo 1; fi
+SH
+chmod +x "$OJDIR/bin"/*
+sed "s|PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin|PATH=$OJDIR/bin:/usr/bin:/bin|" "$SBIN/qubes-wifi-join" > "$T/owjoin.sh"
+chmod +x "$T/owjoin.sh"
+
+for mcase in missing_nwid switch_net stale_lease; do
+    echo 0 > "$T/owjoin.cnt"; : > "$T/owjoin.log"
+    rc=0
+    printf 'TestNet\npassphrase\n' | \
+        OWJ_MODE="$mcase" PATH="$OJDIR/bin:/usr/bin:/bin" QUBES_OS=OpenBSD \
+        QDB="$OJDIR/bin/qubesdb-read" QUBES_WIFI_MAC="$OJDIR/bin/qubes-wifi-mac" QUBES_WIFI_KEY="$OJDIR/bin/qubes-wifi-key" \
+        sh "$T/owjoin.sh" >/dev/null 2>&1 || rc=$?
+    check "M7/T-093 OpenBSD qubes-wifi-join rejects $mcase" test "$rc" = 6
+    if [ "$mcase" = stale_lease ]; then
+        check 'M7/T-093 OpenBSD qubes-wifi-join flushes stale IPv4 lease before joining' \
+            grep -q 'ifconfig iwm0 -inet' "$T/owjoin.log"
+    fi
+done
+echo 0 > "$T/owjoin.cnt"
+out_ok=$(printf 'TestNet\npassphrase\n' | \
+    OWJ_MODE=ok PATH="$OJDIR/bin:/usr/bin:/bin" QUBES_OS=OpenBSD \
+    QDB="$OJDIR/bin/qubesdb-read" QUBES_WIFI_MAC="$OJDIR/bin/qubes-wifi-mac" QUBES_WIFI_KEY="$OJDIR/bin/qubes-wifi-key" \
+    sh "$T/owjoin.sh")
+check 'M7/T-093 OpenBSD qubes-wifi-join succeeds on matching nwid + lease' \
+    test "$out_ok" = "JOINED $(printf 'TestNet' | sha256sum | cut -c1-8) lease=198.51.100.42"
 
 # ---- 4. qubes-ipv6-privacy (T-099): rejects bad IF ----
 rc=0

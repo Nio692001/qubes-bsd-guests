@@ -102,9 +102,12 @@ main(int argc, char **argv)
 	if (ifsdl->sdl_type != IFT_ETHER || ifsdl->sdl_alen != ETHER_ADDR_LEN ||
 	    (size_t)ifsdl->sdl_len < offsetof(struct sockaddr_dl, sdl_data) +
 	    (size_t)ifsdl->sdl_nlen + (size_t)ifsdl->sdl_alen) {
+		unsigned type = (unsigned)ifsdl->sdl_type;
+		unsigned alen = (unsigned)ifsdl->sdl_alen;
+
 		freeifaddrs(ifa);
 		errx(1, "interface %s has non-Ethernet link address (type=%u alen=%u)",
-		    argv[3], (unsigned)ifsdl->sdl_type, (unsigned)ifsdl->sdl_alen);
+		    argv[3], type, alen);
 	}
 	memset(&sdl, 0, sizeof(sdl));
 	sdl.sdl_len = sizeof(sdl);

@@ -12,6 +12,7 @@
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -226,16 +227,44 @@ next_seq(uint32_t *seqp)
 static int
 write_state_file(const char *path)
 {
+	char tmp[PATH_MAX];
 	FILE *f;
+	int fd, n, e;
 
-	if ((f = fopen(path, "w")) == NULL)
-		return (-1);
-	if (fprintf(f, "%d\n", (int)getpid()) < 0) {
-		(void)fclose(f);
+	n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+	if (n < 0 || (size_t)n >= sizeof(tmp)) {
+		errno = ENAMETOOLONG;
 		return (-1);
 	}
-	if (fclose(f) != 0)
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0)
 		return (-1);
+	if ((f = fdopen(fd, "w")) == NULL) {
+		e = errno;
+		(void)close(fd);
+		(void)unlink(tmp);
+		errno = e;
+		return (-1);
+	}
+	if (fprintf(f, "%d\n", (int)getpid()) < 0) {
+		e = errno;
+		(void)fclose(f);
+		(void)unlink(tmp);
+		errno = e;
+		return (-1);
+	}
+	if (fclose(f) != 0) {
+		e = errno;
+		(void)unlink(tmp);
+		errno = e;
+		return (-1);
+	}
+	if (rename(tmp, path) != 0) {
+		e = errno;
+		(void)unlink(tmp);
+		errno = e;
+		return (-1);
+	}
 	return (0);
 }
 

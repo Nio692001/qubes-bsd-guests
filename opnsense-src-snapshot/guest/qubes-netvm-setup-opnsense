@@ -28,8 +28,32 @@ valid_ip4() {
     }'
 }
 valid_ip6() {
-    printf '%s\n' "$1" | grep -Eqx '[0-9a-fA-F:]{2,39}' || return 1
-    case "$1" in *:*) return 0 ;; *) return 1 ;; esac
+    awk -v a="$1" 'BEGIN {
+        if (length(a) < 2 || length(a) > 39) exit 1
+        if (a !~ /^[0-9a-fA-F:]+$/) exit 1
+        if (index(a, ":::") > 0) exit 1
+        pos = index(a, "::")
+        if (pos > 0) {
+            left = substr(a, 1, pos - 1)
+            right = substr(a, pos + 2)
+            if (index(right, "::") > 0) exit 1
+            if (left ~ /^:/ || left ~ /:$/) exit 1
+            if (right ~ /^:/ || right ~ /:$/) exit 1
+            nl = (left == "") ? 0 : split(left, L, ":")
+            nr = (right == "") ? 0 : split(right, R, ":")
+            if (nl + nr >= 8) exit 1
+            for (i = 1; i <= nl; i++)
+                if (length(L[i]) < 1 || length(L[i]) > 4) exit 1
+            for (i = 1; i <= nr; i++)
+                if (length(R[i]) < 1 || length(R[i]) > 4) exit 1
+            exit 0
+        }
+        if (a ~ /^:/ || a ~ /:$/) exit 1
+        if (split(a, H, ":") != 8) exit 1
+        for (i = 1; i <= 8; i++)
+            if (length(H[i]) < 1 || length(H[i]) > 4) exit 1
+        exit 0
+    }'
 }
 sup_alive() {
     [ -f "$R/$1.pid" ] && pgrep -U 0 -F "$R/$1.pid" >/dev/null 2>&1

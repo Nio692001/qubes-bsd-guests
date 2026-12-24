@@ -10,7 +10,7 @@
 #  - atomic PF ruleset replacement, mutual-exclusion lock, and root-only anchored process checks.
 # Exits after about a minute if this qube is not a netvm.
 set -f
-PATH=/sbin:/usr/sbin:/bin:/usr/bin
+PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/sbin
 QDB=${QDB:-/usr/local/bin/qubesdb-read}
 QLS=${QLS:-/usr/local/bin/qubesdb-list}
 QWR=${QWR:-/usr/local/bin/qubesdb-write}
@@ -33,8 +33,32 @@ valid_ip4() {
 	}'
 }
 valid_ip6() {
-	printf '%s\n' "$1" | grep -Eqx '[0-9a-fA-F:]{2,39}' || return 1
-	case "$1" in *:*) return 0 ;; *) return 1 ;; esac
+	awk -v a="$1" 'BEGIN {
+		if (length(a) < 2 || length(a) > 39) exit 1
+		if (a !~ /^[0-9a-fA-F:]+$/) exit 1
+		if (index(a, ":::") > 0) exit 1
+		pos = index(a, "::")
+		if (pos > 0) {
+			left = substr(a, 1, pos - 1)
+			right = substr(a, pos + 2)
+			if (index(right, "::") > 0) exit 1
+			if (left ~ /^:/ || left ~ /:$/) exit 1
+			if (right ~ /^:/ || right ~ /:$/) exit 1
+			nl = (left == "") ? 0 : split(left, L, ":")
+			nr = (right == "") ? 0 : split(right, R, ":")
+			if (nl + nr >= 8) exit 1
+			for (i = 1; i <= nl; i++)
+				if (length(L[i]) < 1 || length(L[i]) > 4) exit 1
+			for (i = 1; i <= nr; i++)
+				if (length(R[i]) < 1 || length(R[i]) > 4) exit 1
+			exit 0
+		}
+		if (a ~ /^:/ || a ~ /:$/) exit 1
+		if (split(a, H, ":") != 8) exit 1
+		for (i = 1; i <= 8; i++)
+			if (length(H[i]) < 1 || length(H[i]) > 4) exit 1
+		exit 0
+	}'
 }
 
 mkdir -p "$RDIR" "$VDIR" "$MDIR" "$PAF" "$LOGDIR" || exit 1
@@ -59,7 +83,15 @@ if ! acquire_lock; then
 	L "another instance is already running (lock $LOCKDIR): exiting"
 	exit 0
 fi
-trap 'if [ "$(cat "$LOCKDIR/pid" 2>/dev/null)" = "$$" ]; then rm -rf "$LOCKDIR"; fi' EXIT INT TERM HUP
+cleanup() {
+	if [ "$(cat "$LOCKDIR/pid" 2>/dev/null)" = "$$" ]; then
+		rm -rf "$LOCKDIR"
+	fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 gw=""
 for i in $(jot 30); do gw=$(q /qubes-netvm-gateway) && [ -n "$gw" ] && break; sleep 2; done
@@ -72,7 +104,27 @@ sysctl -q net.inet.ip.forwarding=0; sysctl -q net.inet6.ip6.forwarding=0
 real=yes; [ -n "$(q /qubes-ip)" ] && real=no	# no netvm of our own: the uplink is a real network
 UPX=${QUBES_UPX:-/usr/local/libexec/qubes/qubes-updates-proxy}
 FWD=${QUBES_FWD:-/usr/local/lib/qubes-agent}
-PY=${QUBES_PY:-$(command -v python3 || ls /usr/local/bin/python3.* 2>/dev/null | head -1)}
+find_py() {
+	if [ -n "${QUBES_PY:-}" ]; then
+		printf '%s\n' "$QUBES_PY"
+		return
+	fi
+	_p=$(command -v python3 2>/dev/null)
+	if [ -n "$_p" ] && [ -x "$_p" ]; then
+		printf '%s\n' "$_p"
+		return
+	fi
+	_dir=${QUBES_PY_DIR:-/usr/local/bin}
+	if [ -d "$_dir" ]; then
+		for _cand in $(ls -1 "$_dir" 2>/dev/null | grep -E '^python3\.[0-9]+$' | sort -r); do
+			if [ -x "$_dir/$_cand" ]; then
+				printf '%s\n' "$_dir/$_cand"
+				return
+			fi
+		done
+	fi
+}
+PY=$(find_py)
 FW_PAT="^$PY $FWD/qubes-firewall-pf([[:space:]]|\$)"
 UPX_PAT="^$PY $UPX([[:space:]]|\$)"
 fw=v2; [ -f "$FWD/qubes-firewall-pf" ] && [ -f "$FWD/qubesagent/firewall.py" ] && [ -n "$PY" ] && [ "$(q /qubes-service/qubes-firewall)" != 0 ] && fw=agent
@@ -263,12 +315,12 @@ discover_clients() {
 	done
 
 	_live=$(ifconfig -a 2>/dev/null | awk -F: '/^xnb[0-9]+: flags=/{print $1}')
+	# Pass 1: route-confirmed mappings from XenStore backend/vif (never guess while routes exist).
 	for _ifn in $_live; do
 		[ -s "$MDIR/$_ifn" ] && continue
-		# Fallback when dmesg wrapped or was empty: query XenStore backend/vif directly.
-		_found=""
 		for _dom in $(hostctl backend/vif 2>/dev/null | tr '\n' ' '); do
 			case "$_dom" in ''|*[!0-9]*) continue ;; esac
+			_matched=0
 			for _dev in $(hostctl "backend/vif/$_dom" 2>/dev/null | tr '\n' ' '); do
 				case "$_dev" in ''|*[!0-9]*) continue ;; esac
 				_used=0
@@ -280,16 +332,50 @@ discover_clients() {
 				[ -n "$_bip" ] || continue
 				_b4=""
 				for _a in $_bip; do case "$_a" in *.*) _b4=$_a; break ;; esac; done
-				if [ -n "$_b4" ] && route -n get -inet -host "$_b4" 2>/dev/null | grep -q "interface: $_ifn"; then
-					_found="$_dom $_dev"
+				[ -n "$_b4" ] || continue
+				_rif=$(route -n get -inet -host "$_b4" 2>/dev/null | awk '$1 == "interface:" { print $2; exit }')
+				if [ "$_rif" = "$_ifn" ]; then
+					printf '%s %s\n' "$_dom" "$_dev" > "$MDIR/$_ifn"
+					_matched=1
 					break
 				fi
-				[ -n "$_found" ] || _found="$_dom $_dev"
 			done
-			[ -n "$_found" ] && break
+			[ "$_matched" = 1 ] && break
 		done
-		[ -n "$_found" ] && printf '%s\n' "$_found" > "$MDIR/$_ifn"
 	done
+
+	# Pass 2: unambiguous 1:1 fallback only when exactly one unmapped interface and one unused backend remain.
+	_unmapped_cnt=0
+	_last_ifn=""
+	for _ifn in $_live; do
+		[ -s "$MDIR/$_ifn" ] && continue
+		_unmapped_cnt=$((_unmapped_cnt + 1))
+		_last_ifn=$_ifn
+	done
+	if [ "$_unmapped_cnt" -gt 0 ]; then
+		_unused_cnt=0
+		_last_pair=""
+		for _dom in $(hostctl backend/vif 2>/dev/null | tr '\n' ' '); do
+			case "$_dom" in ''|*[!0-9]*) continue ;; esac
+			for _dev in $(hostctl "backend/vif/$_dom" 2>/dev/null | tr '\n' ' '); do
+				case "$_dev" in ''|*[!0-9]*) continue ;; esac
+				_used=0
+				for _mf in $(ls "$MDIR" 2>/dev/null); do
+					[ "$(cat "$MDIR/$_mf" 2>/dev/null)" = "$_dom $_dev" ] && _used=1 && break
+				done
+				[ "$_used" = 1 ] && continue
+				_bip=$(hostctl "backend/vif/$_dom/$_dev/ip" 2>/dev/null)
+				[ -n "$_bip" ] || continue
+				_unused_cnt=$((_unused_cnt + 1))
+				_last_pair="$_dom $_dev"
+			done
+		done
+		if [ "$_unmapped_cnt" = 1 ] && [ "$_unused_cnt" = 1 ]; then
+			printf '%s\n' "$_last_pair" > "$MDIR/$_last_ifn"
+		elif [ "$_unmapped_cnt" -gt 1 ] || [ "$_unused_cnt" -gt 1 ]; then
+			L "ambiguous XenStore client discovery ($_unmapped_cnt unmapped interfaces, $_unused_cnt unused backends): skipping unconfirmed mapping"
+		fi
+	fi
 
 	for _ifn in $_live; do
 		[ -s "$MDIR/$_ifn" ] || continue

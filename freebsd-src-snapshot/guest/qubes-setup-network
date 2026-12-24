@@ -9,6 +9,34 @@ P=${QUBES_BIN:-/opt/qubes/bin}
 RESOLV=${QUBES_RESOLV:-/etc/resolv.conf}
 q() { timeout 3 "$P/qubesdb-read" "$@" 2>/dev/null; }
 qsvc() { [ "$(q "/qubes-service/$1")" = 1 ]; }
+valid_ip6() {
+    awk -v a="$1" 'BEGIN {
+        if (length(a) < 2 || length(a) > 39) exit 1
+        if (a !~ /^[0-9a-fA-F:]+$/) exit 1
+        if (index(a, ":::") > 0) exit 1
+        pos = index(a, "::")
+        if (pos > 0) {
+            left = substr(a, 1, pos - 1)
+            right = substr(a, pos + 2)
+            if (index(right, "::") > 0) exit 1
+            if (left ~ /^:/ || left ~ /:$/) exit 1
+            if (right ~ /^:/ || right ~ /:$/) exit 1
+            nl = (left == "") ? 0 : split(left, L, ":")
+            nr = (right == "") ? 0 : split(right, R, ":")
+            if (nl + nr >= 8) exit 1
+            for (i = 1; i <= nl; i++)
+                if (length(L[i]) < 1 || length(L[i]) > 4) exit 1
+            for (i = 1; i <= nr; i++)
+                if (length(R[i]) < 1 || length(R[i]) > 4) exit 1
+            exit 0
+        }
+        if (a ~ /^:/ || a ~ /:$/) exit 1
+        if (split(a, H, ":") != 8) exit 1
+        for (i = 1; i <= 8; i++)
+            if (length(H[i]) < 1 || length(H[i]) > 4) exit 1
+        exit 0
+    }'
+}
 
 IF=${1:-}
 pfx=""
@@ -74,6 +102,8 @@ if [ -n "$gw" ]; then
 fi
 ip6=$(q "${pfx}ip6") || ip6=
 gw6=$(q "${pfx}gateway6") || gw6=
+[ -z "$ip6" ] || valid_ip6 "$ip6" || ip6=
+[ -z "$gw6" ] || valid_ip6 "$gw6" || gw6=
 if [ -n "$ip6" ]; then
     ifconfig "$IF" inet6 -ifdisabled -accept_rtadv
     ifconfig "$IF" inet6 "$ip6" prefixlen 128
@@ -90,9 +120,11 @@ else
     ifconfig "$IF" inet6 ifdisabled -accept_rtadv 2>/dev/null
 fi
 [ -n "$dns1" ] || dns1=$gw
-if ! qsvc disable-dns-server; then
+if ! qsvc disable-dns-server && [ -n "$dns1$dns2" ]; then
     _rtmp="${RESOLV}.tmp.$$"
-    { [ -n "$dns1" ] && printf 'nameserver %s\n' "$dns1"; [ -n "$dns2" ] && printf 'nameserver %s\n' "$dns2"; } > "$_rtmp" &&
-        chmod 644 "$_rtmp" && mv -f "$_rtmp" "$RESOLV" || rm -f "$_rtmp"
+    {
+        { [ -z "$dns1" ] || printf 'nameserver %s\n' "$dns1"; } &&
+        { [ -z "$dns2" ] || printf 'nameserver %s\n' "$dns2"; }
+    } > "$_rtmp" && chmod 644 "$_rtmp" && mv -f "$_rtmp" "$RESOLV" || rm -f "$_rtmp"
 fi
 echo "qubes-setup-network: $IF $ip/$mask gateway ${gw:-none} ip6 ${ip6:-none} gateway6 ${gw6:-none} dns ${dns1:-none} ${dns2}"

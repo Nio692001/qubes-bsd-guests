@@ -435,6 +435,64 @@ q_w.close()
 q_w.close()
 check('23b close() kills and waits exactly once (idempotent)', len(kills) == 1 and len(waits) == 1)
 
+# T-091 (N3): post-registration catch-up pass observes an update that landed during watch() registration
+import errno as _errno
+_fake_now = [100.0]
+_targets = [SRC4]
+_initial_snapshot = []
+_handled_events = []
+_connected_calls = []
+_watch_paths = []
+_read_watch_calls = [0]
+
+class _CatchupQDB:
+    def watch(self, path):
+        _watch_paths.append(path)
+        if path == '/connected-ips6':
+            # Update lands while the last watch is registering (no event delivered on watch stdout).
+            _targets.append('10.137.0.55')
+    def read_watch(self):
+        _read_watch_calls[0] += 1
+        if _read_watch_calls[0] == 1:
+            _fake_now[0] += 1.0
+            raise OSError(_errno.EINTR, 'no watch event')
+        _catchup_worker.terminate_requested = True
+        raise OSError(_errno.EINTR, 'done')
+
+class _CatchupWorker(fw_mod.FirewallWorker):
+    def init(self):
+        self.qdb = _CatchupQDB()
+    def run_firewall_dir(self):
+        pass
+    def is_custom_persist_enabled(self):
+        return True
+    def sd_notify(self, msg):
+        pass
+    def list_targets(self):
+        if not _initial_snapshot:
+            _initial_snapshot.extend(_targets)
+            return [SRC4]
+        return list(_targets)
+    def handle_addr(self, addr):
+        _handled_events.append((_read_watch_calls[0], addr))
+    def update_connected_ips(self, family):
+        _connected_calls.append((_read_watch_calls[0], family))
+    def cleanup(self):
+        pass
+
+_catchup_worker = _CatchupWorker.__new__(_CatchupWorker)
+with patch.object(fw_mod.time, 'monotonic', side_effect=lambda: _fake_now[0]):
+    _catchup_worker.main()
+_catchup_addrs = [addr for call_n, addr in _handled_events if call_n == 1]
+_initial_addrs = [addr for call_n, addr in _handled_events if call_n == 0]
+check('23c post-registration catch-up observes target added during watch() registration',
+      '10.137.0.55' not in _initial_addrs and
+      '10.137.0.55' in _catchup_addrs and
+      _connected_calls.count((0, 4)) == 1 and _connected_calls.count((1, 4)) == 1 and
+      _connected_calls.count((0, 6)) == 1 and _connected_calls.count((1, 6)) == 1 and
+      _read_watch_calls[0] == 2,
+      repr((_handled_events, _connected_calls, _read_watch_calls)))
+
 # T-095: apply_rules digest deduplication calls pfctl -k only on rule change, and handles read-only state dir
 with tempfile.TemporaryDirectory() as td:
     orig_state = mod.STATE
