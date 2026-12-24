@@ -128,9 +128,15 @@ find_py() {
 		return
 	fi
 }
+re_escape() {
+	printf '%s\n' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'
+}
 PY=$(find_py)
-FW_PAT="^$PY $FWD/qubes-firewall-pf([[:space:]]|\$)"
-UPX_PAT="^$PY $UPX([[:space:]]|\$)"
+PY_RE=$(re_escape "$PY")
+FWD_RE=$(re_escape "$FWD")
+UPX_RE=$(re_escape "$UPX")
+FW_PAT="^$PY_RE $FWD_RE/qubes-firewall-pf([[:space:]]|\$)"
+UPX_PAT="^$PY_RE $UPX_RE([[:space:]]|\$)"
 fw=v2; [ -f "$FWD/qubes-firewall-pf" ] && [ -f "$FWD/qubesagent/firewall.py" ] && [ -n "$PY" ] && [ "$(q /qubes-service/qubes-firewall)" != 0 ] && fw=agent
 
 uplink() {	# prints "interface ipv4 ipv6" with explicit "-" placeholders; falls back to IPv6 default route
