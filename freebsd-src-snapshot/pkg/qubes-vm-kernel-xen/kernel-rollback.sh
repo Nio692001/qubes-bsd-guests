@@ -8,16 +8,47 @@ for d in "$R/boot" "$kd" "$pd" "$R/usr" "$R/usr/local" "$R/usr/local/sbin"; do
 	[ ! -L "$d" ] || exit 1
 done
 for x in "$R/usr/local/sbin/$helper_name" "$kd/kernel" "$pd/kernel" "$pd/BOOT_ID" "$pd/MODULES" "$pd/INCOMPLETE" \
-    "$kd"/*.ko "$kd/linker.hints" "$pd"/*.ko "$pd/linker.hints"; do
+    "$kd/linker.hints" "$pd/linker.hints"; do
 	[ ! -L "$x" ] && { [ ! -e "$x" ] || [ -f "$x" ]; } || exit 1
+done
+safe_ko_link() {
+	tgt=$(readlink "$2") || return 1
+	case "$tgt" in
+	''|*/*|.*|*[!A-Za-z0-9._+-]*) return 1 ;;
+	*.ko) ;;
+	*) return 1 ;;
+	esac
+	[ -f "$1/$tgt" ] && [ ! -L "$1/$tgt" ] && [ -s "$1/$tgt" ]
+}
+for dir in "$kd" "$pd"; do
+	for x in "$dir"/*.ko; do
+		if [ -L "$x" ]; then
+			safe_ko_link "$dir" "$x" || exit 1
+		else
+			[ ! -e "$x" ] || [ -f "$x" ] || exit 1
+		fi
+	done
 done
 # Hash the kernel and its modules together. A kernel-only legacy backup
 # cannot stand in for a standalone package's missing module set.
 module_list() (
 	cd "$1" || exit 1
-	set -- ./*.ko
-	[ -s "$1" ] && [ -s linker.hints ] || exit 1
-	sha256 -r kernel "$@" linker.hints
+	[ -s linker.hints ] && [ ! -L linker.hints ] || exit 1
+	seen=0
+	sha256 -r kernel || exit 1
+	for f in ./*.ko; do
+		if [ -L "$f" ]; then
+			safe_ko_link . "$f" || exit 1
+			tgt=$(readlink "$f") || exit 1
+			printf 'symlink %s -> %s\n' "$f" "$tgt" || exit 1
+			seen=1
+		elif [ -f "$f" ]; then
+			sha256 -r "$f" || exit 1
+			seen=1
+		fi
+	done
+	[ "$seen" = 1 ] || exit 1
+	sha256 -r linker.hints || exit 1
 )
 usable() {
 	[ -s "$pd/kernel" ] && [ ! -e "$pd/INCOMPLETE" ] || return 1
@@ -27,16 +58,20 @@ usable() {
 		[ "$full" = 0 ] && [ ! -e "$pd/MODULES" ]
 	fi
 }
-# Keep hard links to the previous generation until the last rename.
+# Keep hard links (and symlink copies) to the previous generation until the last rename.
 # The old and new files always live on the destination file system.
 restore_old() {
 	for file in "$dest"/*.ko "$dest/linker.hints" "$dest/kernel" "$dest/BOOT_ID" "$dest/MODULES"; do
-		[ -f "$file" ] || continue
-		[ -f "$stage/old/${file##*/}" ] || rm -f "$file" || return 1
+		[ -f "$file" ] || [ -L "$file" ] || continue
+		[ -f "$stage/old/${file##*/}" ] || [ -L "$stage/old/${file##*/}" ] || rm -f "$file" || return 1
 	done
 	for file in "$stage/old"/*; do
-		[ -f "$file" ] || continue
-		[ "$file" -ef "$dest/${file##*/}" ] || mv -f "$file" "$dest/" || return 1
+		[ -f "$file" ] || [ -L "$file" ] || continue
+		if [ -L "$file" ]; then
+			mv -f "$file" "$dest/" || return 1
+		else
+			[ "$file" -ef "$dest/${file##*/}" ] || mv -f "$file" "$dest/" || return 1
+		fi
 	done
 	if [ "$dest" = "$pd" ] && [ "$incomplete" = 0 ]; then rm -f "$pd/INCOMPLETE" || return 1; fi
 }
@@ -57,14 +92,28 @@ stage_set() {
 	trap 'exit 1' HUP INT TERM
 	cp -p "$1/kernel" "$stage/kernel" || exit 1
 	if [ -s "$1/linker.hints" ]; then
-		cp -p "$1"/*.ko "$1/linker.hints" "$stage/" || exit 1
+		cp -p "$1/linker.hints" "$stage/" || exit 1
+		for file in "$1"/*.ko; do
+			if [ -L "$file" ]; then
+				safe_ko_link "$1" "$file" || exit 1
+				tgt=$(readlink "$file") || exit 1
+				ln -s "$tgt" "$stage/${file##*/}" || exit 1
+			elif [ -f "$file" ]; then
+				cp -p "$file" "$stage/${file##*/}" || exit 1
+			fi
+		done
 		module_list "$stage" > "$stage/MODULES" || exit 1
 	fi
 }
 publish_set() {
 	mkdir "$stage/old" || exit 1
 	for file in "$1"/*.ko "$1/linker.hints" "$1/kernel" "$1/BOOT_ID" "$1/MODULES"; do
-		[ ! -f "$file" ] || ln "$file" "$stage/old/" || exit 1
+		if [ -L "$file" ]; then
+			tgt=$(readlink "$file") || exit 1
+			ln -s "$tgt" "$stage/old/${file##*/}" || exit 1
+		elif [ -f "$file" ]; then
+			ln "$file" "$stage/old/" || exit 1
+		fi
 	done
 	incomplete=0
 	[ ! -e "$pd/INCOMPLETE" ] || incomplete=1
@@ -74,7 +123,8 @@ publish_set() {
 	if [ "$1" = "$pd" ]; then : > "$pd/INCOMPLETE" || exit 1; fi
 	if [ -s "$stage/MODULES" ] || [ "$1" = "$pd" ]; then
 		for file in "$1"/*.ko "$1/linker.hints"; do
-			[ -f "$stage/${file##*/}" ] || rm -f "$file" || exit 1
+			[ -f "$file" ] || [ -L "$file" ] || continue
+			[ -f "$stage/${file##*/}" ] || [ -L "$stage/${file##*/}" ] || rm -f "$file" || exit 1
 		done
 		if [ -s "$stage/MODULES" ]; then
 			mv -f "$stage"/*.ko "$stage/linker.hints" "$1/" || exit 1

@@ -119,6 +119,16 @@ hook post-install && grep -Fxq "$k" "$F" && grep -Fxq 'console="comconsole"' "$F
 echo module > "$K/pf.ko"; echo hints > "$K/linker.hints"
 hook pre-install || exit 1
 hook pre-deinstall && grep -Fxq "$k" "$F" && ok "keep with prev" || no prev
+# Valid relative same-directory .ko alias symlink survives save/check/restore; escaping symlink fails pre-install.
+echo em-mod > "$K/if_em.ko"; ln -s if_em.ko "$K/if_igb.ko"; echo other-kernel > "$K/kernel"
+hook pre-install && [ "$(readlink "$K.prev/if_igb.ko" 2>/dev/null)" = "if_em.ko" ] && ok "save preserves ko symlink" || no "save ko symlink"
+hook pre-deinstall && grep -Fxq "$k" "$F" && ok "check accepts ko symlink" || no "check ko symlink"
+rm -rf "$K" && mkdir "$K"
+hook post-deinstall && [ "$(readlink "$K/if_igb.ko" 2>/dev/null)" = "if_em.ko" ] && ok "restore preserves ko symlink" || no "restore ko symlink"
+ln -s ../evil.ko "$K/bad.ko"
+! hook pre-install && ok "pre-install rejects escaping ko symlink" || no "pre-install escaping ko symlink"
+rm -f "$K/bad.ko" "$K/if_igb.ko" "$K/if_em.ko" "$K.prev/if_igb.ko" "$K.prev/if_em.ko"
+echo module > "$K/pf.ko"; echo hints > "$K/linker.hints"; echo fixture > "$K/kernel"; hook pre-install || exit 1
 echo mismatched > "$K.prev/pf.ko"
 hook pre-deinstall && ! grep -q kernel.qubes "$F" && ok "disable for mismatched module set" || no mismatch
 hook post-install || exit 1
