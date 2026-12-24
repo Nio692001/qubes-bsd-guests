@@ -217,6 +217,11 @@ esac""")
         self.assertEqual(lock_target.read_text(), "intact")
         self.assertFalse((self.t/"qrexec-agent.pid").exists())
         lock_path.unlink()
+        # Directory lockfile must also be refused.
+        lock_path.mkdir()
+        self.assertNotEqual(self.invoke(OPEN/"files/usr/local/sbin/qubes-supervise", shell="bash"), 0)
+        self.assertFalse((self.t/"qrexec-agent.pid").exists())
+        lock_path.rmdir()
         # Lock contention must fail without rewriting qrexec-agent.pid.
         with lock_path.open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -287,6 +292,18 @@ esac""")
         self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 24)
         self.assertEqual(lock_target.read_text(), "intact")
         (self.t/"qubes-update.lock").unlink()
+        # Directory lockfile and unwritable lockfile must both exit 24.
+        (self.t/"qubes-update.lock").mkdir()
+        self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 24)
+        (self.t/"qubes-update.lock").rmdir()
+        (self.t/"qubes-update.lock").write_text("")
+        (self.t/"qubes-update.lock").chmod(0o400)
+        try:
+            if os.geteuid() != 0:
+                self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 24)
+        finally:
+            (self.t/"qubes-update.lock").chmod(0o600)
+            (self.t/"qubes-update.lock").unlink()
         with (self.t/"qubes-update.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(self.invoke(LIB/"qubes-update-run", changes=changes), 24)
@@ -312,6 +329,22 @@ esac""")
                 os.kill(bg_pid, 15)
             except OSError:
                 pass
+        # Verbose pipeline (tee) must also not retain lock fd 9 when spawning bg children.
+        (self.t/"bg.pid").unlink(missing_ok=True)
+        self.stub("tee", '(/bin/sleep 5 >/dev/null 2>&1 & echo $! > "$T/tee-bg.pid"); cat >/dev/null')
+        rc = self.invoke(LIB/"qubes-update-run", args=["--verbose"],
+                         changes=[("/usr/local/bin/qubesdb-read", "qubesdb-read")])
+        self.assertEqual(rc, 100)
+        pids = [int((self.t/f).read_text().strip()) for f in ("bg.pid", "tee-bg.pid")]
+        try:
+            with (self.t/"qubes-update.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            for p in pids:
+                try:
+                    os.kill(p, 15)
+                except OSError:
+                    pass
 
     def test_restore_ownership(self):
         (self.t/"qubes-update-env").touch()

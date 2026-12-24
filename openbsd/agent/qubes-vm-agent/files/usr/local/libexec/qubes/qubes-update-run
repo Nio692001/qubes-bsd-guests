@@ -56,7 +56,7 @@ trap 'exit 24' HUP INT TERM
 unadopt || exit 24
 [ ! -e /etc/qubes/update-hold ] || exit 100
 if [ ! -e /etc/qubes/allow-netvm-update ]; then
-	timeout 3 /usr/local/bin/qubesdb-read /qubes-netvm-gateway >/dev/null 2>&1
+	timeout 3 /usr/local/bin/qubesdb-read /qubes-netvm-gateway 9>&- >/dev/null 2>&1
 	[ "$?" = 2 ] || { echo "update held: network role active or unknown" >> "$LOG"; exit 100; }
 fi
 log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >> $LOG; [ $quiet = 1 ] || echo "$*"; }
@@ -64,9 +64,9 @@ run() {
 	log "run: $*"
 	rcfile=$(mktemp "$LOGDIR/.rc.XXXXXXXX") || return 1
 	if [ "$show" = 1 ] && [ "$quiet" = 0 ]; then
-		{ "$@" 9>&- 2>&1; echo "$?" > "$rcfile"; } | tee -a "$LOG" || { rm -f "$rcfile"; rcfile=; return 1; }
+		{ "$@" 9>&- 2>&1; echo "$?" > "$rcfile"; } 9>&- | tee -a "$LOG" 9>&- || { rm -f "$rcfile"; rcfile=; return 1; }
 	else
-		{ "$@" 9>&- >> "$LOG" 2>&1; echo "$?" > "$rcfile"; }
+		{ "$@" 9>&- >> "$LOG" 2>&1; echo "$?" > "$rcfile"; } 9>&-
 	fi
 	r=$(cat "$rcfile") || r=1
 	rm -f "$rcfile"; rcfile=
@@ -76,7 +76,7 @@ run() {
 }
 . $P/qubes-update-env
 log "qubes-update-run: OpenBSD $(uname -r), proxy ${QUBES_UPDATES_PROXY:-none}"
-state() { { syspatch -l 9>&- 2>/dev/null; pkg_info -q 9>&- 2>/dev/null; } | sort | sha256; }
+state() { { syspatch -l 2>/dev/null; pkg_info -q 2>/dev/null; } 9>&- | sort 9>&- | sha256 9>&-; }
 before=$(state)
 log "our repository: ${QUBES_PKG_REPO:-off}"
 $P/qubes-kernel-errata snapshot 9>&-
@@ -99,7 +99,7 @@ elif [ $sr != 0 ]; then
 fi
 # right after syspatch: the mark must record the bsd.xen this qube had before any kernel package below
 kmsg=$($P/qubes-kernel-errata check 9>&-); [ -n "$kmsg" ] && log "$kmsg"
-th=$(qubes_theirs)
+th=$(qubes_theirs 9>&-)
 if [ -n "$th" ]; then
 	m0=$(wc -l < $LOG)
 	run pkg_add -u -I $th || { log "pkg_add -u failed"; exit 24; }
@@ -117,11 +117,11 @@ if [ -n "$QUBES_PKG_REPO" ]; then
 	[ -n "$pa" ] && log "pre-adopt: moved to $pa: $(tr '\n' ' ' < $pa/MANIFEST)"
 	n0=$(wc -l < $LOG)
 	# every qubes-vm-* must be in our repository: a miss for any of them is exit 24
-	rn=$(qubes_repo_names); miss=; for p in $(qubes_ours); do echo "$rn" | grep -qx "$p" || miss="$miss $p"; done
+	rn=$(qubes_repo_names 9>&-); miss=; for p in $(qubes_ours 9>&-); do echo "$rn" | grep -qx "$p" || miss="$miss $p"; done
 	[ -z "$miss" ] || { log "not in our repository:$miss"; exit 24; }
-	if ! run env PKG_PATH=$QUBES_PKG_PATH pkg_add -u -I $(qubes_ours); then
+	if ! run env PKG_PATH=$QUBES_PKG_PATH pkg_add -u -I $(qubes_ours 9>&-); then
 		# 0.1.6.4: our repository alone cannot answer for the dependencies (the mirror pass does)
-		if sed "1,${n0}d" $LOG | qubes_dep_miss_only; then log "our packages updated; their dependencies are the mirror pass's"
+		if sed "1,${n0}d" $LOG 9>&- | qubes_dep_miss_only 9>&-; then log "our packages updated; their dependencies are the mirror pass's"
 		else log "pkg_add -u from our repository failed"; exit 24; fi
 	fi
 	# pkg_add skips a candidate that fails its signature (unsigned, unknown key, mismatch) and still exits 0
@@ -133,7 +133,7 @@ fi
 if ke=$($P/qubes-kernel-errata pending 9>&-); then
 	if [ -n "$QUBES_PKG_REPO" ] && run env PKG_PATH=$QUBES_PKG_PATH pkg_add -I qubes-vm-kernel-xen; then
 		if ke=$($P/qubes-kernel-errata pending 9>&-); then log "KERNEL ERRATA STILL NEED bsd.xen: $ke (no qubes-vm-kernel-xen with them yet)"
-		else log "bsd.xen replaced by $(pkg_info -q 9>&- | grep '^qubes-vm-kernel-xen-'): takes effect after the qube restarts"; fi
+		else log "bsd.xen replaced by $(pkg_info -q 9>&- | grep '^qubes-vm-kernel-xen-' 9>&-): takes effect after the qube restarts"; fi
 	else
 		log "KERNEL ERRATA STILL NEED bsd.xen: $ke (no qubes-vm-kernel-xen found; our repository: ${QUBES_PKG_REPO:-off})"
 	fi
@@ -148,4 +148,4 @@ $P/upgrades-status-notify skip-refresh 9>&- >> $LOG 2>&1
 if [ "$before" = "$after" ]; then log "no updates"; exit 100; fi
 log "updated"
 exit 0
-} 9>>"$lockfile"
+} 9>>"$lockfile" || exit 24
