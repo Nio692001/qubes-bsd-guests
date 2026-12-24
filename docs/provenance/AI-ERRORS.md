@@ -312,3 +312,10 @@ were read directly on 20 December to check them.
 2. **What was wrong:** `openbsd/template/mkimg-tmplx-openbsd-rel.sh` removed `-D unsigned` from the `qubes-adopt` calls and added host-side `signify` verification when `REPO_KEY` is set, but never installed `$REPO_KEY` temporarily into `$M/etc/signify/` for the chroot `pkg_add` calls. As a result, even properly signed packages failed adoption inside the image chroot unless the key already existed in the base image.
 3. **How it was caught:** Phase 5A-2 OpenBSD dual-boot template image build (`adopt-agent` failed because the hardened `qubes-adopt` rejected the unsigned package).
 4. **Fix:** `mkimg-tmplx-openbsd-rel.sh` now resolves and validates `REPO_KEY` (`validate_repo_key()` rejects symlinks, non-`-pkg.pub` names, `openbsd-*` names, and unexpected characters), installs a temporary `0444` copy in `$M/etc/signify/` solely during `qubes-adopt`, removes it immediately afterward (and inside `fail()`), and keeps the final non-`openbsd-*` sweep. Added `openbsd/agent/qubes-vm-agent/tests-w4d/test-mkimg-repo-key.sh` covering valid and rejected keys.
+
+### 24 December: Wave 4D OpenBSD image builder failed when base `/etc/profile` was absent
+
+1. **Model:** Gemini (`gemini-pro-orchestrator-neon`, Phase 4 follow-up commit `48ae53f`).
+2. **What was wrong:** commit `48ae53f` replaced `grep -q ... $M/etc/profile 2>/dev/null || printf ... >> $M/etc/profile` with `sed ... "$M/etc/profile" > "$_ptmp"`, which fails with `No such file or directory` when the base image has no `/etc/profile` yet.
+3. **How it was caught:** Phase 5A-2 OpenBSD dual-boot template image build (`MKIMG-TMPLX: FAIL profile`, immediately after all three signed packages adopted cleanly).
+4. **Fix:** `mkimg-tmplx-openbsd-rel.sh` now runs `sed` only when `[ -e "$M/etc/profile" ]` (requiring `[ -f "$M/etc/profile" ]`), otherwise creates an empty `0644` file via `mktemp` before appending the updates-proxy block.

@@ -174,8 +174,10 @@ echo $TAG > $M/etc/qubes-tmplx-tag
 # runner set the updates proxy. Login shells in a TEMPLATE now get the proxy too (app qubes have a netvm).
 [ ! -L "$M/etc/profile" ] || fail linked-profile
 _ptmp=$(mktemp "$M/etc/profile.tmp.XXXXXX") || fail profile
-sed '/^# qubes-updates-proxy (release 2)/,/^fi$/d' "$M/etc/profile" > "$_ptmp" &&
-	chmod 644 "$_ptmp" && mv -f "$_ptmp" "$M/etc/profile" || { rm -f "$_ptmp"; fail profile; }
+if [ -e "$M/etc/profile" ]; then
+	[ -f "$M/etc/profile" ] && sed '/^# qubes-updates-proxy (release 2)/,/^fi$/d' "$M/etc/profile" > "$_ptmp" || { rm -f "$_ptmp"; fail profile; }
+fi
+chmod 644 "$_ptmp" && mv -f "$_ptmp" "$M/etc/profile" || { rm -f "$_ptmp"; fail profile; }
 cat >> "$M/etc/profile" <<'PROFILE' || fail profile
 # qubes-updates-proxy (release 2)
 if [ "$(timeout 3 /usr/local/bin/qubesdb-read /qubes-vm-type 2>/dev/null)" = TemplateVM ]; then
