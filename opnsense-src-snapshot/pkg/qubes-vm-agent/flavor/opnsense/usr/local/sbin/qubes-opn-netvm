@@ -7,7 +7,7 @@ set -fu
 R=${QUBES_ROOT:-}; F="$R/boot/loader.conf.local"; S="$R/etc/xen/scripts/vif-route-qubes"
 V4="$R/usr/local/share/qubes/netvm/vif-route-qubes"
 V4SUM=f3fdac28a4a65ec95c8affdb2c28d96774039ad72daf675da08ac43935e04dae
-OLDSUMS='28683499949f2fbe390ea9d2d6d85909f8eecdb751b6f17e87c28f977ca4f525 1e481a2193fe139ee72f255f236b2f70e8a40d3ba0b8b5a712b1a0afdc5d2b87 38fd906cd9181fc8cb7056bc2d7035d17f9782b8189411d2a00eb6a8602097d8'
+OLDSUMS='28683499949f2fbe390ea9d2d6d85909f8eecdb751b6f17e87c28f977ca4f525 1e481a2193fe139ee72f255f236b2f70e8a40d3ba0b8b5a712b1a0afdc5d2b87 38fd906cd9181fc8cb7056bc2d7035d17f9782b8189411d2a00eb6a8602097d8 57ea302d65161c96cb8d556e21cb59458554989581641337f83a9f4978e8ee0d'
 BK="$R/var/backups/qubes-opn-netvm"
 B='# >>> qubes-opn-netvm (Qubes net qube: vif-route-qubes v4 + hotplug wait; remove with qubes-opn-netvm disable)'
 E='# <<< qubes-opn-netvm'

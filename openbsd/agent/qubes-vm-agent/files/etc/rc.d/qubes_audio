@@ -20,8 +20,10 @@ sup_is_root() {
 	_sp=$(cat "$sup_pid" 2>/dev/null)
 	case "$_sp" in ''|0*|*[!0-9]*) return 1 ;; esac
 	kill -0 "$_sp" 2>/dev/null || return 1
-	_uid=$(ps -o uid= -p "$_sp" 2>/dev/null | tr -d ' \t')
+	_info=$(ps -o uid=,args= -p "$_sp" 2>/dev/null)
+	_uid=$(printf '%s\n' "$_info" | awk '{print $1}')
 	[ "$_uid" = 0 ] || return 1
+	case " $_info " in *" qubes-audio-supervise "*) ;; *) return 1 ;; esac
 	printf '%s\n' "$_sp"
 }
 
@@ -40,23 +42,24 @@ rc_start() {
 	if sup_is_root >/dev/null 2>&1; then
 		return 0
 	fi
-	(
+	ksh -c '
+		d=$1; p=$2; l=$3; shift 3
 		child=""
 		stop_loop() {
 			[ -z "$child" ] || kill "$child" 2>/dev/null
 			[ -z "$child" ] || wait "$child" 2>/dev/null
-			rm -f "$sup_pid"
+			rm -f "$p"
 			exit 0
 		}
 		trap stop_loop TERM INT HUP
 		while :; do
-			"$daemon" -d $daemon_flags >> "$audio_log" 2>&1 &
+			"$d" -d "$@" >> "$l" 2>&1 &
 			child=$!
 			wait "$child"
 			child=""
 			sleep 2
 		done
-	) </dev/null >/dev/null 2>&1 &
+	' qubes-audio-supervise "$daemon" "$sup_pid" "$audio_log" $daemon_flags </dev/null >/dev/null 2>&1 &
 	_new=$!
 	_tmp=$(mktemp "${sup_pid}.tmp.XXXXXX") || { kill "$_new" 2>/dev/null; return 1; }
 	if printf '%s\n' "$_new" > "$_tmp" && chmod 644 "$_tmp" && [ ! -L "$sup_pid" ] && mv -f "$_tmp" "$sup_pid"; then

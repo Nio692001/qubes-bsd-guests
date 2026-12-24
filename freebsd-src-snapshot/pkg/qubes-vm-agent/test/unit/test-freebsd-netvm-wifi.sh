@@ -260,6 +260,7 @@ cat > "$SN/bin/qubesdb-read" <<'SH'
 #!/bin/sh
 case "$1" in
 /net-config/02:00:00:00:00:01/ip) echo 10.137.0.10 ;;
+/net-config/02:00:00:00:00:01/gateway) echo 10.137.0.1 ;;
 /qubes-secondary-dns) echo 10.139.1.2 ;;
 *) exit 2 ;;
 esac
@@ -268,8 +269,22 @@ chmod +x "$SN/bin/qubesdb-read"
 rm -f "$SN/etc/resolv.conf"
 QUBES_BIN="$SN/bin" QUBES_RESOLV="$SN/etc/resolv.conf" PATH="$SN/bin:/usr/bin:/bin" \
     sh "$FB_GUEST/qubes-setup-network" >/dev/null
-check 'M4/T-083 FreeBSD qubes-setup-network writes single secondary DNS' \
+check 'M4/T-083 FreeBSD qubes-setup-network writes single secondary DNS without gateway fallback' \
     sh -c 'test -f "$1" && test "$(cat "$1")" = "nameserver 10.139.1.2"' _ "$SN/etc/resolv.conf"
+cat > "$SN/bin/qubesdb-read" <<'SH'
+#!/bin/sh
+case "$1" in
+/net-config/02:00:00:00:00:01/ip) echo 10.137.0.10 ;;
+/net-config/02:00:00:00:00:01/gateway) echo 10.137.0.1 ;;
+*) exit 2 ;;
+esac
+SH
+chmod +x "$SN/bin/qubesdb-read"
+rm -f "$SN/etc/resolv.conf"
+QUBES_BIN="$SN/bin" QUBES_RESOLV="$SN/etc/resolv.conf" PATH="$SN/bin:/usr/bin:/bin" \
+    sh "$FB_GUEST/qubes-setup-network" >/dev/null
+check 'M4/T-083 FreeBSD qubes-setup-network falls back to gateway when both DNS keys absent' \
+    sh -c 'test -f "$1" && test "$(cat "$1")" = "nameserver 10.137.0.1"' _ "$SN/etc/resolv.conf"
 
 for pair in "qubes-netvm-setup:$FB_BIN/qubes-netvm-setup" "guest/qubes-setup-network:$FB_GUEST/qubes-setup-network" "freebsd/vif-route-qubes:$FB_VIF" "opnsense/vif-route-qubes:$OPN_VIF"; do
     lbl=${pair%%:*}

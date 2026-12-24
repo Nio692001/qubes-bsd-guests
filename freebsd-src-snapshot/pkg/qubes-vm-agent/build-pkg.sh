@@ -54,7 +54,7 @@ freebsd)
 	strip $S/opt/qubes/bin/qubes-vmexec
 	# qubes-setup-network (stops dhclient on the Qubes vif, configures IPv4/IPv6) and rc.d qubes_agent v8.3
 	install -m 755 "$REPO/guest/qubes-setup-network" $S/opt/qubes/bin/qubes-setup-network || die "qubes-setup-network"
-	[ "$(sha256 -q $S/opt/qubes/bin/qubes-setup-network)" = 20d8e35a220f41fd15ae7619c2b91fd8ee78cff6d4da16799c82c1280a0ef0df ] || die "qubes-setup-network pin mismatch (want 20d8e35a)"
+	[ "$(sha256 -q $S/opt/qubes/bin/qubes-setup-network)" = bc41672791b6dede68309ce2ca282b703b64b6568cd3642ee6e91a082755cecc ] || die "qubes-setup-network pin mismatch (want bc416727)"
 	# Shared FreeBSD guest scripts and units owned by the package (555 scripts, 444 data, root:wheel).
 	( cd "$H/flavor/freebsd" && tar cf - . ) | ( cd $S && tar xpf - ) || die "copy freebsd flavor"
 	while read -r h m f; do

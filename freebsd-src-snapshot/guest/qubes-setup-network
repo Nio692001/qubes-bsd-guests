@@ -119,7 +119,7 @@ if [ -n "$ip6" ]; then
 else
     ifconfig "$IF" inet6 ifdisabled -accept_rtadv 2>/dev/null
 fi
-[ -n "$dns1" ] || dns1=$gw
+[ -n "$dns1$dns2" ] || dns1=$gw
 if ! qsvc disable-dns-server && [ -n "$dns1$dns2" ]; then
     _rtmp="${RESOLV}.tmp.$$"
     {

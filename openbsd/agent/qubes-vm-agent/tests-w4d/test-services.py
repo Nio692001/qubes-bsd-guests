@@ -337,7 +337,7 @@ esac''')
         self.assertIn("-f -r -R 2 -P", args)
         self.assertIn("-d -f qubes/mic", args)
         # OpenBSD qubes_audio restarts a disconnecting agent and stops cleanly on rc_stop
-        self.stub("ps", "echo 0")
+        self.stub("ps", "echo '0 ksh -c loop qubes-audio-supervise'")
         self.stub("pkill", "exit 1")
         self.stub("fake-audio", 'echo x >> "$T/audio.runs"; exit 1')
         (self.t/"obsd-rc.subr").write_text('rc_cmd() { eval "rc_$1"; }\n')
@@ -346,6 +346,7 @@ esac''')
                       .replace("/usr/local/libexec/qubes/qubes-audio-agent", str(self.t/"fake-audio"))
                       .replace("/var/run/", str(self.t) + "/")
                       .replace("/var/log/qubes", str(self.t/"log"))
+                      .replace("ksh -c", "sh -c")
                       .replace("sleep 2", "/bin/sleep 0.1")
                       .replace("sleep 1;", "/bin/sleep 0.1;"))
         self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "start"],
@@ -360,6 +361,20 @@ esac''')
         self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "stop"],
                                         env=self.env, capture_output=True, timeout=4).returncode, 0)
         self.assertFalse((self.t/"qubes-audio-sup.pid").exists())
+        # PID-reuse safety: stale PID pointing to an unrelated root process must not report running or be signaled.
+        decoy = subprocess.Popen(["/bin/sleep", "10"])
+        try:
+            (self.t/"qubes-audio-sup.pid").write_text(f"{decoy.pid}\n")
+            self.stub("ps", "echo '0 /usr/sbin/sshd'")
+            self.assertNotEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "check"],
+                                               env=self.env, capture_output=True, timeout=4).returncode, 0)
+            self.assertEqual(subprocess.run(["sh", "-c", ob_rc, "fixture", "stop"],
+                                            env=self.env, capture_output=True, timeout=4).returncode, 0)
+            self.assertFalse((self.t/"qubes-audio-sup.pid").exists())
+            os.kill(decoy.pid, 0)
+        finally:
+            decoy.terminate()
+            decoy.wait(timeout=4)
 
 
 if __name__ == "__main__":
